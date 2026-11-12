@@ -1166,31 +1166,14 @@ def test_native_incomplete_evidence_observes_only_fixed_bounded_startup_findings
         """Supply harmless local bytes through a real pipe instead of Docker."""
         assert args[0] == "docker"
         assert args[1] in {"logs", "top"}
-        if args[1] == "top":
-            program = (
-                "print('PID PPID UID COMMAND')\n"
-                "print('21 1 1000 /usr/bin/emulationstation private-argument')\n"
-            )
-        elif log_case == "oversized":
-            program = (
-                "import sys\n"
-                "import time\n"
-                "sys.stdout.write('x'*70000)\n"
-                "sys.stdout.flush()\n"
-                "time.sleep(30)\n"
-            )
-        elif log_case == "partial":
-            program = (
-                "import sys\n"
-                "sys.stdout.write('gow-full-x86: D-Bus readiness timed out')\n"
-            )
-        else:
-            program = (
-                "print('private-unclassified-log')\n"
-                "print('gow-full-x86: D-Bus readiness timed out')\n"
-            )
+        program = (
+            Path(__file__).with_name("native_executable_fixtures") / "startup_pipe.py"
+        )
         child = original_popen(
-            [sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr
+            [sys.executable, str(program), args[1], log_case],
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
         )
         children.append(child)
         return child

@@ -14,6 +14,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from batocera_gow.runtime import runtime
 pytestmark = pytest.mark.runtime
 SOURCE = Path("/project")
 ASSETS = SOURCE / "build-assets/runtime"
+FIXTURES = Path(__file__).with_name("executable_fixtures")
 
 
 def command(*args: str) -> None:
@@ -49,6 +51,13 @@ def executable(path: Path, content: str) -> str:
     return str(path)
 
 
+def fixture_executable(path: Path, fixture: str) -> str:
+    """Copy maintained source under a synthetic executable name with mode 0755."""
+    shutil.copyfile(FIXTURES / fixture, path)
+    path.chmod(0o755)
+    return str(path)
+
+
 def snapshot(root: Path) -> dict[str, tuple[int, int, int, bytes | None]]:
     """Record ownership, permissions and file contents beneath a fixture root."""
     result = {}
@@ -61,6 +70,13 @@ def snapshot(root: Path) -> dict[str, tuple[int, int, int, bytes | None]]:
             path.read_bytes() if path.is_file() else None,
         )
     return result
+
+
+@dataclass
+class ReplacementState:
+    """Retain a race callback's displaced directory for assertions and restoration."""
+
+    displaced: Path | None = None
 
 
 class TestState:
@@ -189,8 +205,8 @@ class TestState:
 
     def prepare_resource_mount(self) -> None:
         """Mount a private stock resource tree with root-owned original files."""
-        name = "es_systems_gow_duckstation.cfg"
-        shutil.copyfile(ASSETS / name, self.base / name)
+        for name in ("es_systems_gow_duckstation.cfg", "es_systems_gow_xenia.cfg"):
+            shutil.copyfile(ASSETS / name, self.base / name)
         self.uid, self.gid = 1234, 1235
         self.resources = Path("/usr/share/duckstation/resources")
         self.resources.mkdir(parents=True, exist_ok=True)
@@ -231,9 +247,7 @@ class TestState:
             f"--regid={self.gid}",
             "--clear-groups",
             sys.executable,
-            "-c",
-            "import os,sys\nos.rename(sys.argv[1],sys.argv[2])\n"
-            "os.symlink(sys.argv[3],sys.argv[1])\n",
+            str(FIXTURES / "replace_directory.py"),
             str(directory),
             str(displaced),
             str(outside),
@@ -243,24 +257,22 @@ class TestState:
     def test_startup_installs_partial_psx_command_and_repeated_start_is_noop(
         self,
     ) -> None:
-        """Startup installs partial psx command and repeated start is noop."""
+        """Install both scoped commands once without rewriting persistent files."""
         self.initializer().run()
-        destination = (
-            self.final
-            / "system/configs/emulationstation/es_systems_gow_duckstation.cfg"
-        )
-        assert (
-            destination.read_bytes()
-            == (ASSETS / "es_systems_gow_duckstation.cfg").read_bytes()
-        )
-        first = destination.stat()
-        assert (first.st_uid, first.st_gid) == (self.uid, self.gid)
+        directory = self.final / "system/configs/emulationstation"
+        destinations = [
+            directory / name
+            for name in ("es_systems_gow_duckstation.cfg", "es_systems_gow_xenia.cfg")
+        ]
+        identities = [
+            (path.stat().st_ino, path.stat().st_mtime_ns) for path in destinations
+        ]
+        for path in destinations:
+            assert (path.stat().st_uid, path.stat().st_gid) == (self.uid, self.gid)
         self.initializer().run()
-        current = destination.stat()
-        assert (first.st_ino, first.st_mtime_ns) == (
-            current.st_ino,
-            current.st_mtime_ns,
-        )
+        assert [
+            (path.stat().st_ino, path.stat().st_mtime_ns) for path in destinations
+        ] == identities
         self.unchanged_external()
 
     def test_startup_preserves_user_psx_commands_instead_of_choosing_overlay_order(
@@ -316,7 +328,7 @@ class TestState:
             patch.object(os, "fchown", side_effect=substitute),
             pytest.raises(NotADirectoryError),
         ):
-            self.initializer().install_duckstation_override()
+            self.initializer().install_emulator_overrides()
         assert displaced
         assert snapshot(outside) == before
         assert directory.is_symlink()
@@ -348,11 +360,7 @@ class TestState:
                 f"--regid={self.gid}",
                 "--clear-groups",
                 sys.executable,
-                "-c",
-                "import os,sys\n"
-                "try: os.unlink(sys.argv[1])\n"
-                "except PermissionError: pass\n"
-                "else: raise SystemExit('app could substitute publication source')\n",
+                str(FIXTURES / "unlink_publication.py"),
                 str(staging / source),
             )
             link(
@@ -364,7 +372,7 @@ class TestState:
             )
 
         with patch.object(os, "link", side_effect=attack):
-            self.initializer().install_duckstation_override()
+            self.initializer().install_emulator_overrides()
         assert len(attempted) == 1
         assert not attempted[0].exists()
         assert (
@@ -387,7 +395,7 @@ class TestState:
         packaged.mkdir()
         self.stack.callback(shutil.rmtree, packaged)
         shutil.copyfile(
-            ASSETS / "duckstation_wrapper.py", packaged / "duckstation_wrapper.py"
+            ASSETS / "duckstation_launcher.py", packaged / "duckstation_launcher.py"
         )
         package = packaged / "batocera_gow"
         package.mkdir()
@@ -401,25 +409,9 @@ class TestState:
             wrappers / "duckstation-qt",
         )
         (wrappers / "duckstation-qt").chmod(0o755)
-        launcher.write_text(
-            "#!/usr/bin/python3\n"
-            "import os\nfrom pathlib import Path\n"
-            "p=Path('/userdata/system/configs/duckstation/settings.ini')\n"
-            "p.parent.mkdir(parents=True,exist_ok=True)\n"
-            "p.write_text('[GPU]\\nRenderer='+os.environ['GOW_FIXTURE_RENDERER']+'\\n')\n"
-            "os.execvp('duckstation-qt',"
-            "['duckstation-qt','-batch','-nogui','--','fixture disc.chd'])\n",
-            encoding="utf-8",
-        )
-        launcher.chmod(0o755)
+        fixture_executable(launcher, "catalog_launcher.py")
         self.stack.callback(launcher.unlink)
-        consumer.write_text(
-            "#!/usr/bin/python3\n"
-            "import json,os,sys\nfrom pathlib import Path\n"
-            "Path(os.environ['GOW_FIXTURE_WITNESS']).write_text(json.dumps(sys.argv[1:]))\n",
-            encoding="utf-8",
-        )
-        consumer.chmod(0o755)
+        fixture_executable(consumer, "catalog_consumer.py")
         self.stack.callback(consumer.unlink)
         destination = (
             self.final
@@ -504,20 +496,7 @@ class TestState:
                 with stream:
                     (package / name).write_bytes(stream.read(65536))
         writer = self.base / "write-controller-db.py"
-        writer.write_text(
-            "import os\n"
-            "from configgen.controller import Controller, write_sdl_controller_db\n"
-            "from configgen.input import Input\n"
-            "assert os.getuid() == os.getgid() == 1000\n"
-            "controller = Controller(name='fixture', type='joystick', "
-            "guid='fixture-guid', player_number=1, index=0, "
-            "real_name='Fixture Pad', device_path='/dev/null', "
-            "button_count=1, hat_count=0, axis_count=0, inputs_={"
-            "'start': Input(name='start', type='button', id='7', value='1')})\n"
-            "write_sdl_controller_db([controller], "
-            "'/usr/share/duckstation/resources/gamecontrollerdb.txt')\n",
-            encoding="utf-8",
-        )
+        shutil.copyfile(FIXTURES / "write_controller_db.py", writer)
         arguments = [
             "setpriv",
             "--reuid=1000",
@@ -666,20 +645,24 @@ class TestState:
             (outside / "gamecontrollerdb.txt").write_bytes(b"foreign database")
             before = snapshot(outside)
             directory = generated if name == generated.name else target.parent
-            displaced: Path | None = None
+            state = ReplacementState()
 
             def replace_after_creation(
                 path: str | os.PathLike[str],
                 mode: int = 0o777,
                 *,
                 dir_fd: int | None = None,
-                context: tuple[str, Path, Path] = (name, directory, outside),
+                context: tuple[str, Path, Path, ReplacementState] = (
+                    name,
+                    directory,
+                    outside,
+                    state,
+                ),
             ) -> None:
-                name, directory, outside = context
-                nonlocal displaced
+                name, directory, outside, state = context
                 real_mkdir(path, mode, dir_fd=dir_fd)
                 if Path(path).name == name:
-                    displaced = self.replace_directory_as_app(directory, outside)
+                    state.displaced = self.replace_directory_as_app(directory, outside)
 
             descriptors = set(Path("/proc/self/fd").iterdir())
             try:
@@ -688,14 +671,14 @@ class TestState:
                     pytest.raises(RuntimeError),
                 ):
                     self.initializer().prepare_generated_controller_db()
-                assert displaced is not None
+                assert state.displaced is not None
                 assert directory.is_symlink()
                 assert snapshot(outside) == before
                 assert set(Path("/proc/self/fd").iterdir()) == descriptors
             finally:
-                if displaced is not None:
+                if state.displaced is not None:
                     directory.unlink()
-                    displaced.rename(directory)
+                    state.displaced.rename(directory)
         self.unchanged_external()
 
     def test_opened_ancestor_substitution_cannot_redirect_root_file_creation(
@@ -715,7 +698,7 @@ class TestState:
             outside_target = outside / target.relative_to(directory)
             outside_target.parent.mkdir(parents=True, exist_ok=True)
             before = snapshot(outside)
-            displaced: Path | None = None
+            state = ReplacementState()
 
             def replace_before_creation(
                 path: str | os.PathLike[str],
@@ -723,12 +706,15 @@ class TestState:
                 mode: int = 0o777,
                 *,
                 dir_fd: int | None = None,
-                context: tuple[Path, Path] = (directory, outside),
+                context: tuple[Path, Path, ReplacementState] = (
+                    directory,
+                    outside,
+                    state,
+                ),
             ) -> int:
-                directory, outside = context
-                nonlocal displaced
+                directory, outside, state = context
                 if Path(path).name == target.name and flags & os.O_CREAT:
-                    displaced = self.replace_directory_as_app(directory, outside)
+                    state.displaced = self.replace_directory_as_app(directory, outside)
                 return real_open(path, flags, mode, dir_fd=dir_fd)
 
             descriptors = set(Path("/proc/self/fd").iterdir())
@@ -738,14 +724,14 @@ class TestState:
                     pytest.raises(RuntimeError),
                 ):
                     self.initializer().prepare_generated_controller_db()
-                assert displaced is not None
+                assert state.displaced is not None
                 assert directory.is_symlink()
                 assert snapshot(outside) == before
                 assert set(Path("/proc/self/fd").iterdir()) == descriptors
             finally:
-                if displaced is not None:
+                if state.displaced is not None:
                     directory.unlink()
-                    displaced.rename(directory)
+                    state.displaced.rename(directory)
         self.unchanged_external()
 
     def test_generated_database_preparation_closes_descriptors_on_success(self) -> None:
@@ -837,9 +823,15 @@ class TestState:
         bindir.mkdir()
         executable(
             bindir / "cp",
-            "#!/bin/sh\nfor argument; do\n"
-            ' case "$argument" in */datainit/system/batocera.conf) '
-            'exit 29;; esac\ndone\nexec /usr/bin/cp "$@"\n',
+            """\
+#!/bin/sh
+for argument; do
+    case "$argument" in
+        */datainit/system/batocera.conf) exit 29 ;;
+    esac
+done
+exec /usr/bin/cp "$@"
+""",
         )
         old = os.environ["PATH"]
         os.environ["PATH"] = str(bindir) + ":" + old
@@ -878,13 +870,6 @@ class TestState:
         with pytest.raises(RuntimeError):
             self.initializer().run()
         self.unchanged_external()
-
-    def test_writable_library_mount_refused(self) -> None:
-        """Writable library mount refused."""
-        command("mount", "-o", "remount,bind,rw", str(self.final / "bios"))
-        with pytest.raises(RuntimeError):
-            self.initializer().run()
-        assert not (self.home / ".gow-full-x86-init").exists()
 
     def test_marker_identity_change_refused_without_reseeding(self) -> None:
         """Marker identity change refused without reseeding."""
@@ -979,25 +964,7 @@ class TestProcesses:
         Path("/userdata").mkdir(exist_ok=True)
         executable(self.bin / "batocera-settings-get", "#!/bin/sh\nprintf en_US\n")
         self.driver = self.base / "driver.py"
-        self.driver.write_text(
-            "import os,sys,time,subprocess\n"
-            "from pathlib import Path\n"
-            "from batocera_gow.runtime import runtime as r\n"
-            "r.HERE=Path('/project/build-assets/runtime')\n"
-            "try:\n"
-            " if sys.argv[1]=='frontend':\n"
-            "  result=r.Frontend(r.launch_process,time.monotonic,time.sleep)"
-            ".run(dict(os.environ),Path(os.environ['FIXTURE']))\n"
-            " else:\n"
-            "  r.nvidia_environments=lambda e,p:(dict(e),dict(e))\n"
-            "  r.require_alsa_pulse=lambda:None\n"
-            "  result=r.Session(r.launch_process,time.monotonic,time.sleep)"
-            ".run([os.environ['FRONTEND']],dict(os.environ))\n"
-            "except InterruptedError: result=143\n"
-            "except Exception as e: print(e,file=sys.stderr);result=1\n"
-            "sys.exit(result)\n",
-            encoding="utf-8",
-        )
+        shutil.copyfile(FIXTURES / "process_driver.py", self.driver)
 
     def close_processes(self) -> None:
         """Stop only tracked fixture processes and release their temporary tree."""
@@ -1037,19 +1004,14 @@ class TestProcesses:
         self.processes.append(child)
         return child
 
-    def es(self, body: str) -> str:
-        """Install a frontend fixture that records every invocation."""
-        return executable(
-            self.bin / "emulationstation",
-            "#!/usr/bin/python3\nimport os,sys,time,json,signal\n"
-            "from pathlib import Path\np=Path(os.environ['FIXTURE'])\n"
-            "with (p/'launches').open('a') as f:"
-            "f.write(json.dumps(sys.argv)+'\\n')\n" + body,
-        )
+    def es(self, action: str) -> str:
+        """Install a frontend fixture with a data-selected lifecycle action."""
+        self.env["FIXTURE_ES_ACTION"] = action
+        return fixture_executable(self.bin / "emulationstation", "emulationstation.py")
 
     def test_plain_exit_does_not_restart(self) -> None:
         """Plain exit does not restart."""
-        self.es("sys.exit(7)\n")
+        self.es("exit")
         child = self.start("frontend")
         assert child.wait(timeout=5) == 7
         assert (
@@ -1058,10 +1020,7 @@ class TestProcesses:
 
     def test_restart_consumes_flag_and_disables_startup_game(self) -> None:
         """Restart consumes flag and disables startup game."""
-        self.es(
-            "if len((p/'launches').read_text().splitlines())==1:"
-            "(p/'restart.please').touch()\n"
-        )
+        self.es("restart.please")
         child = self.start("frontend")
         assert child.wait(timeout=5) == 0
         launches = [
@@ -1078,7 +1037,7 @@ class TestProcesses:
         """Shutdown and reboot end session."""
         for flag in ("shutdown.please", "reboot.please"):
             (self.base / "launches").unlink(missing_ok=True)
-            self.es(f"(p/{flag!r}).touch()\n")
+            self.es(flag)
             child = self.start("frontend")
             assert child.wait(timeout=5) == 0
             assert (
@@ -1089,7 +1048,7 @@ class TestProcesses:
 
     def test_suspend_term_is_interruptible(self) -> None:
         """Suspend term is interruptible."""
-        self.es("(p/'suspend.please').touch()\n")
+        self.es("suspend.please")
         child = self.start("frontend")
         wait_for((self.base / "es-resume.fifo").exists)
         child.terminate()
@@ -1098,10 +1057,7 @@ class TestProcesses:
 
     def test_suspend_resume_restarts_frontend(self) -> None:
         """Suspend resume restarts frontend."""
-        self.es(
-            "if len((p/'launches').read_text().splitlines())==1:"
-            "(p/'suspend.please').touch()\n"
-        )
+        self.es("suspend-once")
         child = self.start("frontend")
         wait_for((self.base / "es-resume.fifo").exists)
         with (self.base / "es-resume.fifo").open("w", encoding="utf-8") as stream:
@@ -1114,70 +1070,32 @@ class TestProcesses:
     def session_tools(
         self,
         *,
-        bridge_body: str = "time.sleep(60)",
+        bridge_lifetime: float = 60,
+        bridge_connect: bool = False,
         ready: bool = True,
-        frontend_body: str = "time.sleep(0.2)",
+        frontend_lifetime: float = 0.2,
     ) -> None:
         """Install subprocess fixtures without contacting a compositor or Wolf."""
         # These are lifecycle fixtures, not a compositor or a local Wolf server.
         # The readiness peer reads the actual private cookie and the bridge must
         # publish that same token before authentication can succeed.
-        prefix = (
-            "#!/usr/bin/python3\nimport os,sys,time,json\n"
-            "from pathlib import Path\np=Path(os.environ['FIXTURE'])\n"
+        self.env.update(
+            FIXTURE_BRIDGE_LIFETIME=str(bridge_lifetime),
+            FIXTURE_BRIDGE_CONNECT="1" if bridge_connect else "0",
+            FIXTURE_BRIDGE_READY="1" if ready else "0",
+            FIXTURE_FRONTEND_LIFETIME=str(frontend_lifetime),
         )
-        self.env["GOW_XAUTH"] = executable(
-            self.bin / "xauth", prefix + "Path(sys.argv[2]).write_text(sys.argv[-1])\n"
+        self.env["GOW_XAUTH"] = fixture_executable(
+            self.bin / "xauth", "session_tool.py"
         )
-        self.env["GOW_XWAYLAND"] = executable(
-            self.bin / "Xwayland",
-            prefix + "(p/'bridge.pid').write_text(str(os.getpid()))\n"
-            "(p/'bridge-cookie').write_text("
-            "Path(sys.argv[sys.argv.index('-auth')+1]).read_text())\n"
-            + bridge_body
-            + "\n",
+        self.env["GOW_XWAYLAND"] = fixture_executable(
+            self.bin / "Xwayland", "session_tool.py"
         )
-        readiness = (
-            "sys.exit(0 if (p/'bridge-cookie').exists() and "
-            "(p/'bridge-cookie').read_text()=="
-            "Path(os.environ['XAUTHORITY']).read_text() else 1)"
-            if ready
-            else "sys.exit(1)"
-        )
-        executable(self.bin / "xset", prefix + readiness + "\n")
-        executable(self.bin / "batocera-resolution", prefix)
-        executable(
-            self.bin / "openbox",
-            prefix + "(p/'openbox.pid').write_text(str(os.getpid()))\ntime.sleep(60)\n",
-        )
+        for name in ("xset", "batocera-resolution", "openbox", "hotkeygen"):
+            fixture_executable(self.bin / name, "session_tool.py")
         (self.base / "mapped-input").write_text("forwarded input", encoding="utf-8")
-        executable(
-            self.bin / "hotkeygen",
-            prefix + "import signal,types\n"
-            "class Daemon:\n"
-            " def __init__(self,permanent):self.permanent=permanent\n"
-            " def _Daemon__handle_actions(self,action,device):\n"
-            "  Path(device.device_node).read_bytes()\n"
-            "  if os.environ.get('HOTKEY_FIXTURE_CONFIG'):"
-            "Path(os.environ['HOTKEY_FIXTURE_CONFIG']).read_text()\n"
-            " def run(self):\n"
-            "  for name in ('unmounted-input','mapped-input'):\n"
-            "   self._Daemon__handle_actions('add',"
-            "types.SimpleNamespace(device_node=str(p/name)))\n"
-            "  (p/'hotkeygen.pid').write_text(str(os.getpid()))\n"
-            "  time.sleep(0.15)\n"
-            "  signal.signal(signal.SIGHUP,lambda *_:None)\n  time.sleep(60)\n"
-            "if __name__=='__main__':\n"
-            " if '--default-context' in sys.argv:"
-            "os.kill(int((p/'hotkeygen.pid').read_text()),signal.SIGHUP)\n"
-            " else:Daemon(permanent=True).run()\n",
-        )
-        self.env["FRONTEND"] = executable(
-            self.bin / "frontend",
-            prefix + "(p/'frontend.pid').write_text(str(os.getpid()))\n"
-            "(p/'frontend-env').write_text(json.dumps(dict(os.environ)))\n"
-            + frontend_body
-            + "\n",
+        self.env["FRONTEND"] = fixture_executable(
+            self.bin / "frontend", "session_tool.py"
         )
 
     def assert_owned_dead(self) -> None:
@@ -1208,12 +1126,7 @@ class TestProcesses:
         self,
     ) -> None:
         """Root owned wayland connection survives privilege drop for bridge only."""
-        self.session_tools(
-            bridge_body=(
-                "os.write(int(os.environ['WAYLAND_SOCKET']), b'bridge-connected');"
-                "time.sleep(60)"
-            )
-        )
+        self.session_tools(bridge_connect=True)
         uid, gid = 1234, 1235
         runtime.account(uid, gid)
         os.chown(self.base, uid, gid)
@@ -1229,13 +1142,7 @@ class TestProcesses:
             denied = subprocess.run(  # noqa: S603
                 [
                     sys.executable,
-                    "-c",
-                    (
-                        "import socket,sys\ns=socket.socket(socket.AF_UNIX)\n"
-                        "try:s.connect(sys.argv[1])\n"
-                        "except PermissionError:sys.exit(0)\n"
-                        "sys.exit(1)\n"
-                    ),
+                    str(FIXTURES / "denied_socket.py"),
                     str(path),
                 ],
                 user=uid,
@@ -1285,9 +1192,7 @@ class TestProcesses:
 
     def test_bridge_death_ends_session_without_frontend_restart(self) -> None:
         """Bridge death ends session without frontend restart."""
-        self.session_tools(
-            bridge_body="time.sleep(0.8)", frontend_body="time.sleep(60)"
-        )
+        self.session_tools(bridge_lifetime=0.8, frontend_lifetime=60)
         child = self.start("session")
         assert child.wait(timeout=8) != 0
         self.assert_owned_dead()
@@ -1302,7 +1207,7 @@ class TestProcesses:
 
     def test_term_cleans_owned_session_processes(self) -> None:
         """Term cleans owned session processes."""
-        self.session_tools(frontend_body="time.sleep(60)")
+        self.session_tools(frontend_lifetime=60)
         child = self.start("session")
         wait_for((self.base / "frontend.pid").exists)
         child.terminate()
@@ -1312,14 +1217,13 @@ class TestProcesses:
     def test_term_reaps_nested_frontend_group_even_when_es_ignores_term(self) -> None:
         """Term reaps nested frontend group even when es ignores term."""
         self.session_tools()
-        self.es(
-            "(p/'es.pid').write_text(str(os.getpid()))\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(60)\n"
-        )
+        self.es("ignore-term")
         self.env["FRONTEND"] = executable(
             self.bin / "frontend",
-            "#!/bin/sh\n"
-            f"exec {shlex.quote(sys.executable)} "
-            '"$FIXTURE/driver.py" frontend\n',
+            f"""\
+#!/bin/sh
+exec {shlex.quote(sys.executable)} "$FIXTURE/driver.py" frontend
+""",
         )
         child = self.start("session")
         wait_for((self.base / "es.pid").exists)

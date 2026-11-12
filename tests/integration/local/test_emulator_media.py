@@ -27,6 +27,7 @@ SHUTDOWN_WAIT_POLLS = 4
 LEASE_FAILURE_POLL = 2
 SDL_LOG_PRIORITY_CRITICAL = 5
 HELPERS = Path(__file__).with_name("emulator_media_helpers")
+EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 
 
 @pytest.fixture
@@ -2655,13 +2656,7 @@ def test_native_pin_waits_for_stock_elf_and_keeps_exact_qt_argument_gate(
     )
     wrapper = tmp_path / "wrapper" / "duckstation-qt"
     wrapper.parent.mkdir()
-    wrapper.write_text(
-        "#!"
-        + sys.executable
-        + "\n"
-        + (HELPERS / "consumer_interpreter_wrapper.py").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    shutil.copyfile(EXECUTABLE_FIXTURES / "consumer_interpreter_wrapper.py", wrapper)
     wrapper.chmod(0o755)
     completed = subprocess.run(  # noqa: S603  # Fixed observer; owned compiled ELF.
         [

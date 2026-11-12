@@ -190,6 +190,8 @@ class SSHTransport:
 
     def __init__(self, config: SSHConfig, payload: str) -> None:
         """Borrow validated SSH settings and the checked standalone helper source."""
+        self.config: SSHConfig
+        self.payload: str
         self.config, self.payload = config, payload
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
@@ -466,13 +468,13 @@ class Artifacts:
                 os.close(parent)
                 parent = child
             os.mkdir(run_id, 0o700, dir_fd=parent)
-            self.descriptor = os.open(
+            self.descriptor: int = os.open(
                 run_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
             )
         finally:
             os.close(parent)
-        self.path = root.absolute() / run_id
-        self.pin = os.fstat(self.descriptor)
+        self.path: Path = root.absolute() / run_id
+        self.pin: os.stat_result = os.fstat(self.descriptor)
 
     def put(self, name: str, data: bytes) -> None:
         """Publish complete fsynced bytes exclusively after checking path ownership."""
@@ -746,6 +748,11 @@ class Coordinator:
         run_id: str,
     ) -> None:
         """Borrow lifecycle boundaries and own this run's observations."""
+        self.config: NativeConfig
+        self.transport: Transport
+        self.clock: Clock
+        self.artifacts: Artifacts
+        self.run_id: str
         self.config, self.transport, self.clock, self.artifacts, self.run_id = (
             config,
             transport,
@@ -755,8 +762,10 @@ class Coordinator:
         )
         self.wolf_id: str | None = None
         self.interrupted: str | None = None
-        self.replay_selections = dict(config.case_selections)
-        self.phase = "configuration"
+        self.replay_selections: dict[str, dict[str, object]] = dict(
+            config.case_selections
+        )
+        self.phase: str = "configuration"
         self.timings: list[dict[str, object]] = []
         self.cases: list[NativeCase] = []
         self.preflight: dict[str, object] = {}

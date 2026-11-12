@@ -134,11 +134,9 @@ def test_native_digest_requires_a_nonempty_stable_regular_readonly_input(
         [
             sys.executable,
             "-B",
-            "-c",
-            (
-                "import sys; from pathlib import Path; "
-                "from batocera_gow.runtime.native_checks import digest; "
-                "digest(Path(sys.argv[1]))"
+            str(
+                Path(__file__).with_name("native_executable_fixtures")
+                / "digest_input.py"
             ),
             str(fifo),
         ],

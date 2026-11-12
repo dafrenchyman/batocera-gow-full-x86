@@ -172,22 +172,6 @@ def test_delivered_shared_activation_preserves_failed_restart_state(
     config = tmp_path / "config.toml"
     config.write_text("old\n", encoding="utf-8")
     config.chmod(0o640)
-    program = """import json, pathlib, sys
-from batocera_gow.host.remote_payload.activation import activate_config
-request = json.load(sys.stdin)
-path = pathlib.Path(request["path"])
-owned = []
-def broken():
-    raise RuntimeError("restart failed")
-try:
-    activate_config(path, request["hash"], "new\\n", lambda: None, broken, owned.append)
-except RuntimeError:
-    pass
-print(json.dumps({
-    "owned": owned, "text": path.read_text(),
-    "mode": path.stat().st_mode & 0o777,
-}))
-"""
     buffer = io.BytesIO()
     with (
         zipfile.ZipFile(io.BytesIO(payload_archive())) as original,
@@ -196,7 +180,10 @@ print(json.dumps({
         for member in original.infolist():
             if member.filename != "__main__.py":
                 isolated.writestr(member, original.read(member.filename))
-        isolated.writestr("__main__.py", program)
+        isolated.writestr(
+            "__main__.py",
+            Path(__file__).with_name("remote_activation_fixture.py").read_bytes(),
+        )
     result = execute_payload(
         json.dumps({"path": str(config), "hash": source_hash("old\n")}),
         tmp_path,

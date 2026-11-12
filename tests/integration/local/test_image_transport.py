@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.host.image import ImagePackager
+from tests.integration.local.build_executable_fixtures import FIXTURES
 
 
 def test_load_stream_keeps_layer_bytes_and_digest(tmp_path: Path) -> None:
@@ -17,12 +18,7 @@ def test_load_stream_keeps_layer_bytes_and_digest(tmp_path: Path) -> None:
     layer = tmp_path / "root.tar"
     layer.write_bytes(b"contractual layer bytes\x00\xff\n")
     saved = tmp_path / "saved.tar"
-    reader = tmp_path / "capture.py"
-    reader.write_text(
-        "import pathlib,sys\n"
-        "pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n",
-        encoding="utf-8",
-    )
+    reader = FIXTURES / "image_loader.py"
     packager = ImagePackager(
         [sys.executable, str(reader), str(saved)], tmp_path, dict(os.environ)
     )
@@ -56,10 +52,9 @@ def test_loader_failure_cannot_return_success(tmp_path: Path) -> None:
     """A complete consumer drain followed by refusal never yields an image claim."""
     layer = tmp_path / "root.tar"
     layer.write_bytes(b"layer")
-    reader = tmp_path / "refuse.py"
-    reader.write_text(
-        "import sys\nsys.stdin.buffer.read()\nraise SystemExit(3)\n", encoding="utf-8"
+    reader = FIXTURES / "image_loader.py"
+    packager = ImagePackager(
+        [sys.executable, str(reader), "refuse"], tmp_path, dict(os.environ)
     )
-    packager = ImagePackager([sys.executable, str(reader)], tmp_path, dict(os.environ))
     with pytest.raises(RuntimeError, match="Docker rejected"):
         packager.load(layer, "fixture:refused", {})

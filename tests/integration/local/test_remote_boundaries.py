@@ -25,8 +25,8 @@ class ProcessBoundary:
 
     def __init__(self, stdout: str, returncode: int = 0) -> None:
         """Select an external response without starting SSH or Docker."""
-        self.stdout = stdout
-        self.returncode = returncode
+        self.stdout: str = stdout
+        self.returncode: int = returncode
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
 
     def __call__(

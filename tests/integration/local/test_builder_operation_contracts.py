@@ -25,6 +25,7 @@ from typing import BinaryIO, TypedDict, Unpack
 import pytest
 
 from batocera_gow.builder import assemble, inventory
+from tests.integration.local.build_executable_fixtures import FIXTURES
 
 
 @pytest.fixture
@@ -396,14 +397,8 @@ class DiskTools:
             if argv[0] == "/usr/bin/unsquashfs":
                 argv = [
                     sys.executable,
-                    "-c",
-                    (
-                        "import sys; print('Parallel unsquashfs'); "
-                        "print('-rw-r--r-- 0/0 37 2026-01-01 00:00 "
-                        "squashfs-root/core'); "
-                        "print('drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root'); "
-                        f"sys.exit({self.listing_status})"
-                    ),
+                    str(FIXTURES / "squashfs_listing.py"),
+                    str(self.listing_status),
                 ]
             return original_popen(
                 argv,
@@ -971,8 +966,7 @@ def test_image_save_process_failure_preserves_partial_evidence_without_success(
             project_root=project,
             docker=[
                 sys.executable,
-                "-c",
-                "import sys; sys.stdout.buffer.write(b'partial save'); sys.exit(9)",
+                str(FIXTURES / "partial_save.py"),
             ],
         )
     assert error.value.returncode == 9

@@ -13,6 +13,9 @@ class ImagePackager:
 
     def __init__(self, docker: list[str], root: Path, env: dict[str, str]) -> None:
         """Borrow command configuration; own only the subprocess started by load."""
+        self.docker: list[str]
+        self.root: Path
+        self.env: dict[str, str]
         self.docker, self.root, self.env = docker, root, env
 
     @staticmethod

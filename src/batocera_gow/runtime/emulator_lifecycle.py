@@ -6,7 +6,10 @@ import re
 import select
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from _thread import LockType
 
 _LOGGING_BYTE_LIMIT = 8192
 _LOGGING_LINE_LIMIT = 128
@@ -332,14 +335,14 @@ class PrivateOutput:
         Args:
             stream: Child output pipe whose ownership transfers to this sink.
         """
-        self._stream = stream
-        self._buffer = bytearray()
-        self._overflow = False
-        self._eof = False
-        self._failed = False
-        self._lock = Lock()
-        self._stop = Event()
-        self._thread = Thread(target=self._drain, daemon=True)
+        self._stream: OutputPipe = stream
+        self._buffer: bytearray = bytearray()
+        self._overflow: bool = False
+        self._eof: bool = False
+        self._failed: bool = False
+        self._lock: LockType = Lock()
+        self._stop: Event = Event()
+        self._thread: Thread = Thread(target=self._drain, daemon=True)
         self._thread.start()
 
     @property
@@ -565,6 +568,9 @@ class EmulatorLifecycle:
             clock: Monotonic time and waiting operations.
             budgets: Positive finite transition limits, in seconds.
         """
+        self.runtime: Runtime
+        self.clock: Clock
+        self.budgets: ExitBudgets
         self.runtime, self.clock, self.budgets = runtime, clock, budgets
 
     def _wait_for_output(self) -> ProcessIdentity:

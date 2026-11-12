@@ -26,6 +26,8 @@ import pytest
 from batocera_gow.runtime import input_transport as broker
 from batocera_gow.runtime import udev_input
 
+EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
+
 
 class ProbeExecutable(Path):
     """Resolve the packaged probe's interpreter alias to the local interpreter."""
@@ -46,12 +48,12 @@ class TemporaryEventNode(broker.EventNode):
         self, path: Path, *, created: bool, after_open: Callable[[], None]
     ) -> None:
         """Allocate an ordinary owned file instead of calling mknod."""
-        self.path = path
+        self.path: Path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"unconsumed-event-data")
-        self.created = created
-        self.identity = broker.node_identity(path.lstat())
-        self.after_open = after_open
+        self.created: bool = created
+        self.identity: tuple[int, int, int] | None = broker.node_identity(path.lstat())
+        self.after_open: Callable[[], None] = after_open
         self.opened: list[int] = []
 
     def open(self) -> int:
@@ -67,11 +69,11 @@ class AcquisitionEnvironment:
 
     def __init__(self, root: Path) -> None:
         """Own a real pidfd and creator independently of the source under test."""
-        self.root = root
-        self.event = root / "sys/devices/virtual/input/input7/event9"
+        self.root: Path = root
+        self.event: Path = root / "sys/devices/virtual/input/input7/event9"
         self.event.mkdir(parents=True)
         (self.event / "dev").write_text("13:73\n", encoding="utf-8")
-        self.runtime = root / "runtime"
+        self.runtime: Path = root / "runtime"
         self.runtime.mkdir()
         (self.runtime / "suite-gamepad.json").write_text(
             json.dumps(
@@ -85,22 +87,22 @@ class AcquisitionEnvironment:
             ),
             encoding="utf-8",
         )
-        self.cmdline = root / "cmdline"
+        self.cmdline: Path = root / "cmdline"
         self.cmdline.write_bytes(
             b"/usr/bin/python3\0/opt/gow-full-x86/emulator_probe.py\0"
         )
-        self.classifier = root / "udevadm"
+        self.classifier: Path = root / "udevadm"
         self.classifier.write_bytes(b"independent-classifier-fixture\n")
-        self.records = root / "udev-data"
+        self.records: Path = root / "udev-data"
         self.records.mkdir(mode=0o700)
-        self.label = b"ordinary controller"
+        self.label: bytes = b"ordinary controller"
         self.identity: tuple[int, ...] = (3, 4, 5, 6)
-        self.kernel_name = "input7"
-        self.created = True
+        self.kernel_name: str = "input7"
+        self.created: bool = True
         self.nodes: list[TemporaryEventNode] = []
         self.duplicates: list[int] = []
         self.notifications: list[dict[str, str]] = []
-        self.classification = "ID_INPUT=1\nID_INPUT_KEY=1\n"
+        self.classification: str = "ID_INPUT=1\nID_INPUT_KEY=1\n"
         self.after_open: Callable[[], None] = lambda: None
         self.after_duplicate: Callable[[], None] = lambda: None
         self.after_classify: Callable[[], None] = lambda: None
@@ -109,10 +111,10 @@ class AcquisitionEnvironment:
         self.duplicate_error: int | None = None
         self.duplicate_from: int | None = None
         self.ioctl_error: int | None = None
-        self.original_open = os.open
-        self.process = broker.OwnedProcess(os.getpid())
+        self.original_open: Callable[..., int] = os.open
+        self.process: broker.OwnedProcess = broker.OwnedProcess(os.getpid())
         try:
-            self.creator = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+            self.creator: int = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
         except BaseException:
             self.process.close()
             raise
@@ -773,7 +775,7 @@ def test_owned_process_duplicate_refuses_stale_identity_without_syscall(
 
 def test_owned_process_signals_only_its_live_pinned_child() -> None:
     """Pidfd signaling ends the owned child and becomes harmless after its exit."""
-    command = [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"]
+    command = [sys.executable, str(EXECUTABLE_FIXTURES / "wait_for_byte.py")]
     with bounded_child(command) as child:
         process = broker.OwnedProcess(child.pid)
         try:
@@ -791,7 +793,7 @@ def test_process_command_disappearance_revokes_publication_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
 ) -> None:
     """A live pidfd does not excuse missing proc command or executable metadata."""
-    command = [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"]
+    command = [sys.executable, str(EXECUTABLE_FIXTURES / "wait_for_byte.py")]
     with bounded_child(command) as child:
         process = broker.OwnedProcess(child.pid)
 
@@ -807,25 +809,6 @@ def test_process_command_disappearance_revokes_publication_authority(
             assert child.poll() is None
         finally:
             process.close()
-
-
-LEAF_COMMAND = "import sys; sys.stdin.buffer.read(1)"
-GRANDCHILD_COMMAND = (
-    "import os, subprocess, sys\n"
-    f"with subprocess.Popen([sys.executable, '-c', {LEAF_COMMAND!r}], "
-    "stdin=subprocess.PIPE) as child:\n"
-    " print(str(os.getpid()) + ' ' + str(child.pid), flush=True)\n"
-    " sys.stdin.buffer.read(1)\n"
-    " child.communicate(input=b'x', timeout=5)\n"
-)
-TREE_COMMAND = (
-    "import subprocess, sys\n"
-    f"with subprocess.Popen([sys.executable, '-c', {GRANDCHILD_COMMAND!r}], "
-    "stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as child:\n"
-    " print(child.stdout.readline().decode().strip(), flush=True)\n"
-    " sys.stdin.buffer.read(1)\n"
-    " child.communicate(input=b'x', timeout=5)\n"
-)
 
 
 @contextmanager
@@ -850,7 +833,8 @@ def test_process_tree_admits_real_multigeneration_ancestry_not_foreign_processes
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     """A confined proc listing still uses actual pidfds, parentage and start ticks."""
-    with bounded_child([sys.executable, "-c", TREE_COMMAND]) as child:
+    command = [sys.executable, str(EXECUTABLE_FIXTURES / "acquisition_tree.py")]
+    with bounded_child(command) as child:
         assert child.stdout is not None
         assert select.select([child.stdout], [], [], 5)[0], "child did not become ready"
         descendant, leaf = map(int, child.stdout.readline().split())

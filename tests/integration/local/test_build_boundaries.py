@@ -17,6 +17,10 @@ from batocera_gow.builder.inventory import saved_image_layer
 from batocera_gow.host.build import Build, BuildError
 from batocera_gow.host.common import ProjectPaths, docker_command
 from batocera_gow.host.settings import HostSettings
+from tests.integration.local.build_executable_fixtures import (
+    FIXTURES,
+    install_executable,
+)
 
 
 @pytest.fixture
@@ -83,14 +87,7 @@ def test_download_promotes_owned_partial_only_after_validation(
 ) -> None:
     """A local curl model resumes partial bytes and failure cannot promote them."""
     executable = build_project.root / "curl"
-    executable.write_text(
-        f"#!{sys.executable}\n"
-        "import pathlib,sys\n"
-        "destination = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
-        "with destination.open('ab') as stream: stream.write(b'complete')\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o700)
+    install_executable("curl_append.py", executable)
     build_project.env["PATH"] = str(build_project.root)
     cache = build_project.root / "cache"
     cache.mkdir()
@@ -172,27 +169,7 @@ def test_packaging_consumes_frozen_docker_argv(
     executable = root / ("selected docker" if selection == "configured" else "docker")
     context = "fixture context 'quoted' ; $(touch injected)"
     prefix = ["--context", context] if selection == "configured" else []
-    executable.write_text(
-        f"#!{sys.executable}\n"
-        "import hashlib,json,pathlib,sys\n"
-        f"assert sys.argv[1:{len(prefix) + 1}] == {prefix!r}\n"
-        f"args = sys.argv[{len(prefix) + 1}:]\n"
-        "assert args[:4] == ['run', '--rm', '--network', 'none']\n"
-        "assert 'fixture-builder' in args and '--inside' in args\n"
-        "mounts = dict((part.split('=', 1)[1] for part in arg.split(',')[1:3])"
-        " for arg in args if arg.startswith('type=bind,src='))\n"
-        "stock = pathlib.Path(next(src for src,dst in mounts.items()"
-        " if dst == '/inputs/stock_root'))\n"
-        "output = pathlib.Path(next(src for src,dst in mounts.items()"
-        " if dst == '/work'))\n"
-        "digest = hashlib.sha256(stock.read_bytes()).hexdigest()\n"
-        "(output / 'consumed-stock.sha256').write_text(digest)\n"
-        f"if {exit_code}: raise SystemExit({exit_code})\n"
-        "(output / 'package-manifest.json').write_text("
-        "json.dumps({'consumed_stock_sha256': digest}))\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o700)
+    install_executable("package_docker.py", executable)
     selected = root / "selected.env"
     selected.write_text(
         "DOCKER="
@@ -208,6 +185,8 @@ def test_packaging_consumes_frozen_docker_argv(
     docker = docker_command(settings.values)
     build = Build(build_project.paths, docker, dict(os.environ), working_tree=True)
     build.env["PATH"] = str(root)
+    build.env["BUILD_FIXTURE_DOCKER_PREFIX"] = json.dumps(prefix)
+    build.env["BUILD_FIXTURE_DOCKER_EXIT"] = str(exit_code)
     source = build.source_identity()
     selected.write_text("DOCKER=must-not-reread\n", encoding="utf-8")
     monkeypatch.setenv("DOCKER", "must-not-use-ambient-docker")
@@ -260,22 +239,7 @@ def test_assembly_process_failure_cleans_only_fresh_owned_products(
         ),
         encoding="utf-8",
     )
-    model = build_project.root / "docker_model.py"
-    model.write_text(
-        "import pathlib,sys\n"
-        "from batocera_gow.builder.assemble import clean_failed_assembly\n"
-        "args = sys.argv[1:]\n"
-        "mount = next(a for a in args if a.startswith('type=bind,src=') "
-        "and a.endswith(',dst=/work'))\n"
-        "output = pathlib.Path(mount.split(',')[1].removeprefix('src='))\n"
-        "if 'cleanup' in args:\n"
-        "    clean_failed_assembly(output)\n"
-        "else:\n"
-        "    (output / 'root').mkdir()\n"
-        "    (output / 'root/partial').write_bytes(b'unfinished')\n"
-        "    raise SystemExit(9)\n",
-        encoding="utf-8",
-    )
+    model = FIXTURES / "assembly_docker.py"
     build_project.docker = [sys.executable, str(model)]
     sentinel = build_project.output / "operator-save"
     sentinel.write_bytes(b"preserve")
@@ -379,25 +343,8 @@ def test_builder_records_immutable_base_and_selected_interpreter(
     build_project: Build, *, valid_provenance: bool
 ) -> None:
     """A tools-image claim needs a pinned base plus package/interpreter evidence."""
-    model = build_project.root / "docker_model.py"
-    model.write_text(
-        "import json,pathlib,sys\n"
-        "args = sys.argv[1:]\n"
-        "if args[:2] == ['image', 'inspect']:\n"
-        "    print(json.dumps([{'RepoDigests': "
-        + repr(["debian@sha256:" + "d" * 64] if valid_provenance else [])
-        + "}]))\n"
-        "elif args[0] == 'build':\n"
-        "    base = args[args.index('--build-arg') + 1]\n"
-        "    pathlib.Path('selected-base').write_text(base)\n"
-        "elif 'dpkg-query' in args:\n"
-        "    print('tar\\t1.35\\nacl\\t2.3')\n"
-        "elif '/opt/batocera-gow/bin/python' in args:\n"
-        "    print('3.12.8 fixture interpreter')\n"
-        "elif args[0] != 'pull':\n"
-        "    raise SystemExit(11)\n",
-        encoding="utf-8",
-    )
+    model = FIXTURES / "builder_docker.py"
+    build_project.env["BUILD_FIXTURE_VALID_PROVENANCE"] = str(int(valid_provenance))
     build_project.docker = [sys.executable, str(model)]
     evidence = build_project.output / "builder-manifest.json"
     if not valid_provenance:

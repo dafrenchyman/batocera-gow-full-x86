@@ -581,9 +581,14 @@ class OwnedState:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{15,95}", run_id):
             msg = "Invalid native run identity"
             raise NativeError(msg)
+        self.root: Path
+        self.run_id: str
+        self.token: str
+        self.uid: int
+        self.gid: int
         self.root, self.run_id, self.token = root, run_id, token
         self.uid, self.gid = uid, gid
-        self.path = root / "test-runs" / run_id
+        self.path: Path = root / "test-runs" / run_id
 
     def allocate(self) -> dict[str, object]:
         """Allocate exclusively and remove pinned partial state if setup fails."""
@@ -745,10 +750,10 @@ class Operations:
 
     def __init__(self, request: dict[str, object]) -> None:
         """Borrow one private request and establish its finite operation deadline."""
-        self.request = request
-        self.deadline = time.monotonic() + number(request.get("timeout"))
-        self.wolf = text(request.get("wolf_container"))
-        self.socket = text(request.get("api_socket"))
+        self.request: dict[str, object] = request
+        self.deadline: float = time.monotonic() + number(request.get("timeout"))
+        self.wolf: str = text(request.get("wolf_container"))
+        self.socket: str = text(request.get("api_socket"))
 
     def remaining(self) -> float:
         """Return the invocation's remaining finite call budget."""

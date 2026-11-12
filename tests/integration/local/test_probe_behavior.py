@@ -17,6 +17,8 @@ from batocera_gow.runtime.input_transport import process_stat
 from batocera_gow.runtime.native_diagnostics import Desktop
 from batocera_gow.runtime.transport_probe import ProbeError, object_record
 
+EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
+
 
 class DisplayHandle(Desktop):
     """Represent an owned external display handle, not X11 implementation behavior."""
@@ -24,8 +26,8 @@ class DisplayHandle(Desktop):
     # This handle fixture must not open the base's real X11 connection.
     def __init__(self, *, fail_close: bool) -> None:  # pyright: ignore[reportMissingSuperCall]
         """Track close attempts and optionally raise an external display error."""
-        self.closed = False
-        self.fail_close = fail_close
+        self.closed: bool = False
+        self.fail_close: bool = fail_close
 
     def close(self) -> None:
         """Release the owned handle before exposing the configured I/O error."""
@@ -40,9 +42,9 @@ class PadHandle:
 
     def __init__(self, *, fail_close: bool) -> None:
         """Track only this handle's external write and close operations."""
-        self.fd = -1
-        self.closed = False
-        self.fail_close = fail_close
+        self.fd: int = -1
+        self.closed: bool = False
+        self.fail_close: bool = fail_close
         self.events: list[tuple[int, int, int]] = []
 
     def write(self, event_type: int, code: int, value: int) -> None:
@@ -85,16 +87,11 @@ def start_child(children: list[subprocess.Popen[bytes]]) -> subprocess.Popen[byt
     Returns:
         A live process with an owned binary stdout pipe.
     """
-    child = subprocess.Popen(  # Fixed local program and current interpreter.
+    child = subprocess.Popen(  # noqa: S603 - Fixed local program and current interpreter.
         [
             sys.executable,
             "-I",
-            "-c",
-            (
-                "import sys,time; "
-                "print('private game and environment bytes', flush=True); "
-                "time.sleep(60)"
-            ),
+            str(EXECUTABLE_FIXTURES / "private_output_sleeper.py"),
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -162,8 +159,8 @@ def test_cleanup_closes_all_observers_and_checks_profile_integrity(
     probe.emulator_fd, probe.final_fd, probe.duckstation_log_fd = descriptors
     # Use a terminated child's pidfd rather than pretending a file is a process.
     os.close(descriptors[0])
-    with subprocess.Popen(  # Fixed no-op local child.
-        [sys.executable, "-I", "-c", "pass"],
+    with subprocess.Popen(  # noqa: S603 - Fixed no-op local child.
+        [sys.executable, "-I", str(EXECUTABLE_FIXTURES / "exit_immediately.py")],
     ) as child:
         probe.emulator_fd = os.pidfd_open(child.pid)
         descriptors[0] = probe.emulator_fd

@@ -20,6 +20,7 @@ from batocera_gow.runtime.duckstation_visual import (
 
 if TYPE_CHECKING:
     # ctypes exposes no public generic type for native callback pointers.
+    from _ctypes import CFuncPtr as _CFuncPtr
     from ctypes import _Pointer
 
 
@@ -28,7 +29,7 @@ class TerminationFunction:
 
     def __init__(self, operation: Callable[[int | None], int]) -> None:
         """Keep the external operation and its configured C signature together."""
-        self.operation = operation
+        self.operation: Callable[[int | None], int] = operation
         self.argtypes: list[object] = []
         self.restype: object = None
 
@@ -45,28 +46,30 @@ class DisplayLibraries(ctypes.CDLL):
         """Allocate independent driver responses without loading a host library."""
         self.events: list[tuple[object, ...]] = []
         self.loads: list[str] = []
-        self.versioned_only = False
-        self.authenticated = True
-        self.extensions = ctypes.create_string_buffer(b"EGL_EXT_platform_x11")
-        self.extensions_present = True
-        self.platform_available = True
-        self.platform_display = 0x202
-        self.legacy_display = 0x203
-        self.initialize_ok = True
-        self.terminate_error = False
+        self.versioned_only: bool = False
+        self.authenticated: bool = True
+        self.extensions: ctypes.Array[ctypes.c_char] = ctypes.create_string_buffer(
+            b"EGL_EXT_platform_x11"
+        )
+        self.extensions_present: bool = True
+        self.platform_available: bool = True
+        self.platform_display: int = 0x202
+        self.legacy_display: int = 0x203
+        self.initialize_ok: bool = True
+        self.terminate_error: bool = False
         self.config_values: list[int | None] = [0x301, None, 0x302]
-        self.config_count = 3
-        self.returned_count = 3
-        self.query_ok = True
-        self.fetch_ok = True
+        self.config_count: int = 3
+        self.returned_count: int = 3
+        self.query_ok: bool = True
+        self.fetch_ok: bool = True
         self.unavailable_attribute: int | None = None
-        self.bind_ok = True
-        self.context_ok = True
-        self.destroy_ok = True
-        self.visual_id = 0x125
-        self.visual_count = 1
-        self.visual_present = True
-        self.visual = VisualInfo(visual_class=4, depth=24)
+        self.bind_ok: bool = True
+        self.context_ok: bool = True
+        self.destroy_ok: bool = True
+        self.visual_id: int = 0x125
+        self.visual_count: int = 1
+        self.visual_present: bool = True
+        self.visual: VisualInfo = VisualInfo(visual_class=4, depth=24)
         self.connections: set[int] = set()
         self.displays: set[int] = set()
         self.contexts: set[int] = set()
@@ -78,40 +81,48 @@ class DisplayLibraries(ctypes.CDLL):
         integer = ctypes.c_int
         pointer = ctypes.c_void_p
         ints = ctypes.POINTER(integer)
-        self.XOpenDisplay = ctypes.CFUNCTYPE(pointer, ctypes.c_char_p)(self.open)
-        self.XDefaultScreen = ctypes.CFUNCTYPE(integer, pointer)(self.screen)
-        self.XGetVisualInfo = ctypes.CFUNCTYPE(
+        self.XOpenDisplay: _CFuncPtr = ctypes.CFUNCTYPE(pointer, ctypes.c_char_p)(
+            self.open
+        )
+        self.XDefaultScreen: _CFuncPtr = ctypes.CFUNCTYPE(integer, pointer)(self.screen)
+        self.XGetVisualInfo: _CFuncPtr = ctypes.CFUNCTYPE(
             pointer, pointer, ctypes.c_long, ctypes.POINTER(VisualInfo), ints
         )(self.visual_info)
-        self.XFree = ctypes.CFUNCTYPE(integer, pointer)(self.free)
-        self.XCloseDisplay = ctypes.CFUNCTYPE(integer, pointer)(self.close)
+        self.XFree: _CFuncPtr = ctypes.CFUNCTYPE(integer, pointer)(self.free)
+        self.XCloseDisplay: _CFuncPtr = ctypes.CFUNCTYPE(integer, pointer)(self.close)
 
     def _configure_egl(self) -> None:
         integer = ctypes.c_int
         pointer = ctypes.c_void_p
         ints = ctypes.POINTER(integer)
-        self.eglGetDisplay = ctypes.CFUNCTYPE(pointer, pointer)(self.get_display)
-        # Return stable owned storage, avoiding c_char_p callback allocations.
-        self.eglQueryString = ctypes.CFUNCTYPE(pointer, pointer, integer)(self.query)
-        self.platform = ctypes.CFUNCTYPE(pointer, ctypes.c_uint, pointer, ints)(
-            self.get_platform_display
+        self.eglGetDisplay: _CFuncPtr = ctypes.CFUNCTYPE(pointer, pointer)(
+            self.get_display
         )
-        self.eglGetProcAddress = ctypes.CFUNCTYPE(pointer, ctypes.c_char_p)(self.proc)
-        self.eglInitialize = ctypes.CFUNCTYPE(integer, pointer, ints, ints)(
+        # Return stable owned storage, avoiding c_char_p callback allocations.
+        self.eglQueryString: _CFuncPtr = ctypes.CFUNCTYPE(pointer, pointer, integer)(
+            self.query
+        )
+        self.platform: _CFuncPtr = ctypes.CFUNCTYPE(
+            pointer, ctypes.c_uint, pointer, ints
+        )(self.get_platform_display)
+        self.eglGetProcAddress: _CFuncPtr = ctypes.CFUNCTYPE(pointer, ctypes.c_char_p)(
+            self.proc
+        )
+        self.eglInitialize: _CFuncPtr = ctypes.CFUNCTYPE(integer, pointer, ints, ints)(
             self.initialize
         )
-        self.eglTerminate = TerminationFunction(self.terminate)
-        self.eglChooseConfig = ctypes.CFUNCTYPE(
+        self.eglTerminate: TerminationFunction = TerminationFunction(self.terminate)
+        self.eglChooseConfig: _CFuncPtr = ctypes.CFUNCTYPE(
             integer, pointer, ints, ctypes.POINTER(pointer), integer, ints
         )(self.choose)
-        self.eglGetConfigAttrib = ctypes.CFUNCTYPE(
+        self.eglGetConfigAttrib: _CFuncPtr = ctypes.CFUNCTYPE(
             integer, pointer, pointer, integer, ints
         )(self.attribute)
-        self.eglBindAPI = ctypes.CFUNCTYPE(integer, ctypes.c_uint)(self.bind)
-        self.eglCreateContext = ctypes.CFUNCTYPE(
+        self.eglBindAPI: _CFuncPtr = ctypes.CFUNCTYPE(integer, ctypes.c_uint)(self.bind)
+        self.eglCreateContext: _CFuncPtr = ctypes.CFUNCTYPE(
             pointer, pointer, pointer, pointer, ints
         )(self.create)
-        self.eglDestroyContext = ctypes.CFUNCTYPE(integer, pointer, pointer)(
+        self.eglDestroyContext: _CFuncPtr = ctypes.CFUNCTYPE(integer, pointer, pointer)(
             self.destroy
         )
 

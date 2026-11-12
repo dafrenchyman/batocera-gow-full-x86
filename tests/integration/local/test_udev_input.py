@@ -5,6 +5,7 @@ import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -85,7 +86,7 @@ class TestClassificationBoundary:
 class TestRecordBoundary:
     """Keep publication and cleanup confined to bytes and inodes we own."""
 
-    name = "c13:200"
+    name: ClassVar[str] = "c13:200"
 
     def test_owned_record_is_removed_without_removing_unrelated_wolf_state(
         self,
@@ -209,9 +210,9 @@ class FailingPublisher(udev.UdevPublisher):
         self, record: udev.OwnedRecord, message: str
     ) -> None:
         """Adopt one fixture record and report the selected notification failure."""
-        self.record = record
-        self.advertised = True
-        self.message = message
+        self.record: udev.OwnedRecord | None = record
+        self.advertised: bool = True
+        self.message: str = message
 
     def notify(self, action: str) -> None:
         """Fail the external sender boundary after the owned record is revoked."""

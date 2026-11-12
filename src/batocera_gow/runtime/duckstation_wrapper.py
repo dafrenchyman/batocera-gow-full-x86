@@ -1,4 +1,25 @@
-"""Apply the scoped Qt visual correction after unchanged stock configgen."""
+"""Apply the scoped Qt visual correction after unchanged stock configgen.
+
+The PSX frontend command prepends our dedicated wrapper directory to PATH.
+Stock configgen's bare duckstation-qt command then selects our same-name shim:
+
+    EmulationStation
+      -> stock emulatorlauncher/configgen
+          -> emulator-wrappers/duckstation-qt
+              -> duckstation_launcher.py -> this module
+                  -> read the final generated renderer
+                  -> apply the Qt visual correction only for OpenGL
+                  -> exec absolute stock /usr/bin/duckstation-qt
+
+The packaged Python launcher loads this module in the same Python process.
+Unlike Xenia's preflight, this correction must follow configgen so it reads the
+final GPU/Renderer decision. Calling it directly from the frontend would bypass
+stock controller and emulator configuration.
+
+Non-OpenGL renderers pass through unchanged. Successful exec replaces this Python
+process with stock DuckStation, avoiding recursive PATH lookup and retaining the
+normal launch/exit chain without an extra supervising process.
+"""
 
 import configparser
 import os
@@ -85,7 +106,19 @@ def launch(
 
 
 def main() -> int:
-    """Fail clearly at the process boundary without leaking settings or media paths."""
+    """Fail clearly at the process boundary without leaking settings or media paths.
+
+    Configgen has already generated the emulator arguments and final settings:
+
+    - sys.argv[0] names our launcher entry point, so it is discarded.
+    - sys.argv[1:] contains generated emulator arguments, not frontend arguments.
+    - launch preserves those arguments, adding the Qt visual pair only for OpenGL.
+    - STOCK_EXECUTABLE supplies the replacement program's argv[0].
+
+    Successful exec replaces this process and never returns. Stock DuckStation
+    determines the eventual exit status; handled configuration, discovery or
+    exec failures return 1 without a renderer fallback.
+    """
     try:
         launch(sys.argv[1:], SETTINGS, discover_visual)
     except VisualError as error:

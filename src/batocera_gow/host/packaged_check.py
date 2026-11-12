@@ -63,6 +63,9 @@ def check() -> dict[str, object]:
         "suite-es-input.cfg",
         "es_systems_gow_duckstation.cfg",
         "emulator-wrappers/duckstation-qt",
+        "duckstation_launcher.py",
+        "es_systems_gow_xenia.cfg",
+        "xenia_launcher.py",
         "check-runtime.sh",
         "runtime.py",
     )

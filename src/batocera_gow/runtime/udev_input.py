@@ -69,6 +69,8 @@ class OwnedRecord:
         """Publish immutable bytes without adopting any existing record."""
         self.fd: int | None = None
         self.identity: tuple[int, int] | None = None
+        self.name: str
+        self.content: bytes
         self.name, self.content = name, content
         if not re.fullmatch(r"c[0-9]+:[0-9]+", name):
             error_message = "invalid udev record identity"
@@ -163,10 +165,12 @@ class UdevPublisher:
     ) -> None:
         """Classify a pinned source and publish metadata while it remains live."""
         self.record: OwnedRecord | None = None
-        self.advertised = False
+        self.advertised: bool = False
         require_live(valid, "before classification")
         with Path("/usr/bin/udevadm").open("rb") as stream:
-            self.classifier_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+            self.classifier_sha256: str = hashlib.file_digest(
+                stream, "sha256"
+            ).hexdigest()
         result = subprocess.run(  # noqa: S603 - fixed executable, argv only.
             ["/usr/bin/udevadm", "test-builtin", "input_id", str(syspath)],
             capture_output=True,
@@ -181,8 +185,10 @@ class UdevPublisher:
             ):
                 error_message = "stock classifier changed during classification"
                 raise RuntimeError(error_message)
-        self.properties = input_properties(result.stdout, required_class)
-        self.event = {
+        self.properties: dict[str, str] = input_properties(
+            result.stdout, required_class
+        )
+        self.event: dict[str, str] = {
             "DEVPATH": str(syspath).removeprefix("/sys"),
             "DEVNAME": str(node),
             "SUBSYSTEM": "input",

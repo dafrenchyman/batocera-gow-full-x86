@@ -48,20 +48,31 @@ uv run batocera-gow-native plan --tier regression
 
 `uv sync` installs the application and its host/development dependencies from `pyproject.toml` and `uv.lock`. Python source lives in `src/batocera_gow/`; build inputs and runtime assets live in `build-assets/`. Commands that consume project inputs accept `--project-root`, defaulting to the current directory.
 
-Build locally without publishing or changing Wolf:
+Build from a clean committed checkout, then inspect the publication plan:
 
 ```sh
-uv run batocera-gow-build --working-tree
+scripts/build-image.sh
+scripts/publish-ghcr.sh --dry-run
 ```
 
-For a publishable build, use a clean committed checkout:
+To build and publish current declared inputs without committing them, select working-tree mode explicitly on both commands:
 
 ```sh
-uv run batocera-gow-build
-uv run batocera-gow-publish --dry-run
+scripts/build-image.sh --working-tree
+scripts/publish-ghcr.sh --working-tree --dry-run
+# After reviewing the plan, upload the same verified image:
+scripts/publish-ghcr.sh --working-tree
 ```
 
-The default build uses the Git commit as its source identity. `--working-tree` hashes the declared build inputs instead and refuses input changes before promotion. Both modes verify that the complete stock payload and metadata survive packaging. See the [build flow](#local-image-build) for details.
+The default build and publication require a clean committed checkout and use `sha-<full Git commit>`. Working-tree mode hashes the declared build inputs and uses `worktree-<full source SHA-256>` instead. The builder refuses input changes before promotion; publication revalidates current source and staged runtime inputs against the verified build. Both build modes verify that the complete stock payload and metadata survive packaging. See the [build flow](#local-image-build) for details.
+
+The Bash helpers locate the checkout from their own paths, change to its root and invoke the installed Python commands with `uv run --locked` and an explicit `--project-root`. They work from another directory when invoked by their absolute paths. Arguments, including `--help`, pass through to Python; the helpers do not parse environment files or duplicate build/publication logic. On NixOS, keep the `UV_PYTHON` and `UV_PYTHON_DOWNLOADS` settings above exported when invoking them.
+
+For publication, install GitHub CLI and sign in with `gh auth login` using an account allowed to push the GHCR package and a token with `write:packages` permission. `scripts/publish-ghcr.sh` selects GitHub authentication explicitly. Use `scripts/publish-ghcr.sh --no-github-auth` to use existing Docker credentials instead. `--dry-run` does not authenticate or mutate the registry, so it needs no credentials. For the committed upload, run `scripts/publish-ghcr.sh` without `--dry-run`.
+
+GitHub authentication uses a private temporary Docker configuration and leaves saved Docker credentials unchanged. Normal completion and exception cleanup remove the temporary credentials. Working-tree inputs are checked again after the immutable upload, before `latest` is updated.
+
+Building never uploads, cleans up or deploys an image. Publication uploads the verified image and updates registry tags; it does not qualify the image, prepare a target, register an app or restart Wolf. Run qualification and deployment separately with their explicit authorization.
 
 Host configuration comes from command-line options, exported environment, an explicitly selected `--env-file`, then defaults, in that order. There is no automatic dotenv discovery. Use [example.env](example.env) as a template and keep private settings in the ignored `.env`.
 
@@ -83,17 +94,16 @@ Follow the [full-image qualification procedure](tests/README.md#full-image-quali
 
 ### Other remote operations
 
-Remote operations require explicit SSH settings and an owned deployment root. These commands publish an image or operate on the configured Wolf host; they are not part of local setup:
+Remote operations require explicit SSH settings and an owned deployment root. These commands operate on the configured Wolf host; they are not part of local setup:
 
 ```sh
-uv run batocera-gow-publish
 uv run batocera-gow-remote --env-file .env --deployment-root /srv/batocera-gow --prepare
 uv run batocera-gow-remote --env-file .env --deployment-root /srv/batocera-gow --register
 uv run batocera-gow-remote --env-file .env --deployment-root /srv/batocera-gow --inspect-session
 uv run batocera-gow-remote --env-file .env --deployment-root /srv/batocera-gow --collect-logs
 ```
 
-Publication verifies an immutable commit tag before updating `latest`. Registry-based preparation uses the recorded publication. `--prepare --local` instead verifies an image already loaded on the target; it does not transfer one.
+Publication verifies the immutable source tag, either a Git commit tag or an explicitly selected worktree-content tag, before updating `latest`. Normal `batocera-gow-remote --prepare` remains committed-only and uses the recorded publication; worktree publication does not extend that separate consumer. `--prepare --local` instead verifies an image already loaded on the target; it does not transfer one.
 
 ## Local checks
 
@@ -237,6 +247,8 @@ flowchart TB
 ```
 
 The input supervisor does not interpose between configgen and an emulator: it discovers new devices from descendants while stock launch and cleanup run normally, without hardcoding Guide combinations. Separately, the project-owned [DuckStation wrappers](docs/standards/batocera.md#duckstation-visual-selection-example) apply scoped settings after unchanged stock configgen. Native input depends on the emulator's backend; an emulator need not consume both native and X11 events.
+
+Xbox360 launches first run the [Winebus readiness guard](docs/standards/batocera.md#wine-prefix-initialization-and-controller-readiness), then the unchanged stock launcher. It initializes an absent prefix once, checks existing setup without requiring a connected controller, and refuses incomplete existing prefixes rather than automatically repairing them. See [current application state](docs/current/app.md#xenia-winebus-readiness) for image and deployment status.
 
 ## Local image build
 

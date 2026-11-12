@@ -97,6 +97,10 @@ class SSHTransport:
         """Borrow target/process settings and an explicitly owned remote root."""
         paths.assert_remote(deployment_root)
         paths.assert_remote(NATIVE_HOME, native_home=True)
+        self.config: SSHConfig
+        self.paths: ProjectPaths
+        self.deployment_root: str
+        self.runner: CommandRunner
         self.config, self.paths, self.deployment_root, self.runner = (
             config,
             paths,
@@ -203,14 +207,18 @@ class Remote:
         local: bool = False,
     ) -> None:
         """Borrow invocation collaborators without constructing hidden defaults."""
+        self.transport: Transport
+        self.paths: ProjectPaths
+        self.run: CommandRunner
+        self.content_roots: ContentRoots
         self.transport, self.paths, self.run, self.content_roots = (
             transport,
             paths,
             runner,
             content_roots,
         )
-        self.output = paths.root / "output/gow-full-x86"
-        self.local = local
+        self.output: Path = paths.root / "output/gow-full-x86"
+        self.local: bool = local
 
     def build_artifact(self) -> dict[str, Json]:
         """Read this invocation's configured local build artifact."""

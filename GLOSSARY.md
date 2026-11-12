@@ -12,6 +12,12 @@ The complete official Batocera userspace, including its original files, metadata
 **Additive integration**:
 Project-owned packaging, startup and input transport added around the stock payload without replacing upstream sources or stock mappings/configgen.
 
+**Project emulator launcher**:
+A project-owned entry point into an emulator wrapper, distinct from Batocera's stock launcher.
+
+**Emulator wrapper**:
+Project-owned compatibility logic around a stock launch boundary. It preserves stock launch responsibilities except for its scoped correction and can run before configgen or before the final emulator.
+
 ### Input and actions
 
 **Guide button**:

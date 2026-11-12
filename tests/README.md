@@ -58,7 +58,7 @@ uv run pytest --collect-only tests/integration/wolf
 
 The host suite uses owned temporary files, modelled transport/clock boundaries and bounded local subprocesses. SDL/ALSA/Xvfb prerequisites can cause explicit host skips; such skips do not prove a target capability. The [independent application line gate](#independent-application-line-coverage) includes the complete maintained application source. Historical spec-only coverage exceptions do not apply to this gate.
 
-[`test_emulator_media.py`](integration/local/test_emulator_media.py) and [`test_emulator_probe_contracts.py`](integration/local/test_emulator_probe_contracts.py) launch real Python fixtures from their adjacent [`emulator_media_helpers/`](integration/local/emulator_media_helpers/) and [`emulator_probe_helpers/`](integration/local/emulator_probe_helpers/) packages. The helpers cover nested subprocesses, metadata producers, descriptor/mapping lifetimes and the interpreter-to-ELF wrapper. They work from an owned foreign working directory, retain their interpreter isolation and stay outside the final image. The [Python fixture standard](../docs/standards/python.md#executable-test-fixtures) governs source placement, checking and the distinction between executable programs and string test data.
+Subprocess programs live in maintained `.py` fixtures beside their owning suites. Local helpers use the adjacent `*_executable_fixtures/`, `emulator_media_helpers/` and `emulator_probe_helpers/` packages; container helpers live in `integration/runtime/executable_fixtures/`. Tests execute the files directly, or copy their unchanged bytes when an external command name or disposable package layout is part of the scenario. Scenario inputs travel through arguments, environment variables or data files, not generated Python source. The helpers retain real process trees, signals, descriptor/mapping lifetimes and interpreter isolation, and remain outside the final image. Ruff, mypy and Basedpyright check these files under the existing `tests` selection. The [Python fixture standard](../docs/standards/python.md#executable-test-fixtures) distinguishes executable programs from string test data.
 
 Builder and packaged-runtime tests are not default host checks. Separately authorized examples:
 
@@ -73,7 +73,54 @@ The mount-capable runtime fixture uses a networkless disposable builder. Its mou
 
 `tests/integration/runtime/stock_runtime_tests.py` requires an authorized disposable exact image without content/state/source binds and tests packaged loader/library/configgen behavior, not native renderer or exit. `tests/integration/runtime/wolf_session_tests.py` requires an actual Wolf session for shared memory and negotiated display sizing. Never run destructive mount fixtures directly on the host or treat stock/GPU/session prerequisites as host-safe. See the [root build instructions](../README.md#local-image-build). The builder project interpreter is stock-aligned 3.12.8 in `/opt/batocera-gow`; Debian's OS interpreter remains untouched. Actual disposable stock Python 3.12.8 imports of Pillow 11.0.0, evdev and pyudev 0.24.3 passed during cutover provisioning. That import observation is not a new staged-runtime build or native acceptance result.
 
+When running standalone stock or Wolf suites, copy the selected test module and its adjacent `executable_fixtures/` directory into the authorized disposable container's test directory, then run the module by file path. Do not pipe the module through stdin; its helper paths are relative to `__file__`. The mount-capable runtime runner already mounts the complete tests tree read-only, so its helper files need no additional mount or image build.
+
 The Docker context allowlist and builder read-only mounts expose only declared source, build assets, test assets and manifests. They do not expose checkout `.env`, `.git` or caches. Private settings belong to host invocation snapshots, never builder/runtime staging.
+
+### Windows SDL controller diagnostic
+
+[`probe.c`](assets/windows-sdl-probe/probe.c) is a standalone Windows console observer for the Wine input layer used by Xenia Canary. It statically links SDL 2.32.2 from Canary's pinned SDL source, not Batocera's native Linux SDL. Its MinGW/CMake build is not byte-identical to Xenia's MSVC build. Each run reports the source revision, runtime SDL version, compiled input backends and selected backend hints.
+
+Build it separately from the Batocera image:
+
+```sh
+# Requires a local Docker Unix socket and network access for builder dependencies.
+# Select a new output directory; existing destinations are refused.
+scripts/build-windows-sdl-probe.sh output/windows-sdl-probe/manual
+```
+
+The builder verifies the upstream SDL archive checksum, exports the executable, source, build/package information, SHA-256 and license notices. It leaves a diagnostic artifact image and Docker build cache, but creates no Wolf application or runtime image. Generated artifacts stay under `output/` by default. The Xbox 360 XNA tester is not downloaded, bundled or required.
+
+Run the opt-in process integration checks against an already loaded stock image containing Wine Proton:
+
+```sh
+export GOW_WINDOWS_SDL_PROBE="$PWD/output/windows-sdl-probe/manual/windows-sdl-probe.exe"
+# Replace this with the existing image's full Docker configuration digest.
+export GOW_WINDOWS_SDL_IMAGE='sha256:<image-configuration-digest>'
+uv run --frozen --no-sync pytest --no-cov -q \
+  tests/integration/runtime/test_windows_sdl_probe.py
+```
+
+These checks use independent networkless, read-only containers as UID 1000, a read-only executable bind and disposable Wine prefixes. They mount no controllers, content or persistent userdata. One check requires actual SDL virtual-pad neutral, A press plus left-X movement, and release states in both raw and mapped readings. The other requires an empty observer to report no recognized controller. Neither check proves Winebus discovery or physical Moonlight forwarding. Missing opt-in settings skip execution; supplied invalid settings fail.
+
+For a separately authorized live investigation, place the executable in an owned temporary session directory and run it through `/usr/wine/wine-proton/bin/wine64` with the **actual Xenia process's application UID, supplementary groups, Wine prefix and generated environment**, including its SDL mapping and backend hints. A default root `docker exec` shell or a newly initialized prefix is not equivalent. Do not dump that environment into logs. Wine can update prefix state even though the observer itself changes no settings, so live-prefix use requires explicit permission.
+
+The observer accepts `--duration-ms N`, from 1 to 120000, default 15000. Hold A, release it, then move and release the left stick while it samples. JSON Lines describe device GUID/name, recognition, active mapping, open errors, initial/changed raw and mapped states, and transition counts. Keep reports private because device identities/mappings can be personal. Create evidence files with owner-only permissions. Sampling is every 10 ms, not an event-complete recorder; brief pulses can be missed and axis noise can increment counters.
+
+- Exit 0 means observation completed after seeing a recognized controller, **not** that buttons worked.
+- Exit 2 means no recognized controller was seen. Device records distinguish an unmapped joystick from no device.
+- Exit 1 means an initialization, device, bounds or output error. Exit 64 means invalid arguments.
+- `--self-test` creates only an in-process SDL virtual controller and validates the diagnostic. Its success is not a live-controller result.
+
+Bounds are 16 simultaneous devices, 128 raw buttons, 64 axes and 16 hats per device. Unsupported bounds fail instead of silently truncating observations. The observer does not capture keyboard input, grab devices, vibrate controllers or override inherited SDL backend hints. It has no game window, so a passing observer does not rule out Xenia-specific focus, controller-slot or guest-input problems.
+
+### Xenia Winebus readiness
+
+[`test_xenia_wrapper.py`](integration/local/test_xenia_wrapper.py) exercises the guard's public readiness/launch outcomes with checked Wine-process fixtures. Cases cover fresh initialization, deferred registry persistence, normal-policy checks, damaged associations, incompatible update state, failed setup, concurrent first use and bounded failing children. [`test_system_override.py`](integration/local/test_system_override.py) covers scoped installation and preservation; the mount-capable runtime suite also exercises real root/app ownership and publication races for the shared installer.
+
+The [real-Wine implementation smoke](../docs/research/xenia-controller-discovery.md#device-free-implementation-verification) used a disposable current-runtime verification image on the fixed stock payload. It exercised actual stock SHARE/profile population and automatic catalog installation, initialized the absent prefix, checked a cold healthy prefix and refused damaged or stale existing setup without repair. Normal root loader-cache setup preceded application-UID execution. The installed catalog's command prefix reached actual stock launcher help, and the existing production dependency/resource checker passed. No controller, display, operator media, operator prefix or remote host was used.
+
+This verifies Winebus structure and launch admission, not controller discovery or guest input. A current normal build and separately authorized native acceptance are still needed before attributing gameplay to the maintained guard. For diagnosis, an incompatible existing prefix is a deliberate refusal, not permission to delete its update state or force an update. Follow the [prefix repair policy](../docs/standards/batocera.md#wine-prefix-initialization-and-controller-readiness).
 
 ### Full image qualification
 

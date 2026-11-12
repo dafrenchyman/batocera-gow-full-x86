@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.wolf
+FIXTURES = Path(__file__).with_name("executable_fixtures")
 
 
 @pytest.fixture(autouse=True)
@@ -25,23 +26,9 @@ def wolf_container() -> None:
 def test_private_shared_memory_holds_emulator_working_set() -> None:
     """Write every page of an emulator-sized private shared-memory allocation."""
     size = 256 * 1024 * 1024
-    child = """
-import json, mmap, os, resource, sys, tempfile
-size = int(sys.argv[1])
-resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-with tempfile.TemporaryFile(dir='/dev/shm') as stream:
-    stream.truncate(size)
-    with mmap.mmap(stream.fileno(), size) as memory:
-        for offset in range(0, size, mmap.PAGESIZE):
-            memory[offset] = (offset // mmap.PAGESIZE) % 251
-        info = os.fstat(stream.fileno())
-        print(json.dumps({'allocated': info.st_blocks * 512,
-                          'checksum': sum(memory[::mmap.PAGESIZE]),
-                          'pages': size // mmap.PAGESIZE}))
-"""
-    # Only the fixed page-writing program above runs in the authorized container.
+    # Only the maintained page-writing fixture runs in the authorized container.
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", child, str(size)],
+        [sys.executable, str(FIXTURES / "shared_memory.py"), str(size)],
         capture_output=True,
         text=True,
         timeout=30,

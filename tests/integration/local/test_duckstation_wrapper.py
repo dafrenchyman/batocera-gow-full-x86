@@ -3,6 +3,7 @@
 import errno
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,14 +11,14 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.runtime.duckstation_backend import active_backend
-from batocera_gow.runtime.duckstation_install import (
-    install_override,
-    launcher_environment,
-)
+from batocera_gow.runtime.duckstation_install import launcher_environment
 from batocera_gow.runtime.duckstation_visual import (
     VisualError,
     select_visual,
 )
+from batocera_gow.runtime.system_override import install_override
+
+EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 
 
 @pytest.fixture
@@ -26,10 +27,10 @@ def override_asset(pytestconfig: pytest.Config) -> Path:
     return pytestconfig.rootpath / "build-assets/runtime/es_systems_gow_duckstation.cfg"
 
 
-def invoke(program: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+def invoke(program: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     """Run installed modules with a finite lifetime and inherited stock environment."""
     return subprocess.run(  # noqa: S603 - The interpreter and test program are controlled fixtures.
-        [sys.executable, "-c", program, *arguments],
+        [sys.executable, str(program), *arguments],
         text=True,
         capture_output=True,
         timeout=10,
@@ -58,13 +59,28 @@ def test_startup_installs_only_partial_command_and_repeated_install_is_noop(
     home, directory = profile
     before = (directory / "es_systems_other.cfg").read_bytes()
     assert (
-        install_override(home, os.getuid(), os.getgid(), override_asset) == "installed"
+        install_override(
+            home,
+            os.getuid(),
+            os.getgid(),
+            override_asset,
+            system_name="psx",
+            override_name="es_systems_gow_duckstation.cfg",
+        )
+        == "installed"
     )
     destination = directory / "es_systems_gow_duckstation.cfg"
     identity = destination.stat()
     assert destination.read_bytes() == override_asset.read_bytes()
     assert (
-        install_override(home, os.getuid(), os.getgid(), override_asset)
+        install_override(
+            home,
+            os.getuid(),
+            os.getgid(),
+            override_asset,
+            system_name="psx",
+            override_name="es_systems_gow_duckstation.cfg",
+        )
         == "already-installed"
     )
     current = destination.stat()
@@ -78,7 +94,14 @@ def test_startup_installs_only_partial_command_and_repeated_install_is_noop(
         encoding="utf-8",
     )
     assert (
-        install_override(home, os.getuid(), os.getgid(), override_asset)
+        install_override(
+            home,
+            os.getuid(),
+            os.getgid(),
+            override_asset,
+            system_name="psx",
+            override_name="es_systems_gow_duckstation.cfg",
+        )
         == "preserved-conflicting-psx-command"
     )
     assert destination.stat().st_ino == identity.st_ino
@@ -132,9 +155,23 @@ def test_startup_preserves_modified_or_conflicting_user_commands(
         )
     if conflict == "directory-symlink":
         with pytest.raises((OSError, ValueError)):
-            install_override(home, os.getuid(), os.getgid(), override_asset)
+            install_override(
+                home,
+                os.getuid(),
+                os.getgid(),
+                override_asset,
+                system_name="psx",
+                override_name="es_systems_gow_duckstation.cfg",
+            )
     else:
-        result = install_override(home, os.getuid(), os.getgid(), override_asset)
+        result = install_override(
+            home,
+            os.getuid(),
+            os.getgid(),
+            override_asset,
+            system_name="psx",
+            override_name="es_systems_gow_duckstation.cfg",
+        )
         assert result.startswith("preserved-")
     assert sentinel.read_text(encoding="utf-8") == "never modify"
     if conflict == "destination":
@@ -143,22 +180,6 @@ def test_startup_preserves_modified_or_conflicting_user_commands(
         assert destination.is_symlink()
     else:
         assert not destination.exists()
-
-
-EXEC = """
-import sys
-from pathlib import Path
-from batocera_gow.runtime import duckstation_wrapper as wrapper
-wrapper.STOCK_EXECUTABLE = sys.argv[2]
-def discover():
-    Path(sys.argv[3]).write_text('discovery ran', encoding='utf-8')
-    if sys.argv[4] == 'failure':
-        raise wrapper.VisualError('controlled discovery failure')
-    return 0x125
-wrapper.launch(
-    ['-batch', '-nogui', '--', 'private disc.chd'], Path(sys.argv[1]), discover,
-)
-"""
 
 
 @pytest.mark.parametrize("renderer", ["OpenGL", "Vulkan", "Software", "Automatic"])
@@ -170,15 +191,16 @@ def test_wrapper_exec_preserves_pid_environment_and_non_qt_arguments(
     settings = tmp_path / "settings.ini"
     settings.write_text("[GPU]\nRenderer=" + renderer + "\n", encoding="utf-8")
     child = tmp_path / "stock-consumer"
-    child.write_text(
-        "#!" + sys.executable + "\nimport json, os, sys\n"
-        "print(json.dumps({'argv':sys.argv[1:],'parent':os.getppid(),"
-        "'path':os.environ['PATH'],'loader':os.environ.get('LD_LIBRARY_PATH')}))\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(EXECUTABLE_FIXTURES / "stock_consumer.py", child)
     child.chmod(0o755)
     witness = tmp_path / "discovery"
-    result = invoke(EXEC, str(settings), str(child), str(witness), "success")
+    result = invoke(
+        EXECUTABLE_FIXTURES / "duckstation_launch.py",
+        str(settings),
+        str(child),
+        str(witness),
+        "success",
+    )
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
     assert observed["parent"] == os.getpid(), "wrapper must exec rather than spawn"
@@ -208,16 +230,14 @@ def test_wrapper_failure_never_executes_uncorrected_or_falls_back(
     settings.write_text(contents, encoding="utf-8")
     child = tmp_path / "stock-consumer"
     marker = tmp_path / "launched"
-    child.write_text(
-        "#!"
-        + sys.executable
-        + "\nfrom pathlib import Path\n"
-        + f"Path({str(marker)!r}).touch()\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(EXECUTABLE_FIXTURES / "mark_launch.py", child)
     child.chmod(0o755)
     result = invoke(
-        EXEC, str(settings), str(child), str(tmp_path / "discovery"), "failure"
+        EXECUTABLE_FIXTURES / "duckstation_launch.py",
+        str(settings),
+        str(child),
+        str(tmp_path / "discovery"),
+        "failure",
     )
     assert result.returncode != 0
     assert not marker.exists()
@@ -228,9 +248,9 @@ class DriverDisplay:
 
     def __init__(self, scenario: str = "normal") -> None:
         """Select one controlled driver outcome and retain attempted contexts."""
-        self.scenario = scenario
+        self.scenario: str = scenario
         self.tried: list[tuple[int, bool, int, int]] = []
-        self.closed = False
+        self.closed: bool = False
 
     def initialize(self) -> None:
         """Leave the synthetic driver ready without allocating EGL resources."""
@@ -444,5 +464,12 @@ def test_failed_publication_open_removes_only_owned_staging(
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", refuse_creation)
         with pytest.raises(PermissionError):
-            install_override(home, os.getuid(), os.getgid(), override_asset)
+            install_override(
+                home,
+                os.getuid(),
+                os.getgid(),
+                override_asset,
+                system_name="psx",
+                override_name="es_systems_gow_duckstation.cfg",
+            )
     assert {path.name: path.read_bytes() for path in directory.iterdir()} == before

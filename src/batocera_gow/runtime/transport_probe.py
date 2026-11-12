@@ -36,7 +36,14 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import FrameType, ModuleType
-from typing import Literal, Protocol, TypedDict, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Literal,
+    Protocol,
+    TypedDict,
+    runtime_checkable,
+)
 
 from .native_diagnostics import (
     DiagnosticError,
@@ -45,6 +52,9 @@ from .native_diagnostics import (
     publish_json,
     publish_selected_log,
 )
+
+if TYPE_CHECKING:
+    from ctypes import _CDataType
 
 ASSET_ROOT = Path("/opt/gow-full-x86")
 STATUS = Path("/run/gow-full-x86-input-transport.json")
@@ -244,7 +254,9 @@ def sources(status: Mapping[str, object]) -> list[dict[str, object]]:
 class XKeyEvent(ctypes.Structure):
     """Native-width XKeyEvent ABI also used by pointer event prefixes."""
 
-    _fields_ = [
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = [
         ("type", ctypes.c_int),
         ("serial", ctypes.c_ulong),
         ("send_event", ctypes.c_int),
@@ -266,13 +278,21 @@ class XKeyEvent(ctypes.Structure):
 class XEvent(ctypes.Union):
     """Full Xlib event union storage, including its platform-sized padding."""
 
-    _fields_ = [("type", ctypes.c_int), ("key", XKeyEvent), ("pad", ctypes.c_long * 24)]
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = [
+        ("type", ctypes.c_int),
+        ("key", XKeyEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
 
 
 class XAttributes(ctypes.Structure):
     """XSetWindowAttributes ABI used to create a private override window."""
 
-    _fields_ = [
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = [
         ("background_pixmap", ctypes.c_ulong),
         ("background_pixel", ctypes.c_ulong),
         ("border_pixmap", ctypes.c_ulong),
@@ -294,11 +314,18 @@ class XAttributes(ctypes.Structure):
 class Receiver:
     """Read only events addressed to this frontend's own X11 window."""
 
-    KEY_NAMES = ("Control_L", "Shift_L", "F9", "F10", "F11", "F12")
+    KEY_NAMES: ClassVar[tuple[str, ...]] = (
+        "Control_L",
+        "Shift_L",
+        "F9",
+        "F10",
+        "F11",
+        "F12",
+    )
 
     def __init__(self) -> None:
         """Own a fresh authenticated display and clean partial window setup."""
-        self.x = ctypes.CDLL("libX11.so.6")
+        self.x: ctypes.CDLL = ctypes.CDLL("libX11.so.6")
         signatures = {
             "XOpenDisplay": (ctypes.c_void_p, [ctypes.c_char_p]),
             "XDefaultScreen": (ctypes.c_int, [ctypes.c_void_p]),
@@ -380,9 +407,9 @@ class Receiver:
             message = "authenticated XOpenDisplay failed"
             raise ProbeError(message)
         self.display: int | None = opened
-        self.window = 0
-        self.origin = time.monotonic()
-        self.unknown = 0
+        self.window: int = 0
+        self.origin: float = time.monotonic()
+        self.unknown: int = 0
         self.names: dict[int, str] = {}
         try:
             for name in self.KEY_NAMES:
@@ -666,17 +693,17 @@ class Probe:
         self.evmapy: subprocess.Popen[bytes] | None = None
         self.owned_files: dict[Path, FileIdentity] = {}
         self.original_context: dict[str, object] | None = None
-        self.context_saved = False
-        self.context_changed = False
+        self.context_saved: bool = False
+        self.context_changed: bool = False
         self.context_identity: FileIdentity | None = None
         self.context_bytes: bytes | None = None
-        self.canary = 0
+        self.canary: int = 0
         self.evdev: ModuleType | None = None
         self.output: Path | None = None
         self.hash_paths: list[Path] = []
         self.pad_config: Path | None = None
-        self.pad_node = ""
-        self.semantic_sysname = ""
+        self.pad_node: str = ""
+        self.semantic_sysname: str = ""
         self.selected_case: str | None = None
 
     def active_receiver(self) -> Receiver:

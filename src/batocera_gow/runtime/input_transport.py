@@ -83,12 +83,14 @@ class OwnedProcess:
 
     def __init__(self, pid: int, parent: "OwnedProcess | None" = None) -> None:
         """Pin a live process, optionally requiring an already admitted parent."""
-        self.pid = pid
-        self.fd = os.pidfd_open(pid)
+        self.pid: int = pid
+        self.fd: int = os.pidfd_open(pid)
         # Admission errors must unwind through the same pidfd cleanup.
         try:
             if not live(self.fd):
                 raise ProcessLookupError(pid)  # noqa: TRY301
+            self.parent: int
+            self.start: int
             self.parent, self.start = process_stat(pid)
             if parent is not None and (not parent.valid() or self.parent != parent.pid):
                 error_message = "unverified ancestry"
@@ -143,7 +145,7 @@ class ProcessTree:
     def __init__(self, child: subprocess.Popen[bytes]) -> None:
         """Pin the borrowed child process without taking ownership of its Popen."""
         root = OwnedProcess(child.pid)
-        self.records = {root.pid: root}
+        self.records: dict[int, OwnedProcess] = {root.pid: root}
 
     def scan(self, *, retained: Collection[OwnedProcess] = ()) -> None:
         """Retire exited pins and admit live descendants, including new sessions.
@@ -236,8 +238,8 @@ class EventNode:
 
     def __init__(self, path: Path, devt: int, gid: int) -> None:
         """Create or borrow the exact kernel device without adopting foreign nodes."""
-        self.path = path
-        self.created = False
+        self.path: Path = path
+        self.created: bool = False
         self.identity: tuple[int, int, int] | None = None
         parent = self.path.parent
         parent.mkdir(mode=0o755, exist_ok=True)
@@ -320,18 +322,19 @@ class Source:
         suite: bool = False,
     ) -> None:
         """Take ownership of creator even if initialization subsequently fails."""
-        self.process = process
+        self.process: OwnedProcess = process
+        self.number: int
         self.number, creator_fd = creator
         self.creator: int | None = creator_fd
-        self.sysname = name
-        self.suite_command = (
+        self.sysname: str = name
+        self.suite_command: list[str] | None = (
             ["/usr/bin/python3", "/opt/gow-full-x86/emulator_probe.py"]
             if suite
             else None
         )
         self.node: EventNode | None = None
         self.reader: int | None = None
-        self.sent = False
+        self.sent: bool = False
         self.udev: UdevPublisher | None = None
         try:
             self.acquire(gid, suite=suite)
@@ -564,14 +567,18 @@ class Broker:
         sleep: Callable[[float], None],
     ) -> None:
         """Borrow configured collaborators without allocating process resources."""
-        self.process_factory = process_factory
-        self.monotonic = monotonic
-        self.sleep = sleep
-        self.command = command
+        self.process_factory: ProcessFactory = process_factory
+        self.monotonic: Callable[[], float] = monotonic
+        self.sleep: Callable[[float], None] = sleep
+        self.command: list[str] = command
+        self.uid: int
+        self.gid: int
         self.uid, self.gid = identity
         self.sources: dict[str, Source] = {}
         self.acknowledged: set[str] = set()
-        self.stopping = False
+        self.stopping: bool = False
+        self.worker_ready: bool
+        self.reload_pending: bool
         self.worker_ready, self.reload_pending = False, False
         self.last_status: dict[str, object] | None = None
         self.failure: str | None = None

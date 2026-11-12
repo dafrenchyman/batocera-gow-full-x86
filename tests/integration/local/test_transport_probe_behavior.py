@@ -14,10 +14,13 @@ from pathlib import Path
 from queue import Queue
 from threading import Thread
 from types import ModuleType
+from typing import ClassVar
 
 import pytest
 
 from batocera_gow.runtime import transport_probe as transport
+
+EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
 
 
 class Clock:
@@ -25,7 +28,7 @@ class Clock:
 
     def __init__(self) -> None:
         """Start the fixture clock at zero seconds."""
-        self.seconds = 0.0
+        self.seconds: float = 0.0
 
     def now(self) -> float:
         """Return monotonic fixture seconds."""
@@ -44,11 +47,11 @@ class TranscriptReceiver(transport.Receiver):
         """Keep event batches separate from held-state observations."""
         self.pending: list[transport.Event] = []
         self.held_names: list[str] = []
-        self.unknown = 0
-        self.origin = 0.0
-        self.has_focus = True
-        self.closed = False
-        self.query_failure = False
+        self.unknown: int = 0
+        self.origin: float = 0.0
+        self.has_focus: bool = True
+        self.closed: bool = False
+        self.query_failure: bool = False
 
     def read(self) -> list[transport.Event]:
         """Drain the current external display batch exactly once."""
@@ -80,16 +83,16 @@ class TranscriptPad:
 
     def __init__(self, receiver: TranscriptReceiver) -> None:
         """Borrow the transcript receiver without taking ownership."""
-        self.fd = -1
-        self.receiver = receiver
+        self.fd: int = -1
+        self.receiver: TranscriptReceiver = receiver
         self.frames: list[list[tuple[int, int, int]]] = []
         self.frame: list[tuple[int, int, int]] = []
         self.presses: list[transport.Event] = []
         self.releases: list[transport.Event] = []
         self.held: list[str] = []
         self.after_release: list[str] = []
-        self.closed = False
-        self.fail_close = False
+        self.closed: bool = False
+        self.fail_close: bool = False
 
     def write(self, event_type: int, code: int, value: int) -> None:
         """Retain the exact ordered events submitted to the device boundary."""
@@ -114,17 +117,17 @@ class TranscriptPad:
 class FixtureCodes:
     """Independent Linux event values exposed by the synthetic evdev boundary."""
 
-    EV_KEY = 1
-    BTN_MODE = 316
-    BTN_START = 315
-    BTN_SOUTH = 304
-    BTN_EAST = 305
-    BTN_NORTH = 307
-    BTN_LEFT = 272
-    BTN_MOUSE = 272
-    KEY_LEFTCTRL = 29
-    KEY_F9 = 67
-    KEY_F12 = 88
+    EV_KEY: ClassVar[int] = 1
+    BTN_MODE: ClassVar[int] = 316
+    BTN_START: ClassVar[int] = 315
+    BTN_SOUTH: ClassVar[int] = 304
+    BTN_EAST: ClassVar[int] = 305
+    BTN_NORTH: ClassVar[int] = 307
+    BTN_LEFT: ClassVar[int] = 272
+    BTN_MOUSE: ClassVar[int] = 272
+    KEY_LEFTCTRL: ClassVar[int] = 29
+    KEY_F9: ClassVar[int] = 67
+    KEY_F12: ClassVar[int] = 88
 
 
 class FixtureEvdev(ModuleType):
@@ -133,7 +136,7 @@ class FixtureEvdev(ModuleType):
     def __init__(self) -> None:
         """Provide the stock-style module attribute without an untyped import."""
         super().__init__("fixture_evdev")
-        self.ecodes = FixtureCodes()
+        self.ecodes: FixtureCodes = FixtureCodes()
 
 
 @pytest.fixture
@@ -614,8 +617,8 @@ def test_integrity_failure_still_closes_pad_receiver_and_private_directory(
 @pytest.fixture
 def owned_child() -> Iterator[subprocess.Popen[bytes]]:
     """Own a local sleeping child and reap it even if the test fails."""
-    child = subprocess.Popen(  # Current interpreter and fixed local program.
-        [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+    child = subprocess.Popen(  # noqa: S603 - Current interpreter and fixed local program.
+        [sys.executable, "-I", str(EXECUTABLE_FIXTURES / "sleeper.py")],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

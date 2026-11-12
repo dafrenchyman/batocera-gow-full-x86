@@ -252,8 +252,8 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
     class Display:
         """Control only the owned child's visible and active window observations."""
 
-        visible = True
-        unavailable = False
+        visible: bool = True
+        unavailable: bool = False
 
         def active_pid(self) -> int:
             """Return the owned child while display observations remain available."""
@@ -424,7 +424,7 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
     class Clock:
         """Advance lifecycle deadlines without replacing real process observations."""
 
-        value = 0.0
+        value: float = 0.0
 
         def now(self) -> float:
             """Return elapsed synthetic lifecycle time in seconds."""

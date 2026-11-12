@@ -18,15 +18,15 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from .resources import RUNTIME_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     # ctypes exposes no public generic pointer annotation for its ABI pointers.
-    from ctypes import _Pointer
+    from ctypes import _CDataType, _Pointer
 
     _XErrorCallback = Callable[[int, _Pointer["XErrorEvent"]], int]
 
@@ -191,7 +191,9 @@ class XImage(ctypes.Structure):
     green_mask: int  # pyright: ignore[reportUninitializedInstanceVariable]
     blue_mask: int  # pyright: ignore[reportUninitializedInstanceVariable]
 
-    _fields_ = (
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = (
         ("width", ctypes.c_int),
         ("height", ctypes.c_int),
         ("xoffset", ctypes.c_int),
@@ -222,7 +224,9 @@ class XErrorEvent(ctypes.Structure):
     request_code: int  # pyright: ignore[reportUninitializedInstanceVariable]
     minor_code: int  # pyright: ignore[reportUninitializedInstanceVariable]
 
-    _fields_ = (
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = (
         ("event_type", ctypes.c_int),
         ("display", ctypes.c_void_p),
         ("resourceid", ctypes.c_ulong),
@@ -249,10 +253,10 @@ class _PropertyRequest:
 
     def __init__(self, display: int, window: int, serial: int) -> None:
         """Pin one connection/window/request triple until handler restoration."""
-        self.display = display
-        self.window = window
-        self.serial = serial
-        self.ready = threading.Event()
+        self.display: int = display
+        self.window: int = window
+        self.serial: int = serial
+        self.ready: threading.Event = threading.Event()
 
 
 _x11_property_request: _PropertyRequest
@@ -300,7 +304,7 @@ class Desktop:
         ):
             message = "Expected non-root authenticated owned X11 environment"
             raise DiagnosticError(message)
-        self.x = ctypes.CDLL("libX11.so.6")
+        self.x: ctypes.CDLL = ctypes.CDLL("libX11.so.6")
         self.x.XOpenDisplay.restype = ctypes.c_void_p
         self.x.XOpenDisplay.argtypes = [ctypes.c_char_p]
         self.x.XDefaultScreen.argtypes = [ctypes.c_void_p]
@@ -354,8 +358,8 @@ class Desktop:
             message = "Cannot authenticate to owned X11 display"
             raise DiagnosticError(message)
         self.display: int | None = connection
-        self.screen = int(self.x.XDefaultScreen(self.display))
-        self.root = int(self.x.XRootWindow(self.display, self.screen))
+        self.screen: int = int(self.x.XDefaultScreen(self.display))
+        self.root: int = int(self.x.XRootWindow(self.display, self.screen))
 
     def property_value(
         self, window: int, name: str, *, length: int = 1

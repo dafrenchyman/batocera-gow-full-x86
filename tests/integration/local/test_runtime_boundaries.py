@@ -5,6 +5,7 @@ import grp
 import json
 import os
 import pwd
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,13 +19,15 @@ import pytest
 
 from batocera_gow.runtime import runtime
 
+EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
+
 
 class RootedPaths:
     """Redirect absolute appliance paths into one independently owned directory."""
 
     def __init__(self, root: Path) -> None:
         """Borrow the directory containing this test's appliance filesystem."""
-        self.root = root
+        self.root: Path = root
 
     def __call__(self, value: str | Path) -> Path:
         """Keep fixture paths intact and redirect other absolute paths."""
@@ -311,8 +314,8 @@ class FrontendProcesses:
 
     def __init__(self, directory: Path, stop_flag: str) -> None:
         """Select which stock flag the first frontend process creates."""
-        self.directory = directory
-        self.stop_flag = stop_flag
+        self.directory: Path = directory
+        self.stop_flag: str = stop_flag
         self.calls: list[tuple[list[str], dict[str, str]]] = []
 
     def __call__(
@@ -328,14 +331,13 @@ class FrontendProcesses:
         assert env is not None
         self.calls.append((list(command), dict(env)))
         flag = self.stop_flag if len(self.calls) == 1 else ""
-        program = (
-            "import pathlib,sys; "
-            "flag=sys.argv[1]; "
-            "pathlib.Path(sys.argv[2],flag).touch() if flag else None; "
-            "raise SystemExit(7)"
-        )
         return runtime.launch_process(
-            [sys.executable, "-c", program, flag, str(self.directory)],
+            [
+                sys.executable,
+                str(EXECUTABLE_FIXTURES / "frontend_flag.py"),
+                flag,
+                str(self.directory),
+            ],
             env=env,
             stdout=stdout,
             stderr=stderr,
@@ -353,8 +355,7 @@ def test_frontend_flags_control_restarts_and_restore_caller_resources(
     userdata = tmp_path / "userdata"
     userdata.mkdir()
     executable = tmp_path / "batocera-settings-get"
-    executable.write_text(f"#!{sys.executable}\nprint('fr_FR')\n", encoding="utf-8")
-    executable.chmod(0o700)
+    fixture_executable(executable)
     monkeypatch.setenv("PATH", str(tmp_path))
     original_chdir = os.chdir
 
@@ -396,7 +397,7 @@ class SessionProcesses:
 
     def __init__(self, directory: Path) -> None:
         """Borrow the private session directory used for readiness effects."""
-        self.directory = directory
+        self.directory: Path = directory
         self.children: list[subprocess.Popen[bytes]] = []
         self.environments: list[dict[str, str]] = []
 
@@ -413,26 +414,16 @@ class SessionProcesses:
         assert env is not None
         self.environments.append(dict(env))
         if command[0] == "dbus-daemon":
-            program = (
-                "import socket,sys,time; "
-                "s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); time.sleep(60)"
-            )
+            program = EXECUTABLE_FIXTURES / "session_bus.py"
             arguments = [str(self.directory / "bus")]
         elif command[0] == "fixture-frontend":
-            program = (
-                "import json,os,pathlib,sys; "
-                "pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(os.environ))); "
-                "raise SystemExit(17)"
-            )
+            program = EXECUTABLE_FIXTURES / "session_frontend.py"
             arguments = [str(self.directory / "frontend.json")]
         else:
-            program = (
-                "import signal,time; "
-                "signal.signal(signal.SIGHUP,lambda *_:None); time.sleep(60)"
-            )
+            program = EXECUTABLE_FIXTURES / "session_daemon.py"
             arguments = []
         child = runtime.launch_process(
-            [sys.executable, "-c", program, *arguments],
+            [sys.executable, str(program), *arguments],
             env=env,
             stdout=stdout,
             stderr=stderr,
@@ -442,9 +433,9 @@ class SessionProcesses:
         return child
 
 
-def fixture_executable(path: Path, program: str) -> None:
-    """Write an owned executable running only the supplied local Python fixture."""
-    path.write_text(f"#!{sys.executable}\n{program}\n", encoding="utf-8")
+def fixture_executable(path: Path) -> None:
+    """Copy the maintained appliance-tool fixture under its required stock name."""
+    shutil.copyfile(EXECUTABLE_FIXTURES / "appliance_tool.py", path)
     path.chmod(0o700)
 
 
@@ -457,29 +448,8 @@ def test_session_startup_authenticates_before_frontend_and_revokes_resources(
     directory.mkdir()
     tools = paths.root / "tools"
     tools.mkdir()
-    fixture_executable(
-        tools / "xauth",
-        "import pathlib,sys; pathlib.Path(sys.argv[2]).write_bytes(b'fixture-cookie')",
-    )
-    fixture_executable(
-        tools / "xset",
-        "import os,pathlib; "
-        "assert pathlib.Path(os.environ['XAUTHORITY']).read_bytes()"
-        "==b'fixture-cookie'; "
-        "assert os.environ['DISPLAY']==':0'",
-    )
-    fixture_executable(
-        tools / "batocera-resolution",
-        "import pathlib,sys; "
-        f"pathlib.Path({str(directory / 'resolution.json')!r})"
-        ".write_text(repr(sys.argv[1:]))",
-    )
-    fixture_executable(
-        tools / "hotkeygen",
-        "import pathlib,sys; "
-        f"pathlib.Path({str(directory / 'context.txt')!r})"
-        ".write_text(repr(sys.argv[1:]))",
-    )
+    for name in ("xauth", "xset", "batocera-resolution", "hotkeygen"):
+        fixture_executable(tools / name)
     for name in ("pcm", "ctl"):
         paths.file(f"/usr/lib/alsa-lib/libasound_module_{name}_pulse.so")
 

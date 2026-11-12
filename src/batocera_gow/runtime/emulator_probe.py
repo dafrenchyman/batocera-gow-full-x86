@@ -1127,7 +1127,7 @@ class SDLDiscoveryMode:
     and its priority even when initialization fails; do not retain log bytes.
     """
 
-    CALLBACK = ctypes.CFUNCTYPE(
+    CALLBACK: ClassVar[type[CFuncPtr]] = ctypes.CFUNCTYPE(
         None, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p
     )
     MESSAGES: ClassVar[dict[bytes, str]] = {
@@ -1139,10 +1139,10 @@ class SDLDiscoveryMode:
 
     def __init__(self, library: ctypes.CDLL) -> None:
         """Borrow the current SDL logger and replace it until explicit close."""
-        self.library = library
+        self.library: ctypes.CDLL = library
         self.observed: dict[str, bool] = {}
-        self.original = self.CALLBACK()
-        self.userdata = ctypes.c_void_p()
+        self.original: CFuncPtr = self.CALLBACK()
+        self.userdata: ctypes.c_void_p = ctypes.c_void_p()
         library.SDL_LogGetOutputFunction.argtypes = [
             ctypes.POINTER(self.CALLBACK),
             ctypes.POINTER(ctypes.c_void_p),
@@ -1157,8 +1157,8 @@ class SDLDiscoveryMode:
         library.SDL_LogGetOutputFunction(
             ctypes.byref(self.original), ctypes.byref(self.userdata)
         )
-        self.priority = int(library.SDL_LogGetPriority(7))
-        self.callback = self.CALLBACK(self.observe)
+        self.priority: int = int(library.SDL_LogGetPriority(7))
+        self.callback: CFuncPtr = self.CALLBACK(self.observe)
         library.SDL_LogSetOutputFunction(self.callback, None)
         library.SDL_LogSetPriority(7, min(self.priority, 2))
 
@@ -1213,13 +1213,15 @@ class SDLGamepadDiscovery:
 
     def __init__(self, sdl: JoystickDiscoveryAPI, device: int) -> None:
         """Borrow discovery calls and bind only the suite's kernel device number."""
+        self.sdl: JoystickDiscoveryAPI
+        self.device: int
         self.sdl, self.device = sdl, device
         self.evidence: dict[str, object] = {
             "polls": 0,
             "first": None,
             "latest": None,
         }
-        self.polls = 0
+        self.polls: int = 0
 
     def poll(self) -> int | None:
         """Return SDL index plus one only on an exact character-device match.
@@ -1426,9 +1428,9 @@ class _LaunchTraceback:
     def __init__(self) -> None:
         """Initialize one isolated exception envelope's bounded public evidence."""
         self.frames: list[list[str | int]] = []
-        self.unknown_frames = False
-        self.frames_truncated = False
-        self.saw_frame = False
+        self.unknown_frames: bool = False
+        self.frames_truncated: bool = False
+        self.saw_frame: bool = False
         self.category: str | None = None
         self.number: int | None = None
 
@@ -1869,17 +1871,22 @@ class EmulatorProbe:
     ) -> None:
         """Configure an owned attempt without importing stock native libraries."""
         require(control in CONTROLS, "Unknown emulator negative control")
+        self.directory: Path
+        self.control: str
         self.directory, self.control = directory, control
-        self.case = emulator_case(case)
+        self.case: EmulatorCase = emulator_case(case)
         if self.case.backend == "libretro":
-            self.core_path = Path(self.case.core_path)
-            self.info_path = Path(self.case.info_path)
+            self.core_path: Path = Path(self.case.core_path)
+            self.info_path: Path = Path(self.case.info_path)
+        self.roms_view: Path
+        self.catalog_path: Path
+        self.reproduction: Path
         self.roms_view, self.catalog_path, self.reproduction = (
             roms_view,
             catalog_path,
             reproduction,
         )
-        self.reproduce_required = reproduce_required
+        self.reproduce_required: bool = reproduce_required
         self.pad: NativePad | None = None
         self.sdl: SDLAPI | None = None
         self.evdev: EvdevAPI
@@ -1896,7 +1903,7 @@ class EmulatorProbe:
         self.launcher_output: PrivateOutput | None = None
         self.launcher_start: int | None = None
         self.emulator_termination: str | None = None
-        self.termination_observed = False
+        self.termination_observed: bool = False
         self.emulator_fd: int | None = None
         self.duckstation_log_fd: int | None = None
         self.emulator_identity: ProcessIdentity | None = None
@@ -1905,12 +1912,12 @@ class EmulatorProbe:
         self.desktop: Desktop | None = None
         self.selection: MediaSelection
         self.profile_hash: str | None = None
-        self.profile_seeded = False
-        self.forced = False
+        self.profile_seeded: bool = False
+        self.forced: bool = False
         self.captures: dict[str, dict[str, object]] = {}
-        self.integrity = Probe()
+        self.integrity: Probe = Probe()
         self.process_observation_failure: dict[str, object] | None = None
-        self.boundary = "startup"
+        self.boundary: str = "startup"
         self.result: dict[str, object] = {
             "schema": 1,
             "status": "failed",

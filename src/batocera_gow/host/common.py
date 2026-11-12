@@ -25,7 +25,7 @@ class ProjectPaths:
 
     def __init__(self, root: Path, deployment_root: str | None = None) -> None:
         """Validate the selected root without running or modifying Git."""
-        self.root = root.resolve(strict=True)
+        self.root: Path = root.resolve(strict=True)
         metadata = self.root / ".git"
         if metadata.is_symlink() or not metadata.is_dir():
             message = "Select an independent project root with private .git metadata"
@@ -35,7 +35,7 @@ class ProjectPaths:
         ).exists():
             message = "Shared Git metadata is forbidden"
             raise ValueError(message)
-        self.deployment_root = deployment_root
+        self.deployment_root: str | None = deployment_root
         if deployment_root is not None:
             self._remote_path(deployment_root)
 

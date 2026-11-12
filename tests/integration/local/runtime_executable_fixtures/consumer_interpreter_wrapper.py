@@ -1,4 +1,8 @@
+#!/proc/self/exe
 """Hold the interpreter identity until instructed to exec the owned stock ELF."""
+
+# Linux resolves this interpreter from the Python caller without consulting PATH.
+# ruff: noqa: EXE003 - Linux Python callers select their own interpreter via procfs.
 
 import ctypes
 import os

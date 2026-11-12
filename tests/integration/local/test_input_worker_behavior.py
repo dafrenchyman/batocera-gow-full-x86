@@ -20,6 +20,8 @@ from batocera_gow.runtime import input_transport as transport
 from batocera_gow.runtime import input_worker
 from batocera_gow.runtime.x11_input import InputState
 
+EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
+
 
 class Desktop:
     """Observe desktop operations without opening a display or claiming XTEST proof."""
@@ -27,7 +29,7 @@ class Desktop:
     def __init__(self) -> None:
         """Begin with no recorded connection operations."""
         self.events: list[tuple[str, int, int]] = []
-        self.closes = 0
+        self.closes: int = 0
 
     def key(self, code: int, *, pressed: bool) -> None:
         """Record the consumer-visible key transition."""
@@ -55,7 +57,7 @@ class Clock:
 
     def __init__(self) -> None:
         """Start the deterministic clock at zero seconds."""
-        self.now = 0.0
+        self.now: float = 0.0
         self.delays: list[float] = []
 
     def monotonic(self) -> float:
@@ -369,7 +371,7 @@ class BrokerProcesses:
         """Launch only fixed Python sleepers, never the appliance command supplied."""
         del command
         child = transport.start_process(
-            [sys.executable, "-c", "import time; time.sleep(60)"],
+            [sys.executable, str(EXECUTABLE_FIXTURES / "sleeper.py")],
             pass_fds=pass_fds,
             preexec_fn=preexec_fn,
         )

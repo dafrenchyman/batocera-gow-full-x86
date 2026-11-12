@@ -30,6 +30,7 @@ from batocera_gow.runtime.mounted_media import MediaSelection
 from batocera_gow.runtime.transport_probe import ProbeError, object_record
 
 if TYPE_CHECKING:
+    from _ctypes import CFuncPtr
     from ctypes import _Pointer
 
 
@@ -249,13 +250,15 @@ class CoreLibrary:
 
     def __init__(self, name: bytes | None, version: bytes | None) -> None:
         """Keep the C callback and its backing byte strings alive during the query."""
+        self.name: bytes | None
+        self.version: bytes | None
         self.name, self.version = name, version
 
         def information(pointer: "_Pointer[emulator.CoreInfo]") -> None:
             pointer.contents.library_name = self.name
             pointer.contents.library_version = self.version
 
-        self.retro_get_system_info = ctypes.CFUNCTYPE(
+        self.retro_get_system_info: CFuncPtr = ctypes.CFUNCTYPE(
             None, ctypes.POINTER(emulator.CoreInfo)
         )(information)
 
@@ -467,6 +470,9 @@ class Classifier:
 
     def __init__(self, final: int, pad: int, *, keyboard: bool) -> None:
         """Configure the independently expected final and gamepad classifications."""
+        self.final: int
+        self.pad: int
+        self.keyboard: bool
         self.final, self.pad, self.keyboard = final, pad, keyboard
 
     def from_device_number(

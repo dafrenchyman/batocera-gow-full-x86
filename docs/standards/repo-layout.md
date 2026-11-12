@@ -28,11 +28,12 @@ Selected maintained paths and generated-data locations are shown below, not ever
 |   |   |-- builder/          # Image and container build tests
 |   |   |-- runtime/          # Packaged stock-runtime tests
 |   |   `-- wolf/             # Explicitly authorized live-Wolf tests
-|   `-- assets/               # Maintained input and media-selection fixtures
+|   `-- assets/               # Maintained input/media fixtures and standalone diagnostics
 |-- scripts/                 # Repository tooling, including the line-coverage gate
 |-- docs/
 |   |-- standards/            # Engineering and repository policy
 |   |-- current/              # Present behavior, operations and tooling
+|   |-- research/             # Standalone investigations without a spec
 |   |-- adr/                  # Architectural decision records
 |   |-- active/               # Active specs and epics, as defined by the lifecycle
 |   `-- completed/            # Completed planning and delivery records
@@ -71,7 +72,11 @@ The final image does not contain the whole `src/` tree or a project virtualenv. 
 
 For example, `build-assets/runtime/entrypoint.sh` becomes `/opt/gow-full-x86/entrypoint.sh`, while `build-assets/runtime/emulator-wrappers/duckstation-qt` becomes `/opt/gow-full-x86/emulator-wrappers/duckstation-qt`. The thin `.py` launchers beside them invoke the staged package using stock Python, without replacing stock Python packages.
 
+Emulator entry-point assets use `<emulator>_launcher.py`: [DuckStation](../../build-assets/runtime/duckstation_launcher.py) and [Xenia](../../build-assets/runtime/xenia_launcher.py). They load the corresponding `<emulator>_wrapper.py` runtime modules, which own the compatibility logic. The naming does not imply identical launch timing: DuckStation wraps the generated executable after configgen, while Xenia checks Winebus before stock `emulatorlauncher` and configgen.
+
 `src/batocera_gow/host/`, `src/batocera_gow/builder/` and `src/batocera_gow/provenance.py` are not staged into the final image. Neither are the test suites, `tests/assets/media/`, repository scripts, manifests, lockfile, development dependencies or private environment settings. `build-assets/release.json`, `builder.Dockerfile` and `bridge.nix` control the build; those files are not themselves installed into the final image.
+
+The standalone Windows SDL diagnostic source and cross-builder live in `tests/assets/windows-sdl-probe/`, with the repository build command in `scripts/build-windows-sdl-probe.sh` and opt-in process checks in `tests/integration/runtime/test_windows_sdl_probe.py`. That nested diagnostic directory is not staged into Batocera. Its executable, build information and license notices are generated under `output/windows-sdl-probe/`; it neither replaces the normal builder nor adds dependencies to the application.
 
 The separate Debian builder image does copy all of `src/` into `/opt/project-source/src/` and installs the project into its own virtualenvs. That is a build environment, not a layer inherited by the final Batocera image. The final root starts from complete stock Batocera userspace and boot files, then adds the project runtime and Nix closure. See [the build flow](../../README.md#local-image-build).
 
@@ -102,6 +107,8 @@ The runtime package selection is [bridge.nix](../../build-assets/bridge.nix), co
 ## Documentation and planning
 
 Keep standards in `docs/standards/`, qualifying architectural decisions in `docs/adr/`, and current behavior in `docs/current/`. The [lifecycle reference](../../.agents/skills/_shared/lifecycle.md) owns planning paths, states and whole-folder moves. The [original full-x86 workspace](../completed/specs/gow-full-x86/spec.md) retains its legacy ledger and historical evidence under the single `docs/` root.
+
+Standalone investigations requested without a specification belong in `docs/research/`. Keep methods, findings, rejected explanations and unresolved questions there; current topics link to the relevant result and standards retain verified reusable conclusions. A research record does not require a placeholder spec or authorize implementation.
 
 Use root `GLOSSARY.md` for domain definitions once established. Domain-modeling owns terminology and qualifying ADRs. Do not duplicate lifecycle policy or create a second execution ledger here.
 

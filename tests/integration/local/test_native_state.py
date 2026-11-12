@@ -138,14 +138,13 @@ def test_fifo_lease_refusal_is_bounded_in_a_real_process(tmp_path: Path) -> None
     lease = tmp_path / "lease"
     os.mkfifo(lease, 0o600)
     # Fixed interpreter and program, no shell; the temporary lease is environment data.
-    process = subprocess.run(
+    process = subprocess.run(  # noqa: S603 - Fixed interpreter and maintained permission fixture.
         [
             sys.executable,
             "-B",
-            "-c",
-            (
-                "from batocera_gow.runtime.native_diagnostics "
-                "import input_permitted; input_permitted()"
+            str(
+                Path(__file__).with_name("native_executable_fixtures")
+                / "check_input_permission.py"
             ),
         ],
         env=dict(os.environ, GOW_NATIVE_LEASE=str(lease)),

@@ -200,7 +200,7 @@ class Inventory:
 
     def __init__(self, root: Path) -> None:
         """Borrow a root path; capture never changes its bytes or metadata."""
-        self.root = root
+        self.root: Path = root
 
     def capture(self) -> Snapshot:
         """Capture ownership, nanosecond times, xattrs, links and content hashes."""

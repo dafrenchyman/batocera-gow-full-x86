@@ -7,7 +7,12 @@ vendored emulator implementation. Recheck ordering and attributes on upgrades.
 
 import ctypes
 import os
-from typing import Protocol, Self
+from typing import TYPE_CHECKING, ClassVar, Protocol, Self
+
+if TYPE_CHECKING:
+    # The stubs expose the inherited ctypes field contract only through this alias.
+    from collections.abc import Sequence
+    from ctypes import _CDataType
 
 RGBA_BITS = 8
 TRUE_COLOR = 4
@@ -52,7 +57,9 @@ class VisualError(RuntimeError):
 class VisualInfo(ctypes.Structure):
     """XVisualInfo's Xlib ABI, including native unsigned-long visual IDs."""
 
-    _fields_ = [
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = [
         ("visual", ctypes.c_void_p),
         ("visualid", ctypes.c_ulong),
         ("screen", ctypes.c_int),
@@ -75,9 +82,9 @@ class LiveVisual:
 
     def __init__(self) -> None:
         """Load stock client libraries and own a fresh authenticated X connection."""
-        self.x = ctypes.CDLL("libX11.so.6")
+        self.x: ctypes.CDLL = ctypes.CDLL("libX11.so.6")
         try:
-            self.egl = ctypes.CDLL("libEGL.so")
+            self.egl: ctypes.CDLL = ctypes.CDLL("libEGL.so")
         except OSError:
             self.egl = ctypes.CDLL("libEGL.so.1")
         pointer = ctypes.c_void_p
@@ -122,7 +129,7 @@ class LiveVisual:
             message = "Cannot authenticate to the current X11 display"
             raise VisualError(message)
         self.display: int | None = None
-        self.initialized = False
+        self.initialized: bool = False
 
     def __enter__(self) -> Self:
         """Borrow this connection for one discovery operation."""

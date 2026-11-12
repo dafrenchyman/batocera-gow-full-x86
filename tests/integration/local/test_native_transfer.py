@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,10 @@ from batocera_gow.host.native_remote import NativeError, record, sequence, text
 from batocera_gow.provenance import INPUT_FILES, declared_inputs, tree_source
 from batocera_gow.runtime.media_catalog import EMULATOR_CASES, load_catalog
 from batocera_gow.runtime.mounted_media import ContentRoots
+from tests.integration.local.build_executable_fixtures import (
+    FIXTURES,
+    install_executable,
+)
 from tests.integration.local.test_native_integration import MatrixWorld, matrix_config
 
 
@@ -32,8 +37,8 @@ class Images:
 
     def __init__(self, inputs: str) -> None:
         """Observe only explicit saves through the local process boundary."""
-        self.saves = 0
-        self.inputs = inputs
+        self.saves: int = 0
+        self.inputs: str = inputs
 
     def inspect(self, image: str) -> dict[str, object]:
         """Observe only the requested immutable image."""
@@ -66,12 +71,12 @@ class Target:
 
     def __init__(self, *, present: bool = False, failure: str = "") -> None:
         """Retain independent foreign state and injected boundary failures."""
-        self.present = present
-        self.failure = failure
+        self.present: bool = present
+        self.failure: str = failure
         self.states: dict[str, str] = {"foreign-state": "foreign-owner"}
         self.actions: list[str] = []
-        self.archive = bytearray()
-        self.loads = 0
+        self.archive: bytearray = bytearray()
+        self.loads: int = 0
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Expose state and integrity results independently of host sequencing."""
@@ -156,8 +161,8 @@ class FilesystemTarget(Target):
     def __init__(self, root: Path, *, busy_after_chunk: bool) -> None:
         """Keep external service observations independent of filesystem admission."""
         super().__init__()
-        self.root = root
-        self.busy_after_chunk = busy_after_chunk
+        self.root: Path = root
+        self.busy_after_chunk: bool = busy_after_chunk
         self.offsets: list[int] = []
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
@@ -253,30 +258,9 @@ def test_large_archive_preparation_consumes_checked_chunks_and_cleans_partial_st
         stream.write(b"\x00\xfflast-chunk\n")
     receipt = tmp_path / "load-receipt"
     executable = tmp_path / "docker"
-    executable.write_text(
-        f"#!{sys.executable}\n"
-        "import gzip, hashlib, io, json, pathlib, shutil, sys\n"
-        "if sys.argv[1:3] == ['image', 'save']:\n"
-        "    assert sys.argv[3:] == ['sha256:' + 'a' * 64]\n"
-        f"    with pathlib.Path({str(source)!r}).open('rb') as source:\n"
-        "        shutil.copyfileobj(source, sys.stdout.buffer)\n"
-        "    sys.exit(0)\n"
-        "assert sys.argv[1:] == ['image', 'load']\n"
-        "encoded = sys.stdin.buffer.read()\n"
-        "with gzip.GzipFile(fileobj=io.BytesIO(encoded)) as actual, "
-        f"pathlib.Path({str(source)!r}).open('rb') as expected:\n"
-        "    digest = hashlib.sha256()\n"
-        "    while block := expected.read(1048576):\n"
-        "        assert actual.read(len(block)) == block\n"
-        "        digest.update(block)\n"
-        "    assert actual.read(1) == b''\n"
-        f"pathlib.Path({str(receipt)!r}).write_text(json.dumps({{\n"
-        "    'raw_sha256': digest.hexdigest(), 'encoded_bytes': len(encoded),\n"
-        "    'encoded_sha256': hashlib.sha256(encoded).hexdigest()\n"
-        "}))\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o700)
+    install_executable("large_transfer_docker.py", executable)
+    monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_SOURCE", str(source))
+    monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_RECEIPT", str(receipt))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     root = tmp_path / "shared"
     foreign = root / "test-runs/foreign-state"
@@ -336,34 +320,7 @@ def test_large_archive_preparation_consumes_checked_chunks_and_cleans_partial_st
 def docker_save_child(tmp_path: Path) -> list[str]:
     """Run an executable image producer with binary output and private failures."""
     child = tmp_path / "selected docker.py"
-    child.write_text(
-        "import os, pathlib, sys, time\n"
-        f"pathlib.Path({str(child.with_suffix('.pid'))!r}).write_text(str(os.getpid()))\n"
-        "mode, operation, action, image = sys.argv[1:]\n"
-        "assert (operation, action) == ('image', 'save')\n"
-        "assert image in ('sha256:fixture', 'sha256:' + 'a' * 64)\n"
-        "if mode in ('raw-limit', 'raw-over', 'encoded-over'):\n"
-        "    count = 4096 + int(mode == 'raw-over')\n"
-        "    data = os.urandom(count) if mode == 'encoded-over' else b'\\0' * count\n"
-        "    os.write(1, data)\n"
-        "    if mode == 'raw-over':\n"
-        "        time.sleep(60)\n"
-        "    sys.exit(0)\n"
-        "if mode != 'empty-timeout':\n"
-        "    os.write(1, b'archive\\x00\\xff\\n')\n"
-        "if mode == 'closed-timeout':\n"
-        "    os.close(1)\n"
-        "if mode == 'busy-timeout':\n"
-        "    while True:\n"
-        "        os.write(1, b'\\0' * 1024)\n"
-        "        time.sleep(0.01)\n"
-        "if mode in ('timeout', 'closed-timeout', 'empty-timeout'):\n"
-        "    time.sleep(60)\n"
-        "if mode == 'failure':\n"
-        "    print('synthetic-private-diagnostic', file=sys.stderr)\n"
-        "    sys.exit(17)\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(FIXTURES / "docker_save_producer.py", child)
     return [sys.executable, str(child)]
 
 
@@ -498,7 +455,9 @@ def test_save_bounds_raw_producer_and_compressed_storage_before_writing(
 
 
 @pytest.fixture
-def docker_archive_child(tmp_path: Path) -> tuple[Path, Path, Path]:
+def docker_archive_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path]:
     """Build a genuine one-layer Docker-save tar and an independent load consumer."""
     layer_bytes = io.BytesIO()
     with tarfile.open(fileobj=layer_bytes, mode="w") as layer:
@@ -537,49 +496,9 @@ def docker_archive_child(tmp_path: Path) -> tuple[Path, Path, Path]:
             archive.addfile(member, io.BytesIO(data))
     receipt = tmp_path / "consumed-docker-save.json"
     child = tmp_path / "docker"
-    child.write_text(
-        f"#!{sys.executable}\n"
-        "import gzip, hashlib, io, json, pathlib, shutil, sys, tarfile\n"
-        "if sys.argv[1:3] == ['image', 'save']:\n"
-        "    assert sys.argv[3:] == ['sha256:' + 'a' * 64]\n"
-        f"    with pathlib.Path({str(source)!r}).open('rb') as source:\n"
-        "        shutil.copyfileobj(source, sys.stdout.buffer)\n"
-        "    sys.exit(0)\n"
-        "assert sys.argv[1:] == ['image', 'load']\n"
-        "encoded = sys.stdin.buffer.read()\n"
-        "raw = gzip.decompress(encoded)\n"
-        "with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:\n"
-        "    with archive.extractfile('manifest.json') as stream:\n"
-        "        manifest, = json.load(stream)\n"
-        "    assert manifest['RepoTags'] == []\n"
-        "    assert manifest['Layers'] == ['layer/layer.tar']\n"
-        "    with archive.extractfile(manifest['Config']) as stream:\n"
-        "        config_data = stream.read()\n"
-        "    expected_config_name = hashlib.sha256(config_data).hexdigest() + '.json'\n"
-        "    assert manifest['Config'] == expected_config_name\n"
-        "    config = json.loads(config_data)\n"
-        "    assert config['architecture'] == 'amd64' and config['os'] == 'linux'\n"
-        "    with archive.extractfile('layer/layer.tar') as stream:\n"
-        "        layer_data = stream.read()\n"
-        "    assert config['rootfs'] == {'type': 'layers', 'diff_ids': "
-        "['sha256:' + hashlib.sha256(layer_data).hexdigest()]}\n"
-        "with tarfile.open(fileobj=io.BytesIO(layer_data), mode='r:') as layer:\n"
-        "    assert layer.getnames() == ['usr/bin/fixture', 'fixture-link']\n"
-        "    member = layer.getmember('usr/bin/fixture')\n"
-        "    assert (member.uid, member.gid, member.mode, member.mtime) == "
-        "(123, 456, 0o751, 1700000123)\n"
-        "    with layer.extractfile(member) as stream:\n"
-        "        assert stream.read() == b'stock\\x00\\xffpayload\\n'\n"
-        "    link = layer.getmember('fixture-link')\n"
-        "    assert link.issym() and link.linkname == 'usr/bin/fixture'\n"
-        f"pathlib.Path({str(receipt)!r}).write_text(json.dumps({{\n"
-        "    'encoded_sha256': hashlib.sha256(encoded).hexdigest(),\n"
-        "    'encoded_bytes': len(encoded),\n"
-        "    'raw_sha256': hashlib.sha256(raw).hexdigest()\n"
-        "}))\n",
-        encoding="utf-8",
-    )
-    child.chmod(0o700)
+    install_executable("archive_transfer_docker.py", child)
+    monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_SOURCE", str(source))
+    monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_RECEIPT", str(receipt))
     return child, source, receipt
 
 
@@ -643,8 +562,8 @@ class TransferClock:
 
     def __init__(self) -> None:
         """Start a deterministic transfer with no elapsed inter-operation delay."""
-        self.value = 1000.0
-        self.pending = 0.0
+        self.value: float = 1000.0
+        self.pending: float = 0.0
 
     def monotonic(self) -> float:
         """Apply accumulated upload time at the next session decision boundary."""
@@ -673,9 +592,9 @@ class TimedFilesystemTarget(FilesystemTarget):
     ) -> None:
         """Inject upload, final discovery and load elapsed seconds at their seams."""
         super().__init__(root, busy_after_chunk=False)
-        self.clock = clock
-        self.timing = timing
-        self.load_failure = failure
+        self.clock: TransferClock = clock
+        self.timing: tuple[float, float, float] = timing
+        self.load_failure: NativeError | None = failure
         self.load_allowances: list[tuple[object, float]] = []
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
@@ -942,10 +861,10 @@ class SessionWorld(MatrixWorld):
     def __init__(self, *, mismatch: bool = False) -> None:
         """Choose whether a remote consumer deliberately returns another PSX disc."""
         super().__init__()
-        self.reservation_target = Target(present=True)
+        self.reservation_target: Target = Target(present=True)
         self.psx_cases: set[str] = set()
         self.receiver: str | None = None
-        self.mismatch = mismatch
+        self.mismatch: bool = mismatch
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Dispatch real session/coordinator requests at the external transport seam."""

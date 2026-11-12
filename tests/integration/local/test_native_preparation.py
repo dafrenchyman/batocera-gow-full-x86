@@ -14,6 +14,7 @@ from batocera_gow.host.native_preparation import open_native_session
 from batocera_gow.host.native_remote import NativeError
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.provenance import INPUT_FILES, declared_inputs, tree_source
+from tests.integration.local.build_executable_fixtures import FIXTURES
 
 
 class LocalImage:
@@ -21,7 +22,7 @@ class LocalImage:
 
     def __init__(self, image: str, *, inputs: str = "", source: str = "b" * 40) -> None:
         """Retain the supplied actual image identity and all inspection requests."""
-        self.image = image
+        self.image: str = image
         self.calls: list[str] = []
         self.labels: dict[str, object] = {
             "org.opencontainers.image.revision": source,
@@ -241,16 +242,10 @@ def test_native_consumers_use_selected_file_docker_snapshot(
     """Selected-file Docker reaches freshness without ambient settings rereads."""
     root, manifest, stage = built_checkout
     marker = tmp_path / "docker-request.json"
-    docker = tmp_path / "docker.py"
-    docker.write_text(
-        "import json,pathlib,sys\n"
-        f"pathlib.Path({str(marker)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        "print('[]')\n",
-        encoding="utf-8",
-    )
+    docker = FIXTURES / "inspect_docker.py"
     dotenv = tmp_path / "selected.env"
     values = {
-        "DOCKER": shlex.join([sys.executable, str(docker)]),
+        "DOCKER": shlex.join([sys.executable, str(docker), str(marker)]),
         "BATOCERA_GOW_SSH_TARGET": "fixture",
         "BATOCERA_GOW_HOST_ROOT": "/owned",
         "BATOCERA_GOW_BUILD_MANIFEST": str(manifest),

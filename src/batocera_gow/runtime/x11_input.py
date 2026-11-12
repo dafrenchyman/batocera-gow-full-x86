@@ -106,6 +106,8 @@ class XTestSink:
             error_message = f"cannot open authenticated X display {display!r}"
             raise RuntimeError(error_message)
         try:
+            self._minimum: int
+            self._maximum: int
             self._minimum, self._maximum = self._validate_extension()
         except BaseException:
             self.close()
@@ -144,8 +146,8 @@ class XTestSink:
         if not x11_name or not xtst_name:
             error_message = "the input worker requires libX11 and libXtst"
             raise RuntimeError(error_message)
-        self._x11 = ctypes.CDLL(x11_name)
-        self._xtst = ctypes.CDLL(xtst_name)
+        self._x11: ctypes.CDLL = ctypes.CDLL(x11_name)
+        self._xtst: ctypes.CDLL = ctypes.CDLL(xtst_name)
         pointer = ctypes.c_void_p
         integer = ctypes.c_int
         uint = ctypes.c_uint
@@ -247,11 +249,11 @@ class InputState:
 
     def __init__(self, sink: InputSink) -> None:
         """Borrow a sink; closing state releases holds but never closes the sink."""
-        self._sink = sink
+        self._sink: InputSink = sink
         self._sources: dict[str, _Source] = {}
         self._counts: dict[tuple[str, int], int] = {}
         self._dropped: set[str] = set()
-        self._closed = False
+        self._closed: bool = False
 
     def _emit(self, token: tuple[str, int], *, pressed: bool) -> None:
         kind, code = token

@@ -11,6 +11,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -31,7 +32,11 @@ from batocera_gow.runtime import x11_input
 
 if TYPE_CHECKING:
     # ctypes has no public generic annotation for the pointers its callbacks use.
+    from _ctypes import CFuncPtr as _CFuncPtr
+    from collections.abc import Callable
     from ctypes import _Pointer
+
+    from batocera_gow.runtime.udev_input import UdevPublisher
 
 
 class XTestLibrary(ctypes.CDLL):
@@ -42,22 +47,26 @@ class XTestLibrary(ctypes.CDLL):
         """Expose no real shared library or desktop connection."""
         self.version: tuple[int, int] = (2, 1)
         self.bounds: tuple[int, int] = (8, 255)
-        self.available = True
-        self.opened = True
-        self.accept = True
+        self.available: bool = True
+        self.opened: bool = True
+        self.accept: bool = True
         self.authorities: list[str | None] = []
         self.events: list[tuple[str, int, int]] = []
-        self.closes = 0
-        self.XOpenDisplay = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p)(
-            self.open
+        self.closes: int = 0
+        self.XOpenDisplay: _CFuncPtr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_char_p
+        )(self.open)
+        self.XCloseDisplay: _CFuncPtr = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(
+            self.close
         )
-        self.XCloseDisplay = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(self.close)
         integer_pointer = ctypes.POINTER(ctypes.c_int)
-        self.XDisplayKeycodes = ctypes.CFUNCTYPE(
+        self.XDisplayKeycodes: _CFuncPtr = ctypes.CFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, integer_pointer, integer_pointer
         )(self.keycodes)
-        self.XFlush = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(self.flush)
-        self.XTestQueryExtension = ctypes.CFUNCTYPE(
+        self.XFlush: _CFuncPtr = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(
+            self.flush
+        )
+        self.XTestQueryExtension: _CFuncPtr = ctypes.CFUNCTYPE(
             ctypes.c_int,
             ctypes.c_void_p,
             integer_pointer,
@@ -65,13 +74,13 @@ class XTestLibrary(ctypes.CDLL):
             integer_pointer,
             integer_pointer,
         )(self.query)
-        self.XTestFakeKeyEvent = ctypes.CFUNCTYPE(
+        self.XTestFakeKeyEvent: _CFuncPtr = ctypes.CFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
         )(self.key)
-        self.XTestFakeButtonEvent = ctypes.CFUNCTYPE(
+        self.XTestFakeButtonEvent: _CFuncPtr = ctypes.CFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
         )(self.button)
-        self.XTestFakeRelativeMotionEvent = ctypes.CFUNCTYPE(
+        self.XTestFakeRelativeMotionEvent: _CFuncPtr = ctypes.CFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_ulong
         )(self.motion)
 
@@ -279,10 +288,10 @@ class PixelLibrary(ctypes.CDLL):
     # CDLL initialization loads a library; this fixture owns only its pixel buffer.
     def __init__(self) -> None:  # pyright: ignore[reportMissingSuperCall]
         """Use two known colors and poisoned stride padding, not derived pixels."""
-        self.pixels = ctypes.create_string_buffer(
+        self.pixels: ctypes.Array[ctypes.c_char] = ctypes.create_string_buffer(
             b"\x00\x00\xff\x00\x00\xff\x00\x00PAD!"
         )
-        self.image = diagnostics.XImage()
+        self.image: diagnostics.XImage = diagnostics.XImage()
         self.image.data = ctypes.addressof(self.pixels)
         self.image.bits_per_pixel = 32
         self.image.byte_order = 0
@@ -291,13 +300,17 @@ class PixelLibrary(ctypes.CDLL):
         self.image.green_mask = 0xFF00
         self.image.blue_mask = 0xFF
         self.dimensions: tuple[int, int] = (2, 1)
-        self.destroyed = 0
-        self.closed = 0
-        self.XDisplayWidth = self.width
-        self.XDisplayHeight = self.height
-        self.XGetImage = self.get_image
-        self.XDestroyImage = self.destroy_image
-        self.XCloseDisplay = self.close_display
+        self.destroyed: int = 0
+        self.closed: int = 0
+        self.XDisplayWidth: Callable[[int, int], int] = self.width
+        self.XDisplayHeight: Callable[[int, int], int] = self.height
+        self.XGetImage: Callable[
+            [int, int, int, int, int, int, int, int], _Pointer[diagnostics.XImage]
+        ] = self.get_image
+        self.XDestroyImage: Callable[[_Pointer[diagnostics.XImage]], int] = (
+            self.destroy_image
+        )
+        self.XCloseDisplay: Callable[[int], int] = self.close_display
 
     def width(self, display: int, screen: int) -> int:
         """Return the externally reported display width."""
@@ -346,10 +359,10 @@ class PixelDesktop(diagnostics.Desktop):
         self, library: PixelLibrary
     ) -> None:
         """Borrow fixture pixels while owning the synthetic connection handle."""
-        self.x = library
-        self.display = 123
-        self.screen = 0
-        self.root = 456
+        self.x: ctypes.CDLL = library
+        self.display: int | None = 123
+        self.screen: int = 0
+        self.root: int = 456
 
 
 def test_screenshot_decodes_stride_and_publishes_private_exclusive_png(
@@ -417,17 +430,9 @@ def capture_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Install a local child program at the configured diagnostic launcher seam."""
     launcher = tmp_path / "launcher"
     launcher.mkdir()
-    (launcher / "native_diagnostics.py").write_text(
-        "import json,os,sys,time\n"
-        "mode = os.environ['FIXTURE_CAPTURE_MODE']\n"
-        "if mode == 'timeout': time.sleep(60)\n"
-        "if mode == 'failure':\n"
-        "    sys.stderr.write('private-native-detail')\n"
-        "    raise SystemExit(7)\n"
-        "if mode == 'malformed': print('not json')\n"
-        "elif mode == 'array': print('[]')\n"
-        "else: print(json.dumps({'path':'fixture.png','width':2,'height':1}))\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        Path(__file__).with_name("native_executable_fixtures") / "capture_launcher.py",
+        launcher / "native_diagnostics.py",
     )
     monkeypatch.setattr(diagnostics, "RUNTIME_ROOT", launcher)
     return launcher
@@ -470,8 +475,10 @@ class ObservationDesktop(diagnostics.Desktop):
         self, failure: OSError | ValueError | diagnostics.DiagnosticError | None
     ) -> None:
         """Avoid connecting to the host display."""
-        self.failure = failure
-        self.closed = False
+        self.failure: OSError | ValueError | diagnostics.DiagnosticError | None = (
+            failure
+        )
+        self.closed: bool = False
 
     def active_pid(self) -> int | None:
         """Return no active owned window, or the configured external failure."""
@@ -550,16 +557,16 @@ class PipeSource(broker.Source):
         self, name: str, reader: int, creator: int, *, final: bool = True
     ) -> None:
         """Transfer only fixture pipe handles, without touching devices or sysfs."""
-        self.sysname = name
-        self.reader = reader
-        self.creator = creator
-        self.node = None
-        self.udev = None
-        self.final = final
-        self.sent = False
-        self.alive = True
-        self.closed = False
-        self.close_failure = False
+        self.sysname: str = name
+        self.reader: int | None = reader
+        self.creator: int | None = creator
+        self.node: broker.EventNode | None = None
+        self.udev: UdevPublisher | None = None
+        self.final: bool = final
+        self.sent: bool = False
+        self.alive: bool = True
+        self.closed: bool = False
+        self.close_failure: bool = False
 
     def valid(self) -> bool:
         """Expose an independently controlled creator-lifetime observation."""
@@ -731,15 +738,15 @@ class EventLibrary(ctypes.CDLL):
         self, events: list[probe_module.XEvent]
     ) -> None:
         """Retain a finite independent sequence of server observations."""
-        self.events = deque(events)
-        self.closes = 0
-        self.destroy_failure = False
-        self.XPending = self.pending
-        self.XNextEvent = ctypes.CFUNCTYPE(
+        self.events: deque[probe_module.XEvent] = deque(events)
+        self.closes: int = 0
+        self.destroy_failure: bool = False
+        self.XPending: Callable[[int], int] = self.pending
+        self.XNextEvent: _CFuncPtr = ctypes.CFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(probe_module.XEvent)
         )(self.next_event)
-        self.XDestroyWindow = self.destroy
-        self.XCloseDisplay = self.close_display
+        self.XDestroyWindow: Callable[[int, int], int] = self.destroy
+        self.XCloseDisplay: Callable[[int], int] = self.close_display
 
     def pending(self, display: int) -> int:
         """Report whether another external event is queued."""
@@ -777,12 +784,12 @@ class EventReceiver(probe_module.Receiver):
         self, library: EventLibrary
     ) -> None:
         """Own a synthetic window and diagnostic key allowlist."""
-        self.x = library
-        self.display = 123
-        self.window = 456
-        self.names = {38: "Control_L", 96: "F12"}
-        self.origin = time.monotonic()
-        self.unknown = 0
+        self.x: ctypes.CDLL = library
+        self.display: int | None = 123
+        self.window: int = 456
+        self.names: dict[int, str] = {38: "Control_L", 96: "F12"}
+        self.origin: float = time.monotonic()
+        self.unknown: int = 0
 
 
 def server_event(
@@ -878,7 +885,7 @@ class AtomLibrary(ctypes.CDLL):
     # CDLL initialization loads a library; atom identities here are local constants.
     def __init__(self) -> None:  # pyright: ignore[reportMissingSuperCall]
         """Keep distinct normal, fullscreen and modal atoms."""
-        self.XInternAtom = self.atom
+        self.XInternAtom: Callable[[int, bytes, int], int] = self.atom
 
     def atom(self, display: int, name: bytes, only_existing: int) -> int:
         """Resolve fixture properties using independently chosen server identities."""
@@ -896,9 +903,9 @@ class PropertyDesktop(diagnostics.Desktop):
     # Desktop initialization connects to X11; this fixture supplies local properties.
     def __init__(self) -> None:  # pyright: ignore[reportMissingSuperCall]
         """Start with a nonmodal fullscreen game window owned by PID 1234."""
-        self.x = AtomLibrary()
-        self.display = 123
-        self.root = 1
+        self.x: ctypes.CDLL = AtomLibrary()
+        self.display: int | None = 123
+        self.root: int = 1
         self.properties: dict[tuple[int, str], bytes | tuple[int, ...] | None] = {
             (1, "_NET_ACTIVE_WINDOW"): (2,),
             (2, "_NET_WM_PID"): (1234,),
@@ -906,8 +913,8 @@ class PropertyDesktop(diagnostics.Desktop):
             (2, "_NET_WM_STATE"): (12,),
             (2, "_NET_WM_NAME"): b"private selected game title",
         }
-        self.lose_focus = False
-        self.active_reads = 0
+        self.lose_focus: bool = False
+        self.active_reads: int = 0
 
     def property_value(
         self, window: int, name: str, *, length: int = 1
@@ -976,9 +983,9 @@ class FileNode(broker.EventNode):
     ) -> None:
         """Create and pin a file without allocating a character device."""
         path.write_bytes(b"owned-event-placeholder")
-        self.path = path
-        self.created = True
-        self.identity = broker.node_identity(path.lstat())
+        self.path: Path = path
+        self.created: bool = True
+        self.identity: tuple[int, int, int] | None = broker.node_identity(path.lstat())
 
 
 class IncompleteSource(broker.Source):
@@ -990,8 +997,8 @@ class IncompleteSource(broker.Source):
     def acquire(self, gid: int, *, suite: bool) -> None:
         """Leave partial resources for the Source constructor to unwind."""
         del gid, suite
-        self.node = FileNode(self.path)
-        self.reader = self.node.open()
+        self.node: broker.EventNode | None = FileNode(self.path)
+        self.reader: int | None = self.node.open()
         self.allocated.append(self.reader)
         message = "external device changed after opening"
         raise OSError(message)
@@ -1125,20 +1132,8 @@ def test_daemon_startup_requires_unique_owned_subscription_and_reaps_partial_chi
     children: list[subprocess.Popen[bytes]] = []
     original_popen = subprocess.Popen
     program = (
-        "import json,pathlib,signal,socket,sys\n"
-        "directory=pathlib.Path(sys.argv[1])\n"
-        "mode=sys.argv[2]\n"
-        "if mode == 'early-exit': raise SystemExit(7)\n"
-        "connection=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)\n"
-        "connection.bind(str(directory/'evmapy.socket'))\n"
-        "(directory/'ready').write_bytes(b'ready')\n"
-        "signal.signal(signal.SIGTERM,lambda *_: sys.exit(0))\n"
-        "while True:\n"
-        "    _,address=connection.recvfrom(65536)\n"
-        "    paths=['/fixture/event7'] if mode == 'owned' else ['/foreign/event']\n"
-        "    if mode == 'multiple': paths.append('/fixture/event7')\n"
-        "    payload=json.dumps([{'path':p} for p in paths]).encode()\n"
-        "    connection.sendto(payload,address)\n"
+        Path(__file__).with_name("native_executable_fixtures")
+        / "evmapy_subscription.py"
     )
 
     def start(
@@ -1146,7 +1141,7 @@ def test_daemon_startup_requires_unique_owned_subscription_and_reaps_partial_chi
     ) -> subprocess.Popen[bytes]:
         assert command == ["/usr/bin/evmapy"]
         child = original_popen(
-            [sys.executable, "-c", program, str(runtime), subscription],
+            [sys.executable, str(program), str(runtime), subscription],
             stdout=stdout,
             stderr=stderr,
         )

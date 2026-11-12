@@ -157,6 +157,9 @@ class Deployment:
             fail("deployment root overlaps native home")
         if root == PROTECTED or root in PROTECTED.parents or PROTECTED in root.parents:
             fail("deployment root overlaps protected state")
+        self.root: Path
+        self.home: Path
+        self.config: Path
         self.root, self.home, self.config = root, home, config
 
     def ownership(self) -> dict[str, Json] | None:

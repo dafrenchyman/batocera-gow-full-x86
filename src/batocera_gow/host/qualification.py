@@ -106,13 +106,13 @@ class Qualification:
         artifacts: Artifacts,
     ) -> None:
         """Borrow verified inputs/checks; native factory must have no eager effects."""
-        self.snapshot = snapshot
-        self.verify_preservation = preservation
-        self.preservation = preservation()
-        self.local = local
-        self.packaged = packaged
-        self.native = native
-        self.artifacts = artifacts
+        self.snapshot: BuildSnapshot = snapshot
+        self.verify_preservation: Callable[[], dict[str, object]] = preservation
+        self.preservation: dict[str, object] = preservation()
+        self.local: CheckPhase = local
+        self.packaged: CheckPhase = packaged
+        self.native: Callable[[], AbstractContextManager[NativeSession]] = native
+        self.artifacts: Artifacts = artifacts
 
     def _assert_current(self) -> None:
         """Recheck source/stage and retained preservation bytes between phases."""

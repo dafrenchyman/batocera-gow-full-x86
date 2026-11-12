@@ -17,6 +17,7 @@ from batocera_gow.runtime import input_transport as broker
 
 EXPECTED_PID = 12345
 PIDFILE_REJECTION_EXIT = 42
+EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
 
 
 @pytest.fixture
@@ -95,12 +96,13 @@ class TestProcessBoundary:
     ) -> None:
         """Find a detached descendant without admitting siblings or the test process."""
         unrelated = start_process(sleep_command)
-        program = (
-            "import subprocess,sys,time; "
-            "p=subprocess.Popen(sys.argv[1:],start_new_session=True); "
-            "print(p.pid,flush=True); time.sleep(60)"
+        child = start_process(
+            [
+                sys.executable,
+                str(EXECUTABLE_FIXTURES / "detached_descendant.py"),
+                *sleep_command,
+            ]
         )
-        child = start_process([sys.executable, "-c", program, *sleep_command])
         assert child.stdout is not None
         descendant = int(child.stdout.readline())
         tree = broker.ProcessTree(child)
@@ -215,14 +217,12 @@ class TestPublicationCreatorBoundary:
         self, start_process: Callable[[list[str]], subprocess.Popen[bytes]]
     ) -> None:
         """Reject changed arguments, executable, start identity and exited creators."""
-        command = [sys.executable, "-c", "import time; time.sleep(60)"]
+        command = [sys.executable, str(EXECUTABLE_FIXTURES / "sleeper.py")]
         child = start_process(command)
         owned = broker.OwnedProcess(child.pid)
         try:
             assert broker.process_command_matches(owned, command)
-            assert not broker.process_command_matches(
-                owned, [sys.executable, "-c", "other"]
-            )
+            assert not broker.process_command_matches(owned, [*command, "other"])
             assert not broker.process_command_matches(
                 owned, ["/bin/true", *command[1:]]
             )
@@ -361,14 +361,10 @@ class TestPidfileBoundary:
         """Bound real FIFO rejection in an installed-package subprocess."""
         path = tmp_path / "hotkeygen.pid"
         os.mkfifo(path, 0o600)
-        program = (
-            "import os,sys; from pathlib import Path; "
-            "from batocera_gow.runtime import input_transport as broker\n"
-            "try: broker.read_pidfile(Path(sys.argv[1]),os.getuid())\n"
-            "except RuntimeError: raise SystemExit(42)\n"
-        )
         # Python executes fixed test code with a pytest-owned FIFO pathname.
         result = subprocess.run(  # noqa: S603
-            [sys.executable, "-c", program, str(path)], timeout=3, check=False
+            [sys.executable, str(EXECUTABLE_FIXTURES / "reject_pidfile.py"), str(path)],
+            timeout=3,
+            check=False,
         )
         assert result.returncode == PIDFILE_REJECTION_EXIT

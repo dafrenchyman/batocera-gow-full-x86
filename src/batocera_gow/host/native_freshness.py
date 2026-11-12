@@ -95,7 +95,7 @@ class DockerImages:
 
     def __init__(self, command: list[str]) -> None:
         """Borrow a trusted local Docker argv prefix without invoking a shell."""
-        self.command = tuple(command)
+        self.command: tuple[str, ...] = tuple(command)
 
     def inspect(self, image: str) -> dict[str, object]:
         """Inspect one immutable local image without pulling or changing tags."""

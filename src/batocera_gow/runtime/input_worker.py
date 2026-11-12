@@ -168,11 +168,11 @@ class Worker:
         sleep: Callable[[float], None],
     ) -> None:
         """Borrow factories and socket; own only acquired resources."""
-        self.sink_factory = sink_factory
-        self.authority_factory = authority_factory
-        self.monotonic = monotonic
-        self.sleep = sleep
-        self.connection = connection
+        self.sink_factory: Callable[[str, str], WorkerSink] = sink_factory
+        self.authority_factory: Callable[[int, int], int] = authority_factory
+        self.monotonic: Callable[[], float] = monotonic
+        self.sleep: Callable[[float], None] = sleep
+        self.connection: socket.socket = connection
         self.sources: dict[str, tuple[int, bytes]] = {}
         self.state: InputState | None = None
         self.sink: WorkerSink | None = None

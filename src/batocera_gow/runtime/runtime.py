@@ -22,10 +22,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from types import FrameType, new_class
-from typing import Never, Protocol, TextIO, runtime_checkable
+from typing import ClassVar, Never, Protocol, TextIO, runtime_checkable
 
-from .duckstation_install import install_override
 from .resources import RUNTIME_ROOT
+from .system_override import install_override
 
 HERE = RUNTIME_ROOT
 RELEASE = "43.1"
@@ -112,12 +112,15 @@ class StateInitializer:
 
     def __init__(self, uid: int, gid: int, home: Path = HOME) -> None:
         """Configure the mounted home and identities without changing state."""
+        self.uid: int
+        self.gid: int
+        self.home: Path
         self.uid, self.gid, self.home = uid, gid, home
-        self.final = home / "userdata"
-        self.work = home / ".gow-full-x86-init"
-        self.stage = self.work / "userdata"
-        self.seed = home / ".gow-full-x86-stock-seed"
-        self.marker = home / ".gow-full-x86-state.json"
+        self.final: Path = home / "userdata"
+        self.work: Path = home / ".gow-full-x86-init"
+        self.stage: Path = self.work / "userdata"
+        self.seed: Path = home / ".gow-full-x86-stock-seed"
+        self.marker: Path = home / ".gow-full-x86-state.json"
 
     def validate_outputs(self) -> None:
         """Require the populated release and nonempty stock identity outputs."""
@@ -313,12 +316,21 @@ class StateInitializer:
             message = "cannot safely prepare generated controller database"
             raise RuntimeError(message) from error
 
-    def install_duckstation_override(self) -> None:
-        """Install only the absent project PSX override before ES reads it."""
-        disposition = install_override(
-            self.home, self.uid, self.gid, HERE / "es_systems_gow_duckstation.cfg"
-        )
-        sys.stderr.write("DuckStation PSX override: " + disposition + "\n")
+    def install_emulator_overrides(self) -> None:
+        """Install absent project catalog additions before ES reads its systems."""
+        for system, filename, label in (
+            ("psx", "es_systems_gow_duckstation.cfg", "DuckStation PSX"),
+            ("xbox360", "es_systems_gow_xenia.cfg", "Xenia Xbox360"),
+        ):
+            disposition = install_override(
+                self.home,
+                self.uid,
+                self.gid,
+                HERE / filename,
+                system_name=system,
+                override_name=filename,
+            )
+            sys.stderr.write(label + " override: " + disposition + "\n")
 
     def populate(self) -> None:
         """Run stock SHARE population and check newly seeded ROM tree bytes."""
@@ -385,7 +397,7 @@ class StateInitializer:
             self.validate_outputs()
             self.links()
             self.prepare_generated_controller_db()
-            self.install_duckstation_override()
+            self.install_emulator_overrides()
             return
         self._require_uninitialized()
         self._seed_new()
@@ -393,7 +405,7 @@ class StateInitializer:
         self.validate_outputs()
         self.links()
         self.prepare_generated_controller_db()
-        self.install_duckstation_override()
+        self.install_emulator_overrides()
         self._publish_marker(expected)
 
     def _validate_marker(self, expected: Mapping[str, str | int]) -> None:
@@ -678,11 +690,11 @@ class ProcessSupervisor:
     ) -> None:
         """Configure process creation and timing without allocating resources."""
         self.children: list[subprocess.Popen[bytes]] = []
-        self.stopping = False
+        self.stopping: bool = False
         self.signal_number: int | None = None
-        self._process_factory = process_factory
-        self._monotonic = monotonic
-        self._sleep = sleep
+        self._process_factory: ProcessFactory = process_factory
+        self._monotonic: Callable[[], float] = monotonic
+        self._sleep: Callable[[float], None] = sleep
         self._handlers: dict[
             signal.Signals, Callable[[int, FrameType | None], object] | int | None
         ] = {}
@@ -1001,7 +1013,12 @@ class Session(ProcessSupervisor):
 class Frontend(ProcessSupervisor):
     """Manage stock ES restart, suspend and quit without appliance services."""
 
-    FLAGS = ("restart.please", "shutdown.please", "reboot.please", "suspend.please")
+    FLAGS: ClassVar[tuple[str, ...]] = (
+        "restart.please",
+        "shutdown.please",
+        "reboot.please",
+        "suspend.please",
+    )
 
     def run(
         self,

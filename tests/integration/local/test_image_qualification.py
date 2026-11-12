@@ -7,7 +7,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import textwrap
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -36,6 +35,7 @@ from tests.integration.local.test_native_integration import matrix_config
 from tests.integration.local.test_native_transfer import Images, SessionWorld
 
 ROOT = Path(__file__).resolve().parents[3]
+EXECUTABLE_FIXTURES = Path(__file__).with_name("qualification_executable_fixtures")
 
 
 @pytest.mark.parametrize("completion", ["normal", "timeout", "interruption"])
@@ -46,32 +46,10 @@ def test_fast_intermediate_exit_cannot_leak_detached_descendants(
     """Use a separate subreaper guardian so even a regressed owner cannot orphan."""
     marker = tmp_path / "started.json"
     target = tmp_path / "target.py"
-    target.write_text(
-        "import json, os, pathlib, signal, sys, time\n"
-        "assert sys.stdin.readline() == 'go\\n'\n"
-        f"marker = pathlib.Path({str(marker)!r})\n"
-        "root = os.getpid()\n"
-        "if os.fork():\n"
-        + (
-            "    while not marker.exists(): time.sleep(0.001)\n    os._exit(23)\n"
-            if completion == "normal"
-            else "    time.sleep(60)\n"
-        )
-        + "middle = os.getpid()\n"
-        "if os.fork(): os._exit(0)\n"
-        "os.setsid()\n"
-        "null = os.open(os.devnull, os.O_RDWR)\n"
-        "for number in (0, 1, 2): os.dup2(null, number)\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "temporary = marker.with_suffix('.tmp')\n"
-        "temporary.write_text(json.dumps([root, middle, os.getpid()]))\n"
-        "temporary.replace(marker)\n"
-        "time.sleep(60)\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(EXECUTABLE_FIXTURES / "detached_target.py", target)
     target.chmod(0o600)
     guardian = tmp_path / "guardian.py"
-    guardian.write_text(_guardian_program(), encoding="utf-8")
+    shutil.copyfile(EXECUTABLE_FIXTURES / "guardian.py", guardian)
     guardian.chmod(0o600)
     output = tmp_path / "guardian.json"
     errors = tmp_path / "guardian-errors"
@@ -84,6 +62,7 @@ def test_fast_intermediate_exit_cannot_leak_detached_descendants(
             str(marker),
             completion,
             child_signal,
+            str(EXECUTABLE_FIXTURES / "guard_idle.py"),
         ],
         os.environ,
         setsid=True,
@@ -103,102 +82,14 @@ def test_fast_intermediate_exit_cannot_leak_detached_descendants(
     assert observed["guardian_children_remaining"] == []
 
 
-def _guardian_program() -> str:
-    """Run the public owner in an independent process with unconditional rescue."""
-    return textwrap.dedent(
-        """\
-        import ctypes, json, os, pathlib, signal, sys, threading, time
-        from batocera_gow.host.qualification_checks import SystemProcesses
-        import subprocess
-
-        target, marker, completion, child_signal = sys.argv[1:]
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(36, 1, 0, 0, 0) != 0:
-            raise OSError(ctypes.get_errno(), 'guardian subreaper unavailable')
-        def children():
-            return [int(pid) for pid in pathlib.Path(
-                f'/proc/self/task/{os.getpid()}/children').read_text().split()]
-        def interrupt(number, frame):
-            raise KeyboardInterrupt('private interruption detail')
-        def deadline(number, frame):
-            raise TimeoutError('guardian deadline')
-        def send_interruption():
-            limit = time.monotonic() + 5
-            while not pathlib.Path(marker).exists() and time.monotonic() < limit:
-                time.sleep(0.01)
-            if pathlib.Path(marker).exists():
-                os.kill(os.getpid(), signal.SIGUSR1)
-        def absent(pid):
-            try: os.kill(pid, 0)
-            except ProcessLookupError: return True
-            return False
-        signal.signal(signal.SIGALRM, deadline)
-        signal.signal(signal.SIGUSR1, interrupt)
-        signal.alarm(12)
-        guard = os.fork()
-        if guard == 0:
-            os.setsid()
-            os.execl(
-                sys.executable, sys.executable, '-c', 'import time; time.sleep(60)')
-        trigger = threading.Thread(target=send_interruption)
-        observed = {}
-        try:
-            if child_signal == 'ignored':
-                signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-            if completion == 'interruption': trigger.start()
-            try:
-                result = SystemProcesses().run(
-                    [sys.executable, target], cwd=pathlib.Path(target).parent,
-                    environment=os.environ,
-                    timeout=0.5 if completion == 'timeout' else 8,
-                    data='go\\n')
-                observed['outcome'] = 'returned-' + str(result.returncode)
-            except subprocess.TimeoutExpired:
-                observed['outcome'] = 'timeout'
-            except KeyboardInterrupt:
-                observed['outcome'] = 'interruption'
-            pids = json.loads(pathlib.Path(marker).read_text())
-            observed['owned_processes_absent'] = all(absent(pid) for pid in pids)
-            observed['unrelated_guard_survived'] = not absent(guard)
-        finally:
-            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-            if trigger.is_alive(): trigger.join(timeout=5)
-            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-            limit = time.monotonic() + 3
-            while time.monotonic() < limit:
-                for pid in children():
-                    try: os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError: pass
-                try: pid, status = os.waitpid(-1, os.WNOHANG)
-                except ChildProcessError: break
-                if not pid: time.sleep(0.01)
-            observed['guardian_children_remaining'] = children()
-            signal.alarm(0)
-        print(json.dumps(observed))
-        """
-    )
-
-
 @pytest.mark.parametrize("exit_code", [37, -signal.SIGTERM])
 def test_owned_supervision_preserves_command_io_settings_and_exit(
     tmp_path: Path, exit_code: int
 ) -> None:
     """The private status channel must not consume stdin or mix with target output."""
-    script = (
-        "import os, signal, sys\n"
-        "assert sys.stdin.read() == 'private stdin\\n'\n"
-        "assert os.getcwd() == os.environ['EXPECTED_DIRECTORY']\n"
-        "sys.stdout.buffer.write(b'out\\xff\\n'); sys.stdout.flush()\n"
-        "sys.stderr.buffer.write(b'err\\xfe\\n'); sys.stderr.flush()\n"
-        + (
-            "os.kill(os.getpid(), signal.SIGTERM)\n"
-            if exit_code < 0
-            else "raise SystemExit(37)\n"
-        )
-    )
     environment = dict(os.environ, EXPECTED_DIRECTORY=str(tmp_path))
     result = SystemProcesses().run(
-        [sys.executable, "-c", script],
+        [sys.executable, str(EXECUTABLE_FIXTURES / "command_io.py"), str(exit_code)],
         cwd=tmp_path,
         environment=environment,
         timeout=3,
@@ -245,9 +136,9 @@ def checkout(tmp_path: Path) -> tuple[BuildSnapshot, Path, Path]:
         (root / relative).mkdir(parents=True)
     for name in INPUT_FILES:
         (root / name).write_text("fixture", encoding="utf-8")
-    (root / "src/batocera_gow/__init__.py").write_text("", encoding="utf-8")
-    (root / "src/batocera_gow/application.py").write_text(
-        "answer = 42\n", encoding="utf-8"
+    (root / "src/batocera_gow/__init__.py").touch()
+    shutil.copyfile(
+        EXECUTABLE_FIXTURES / "application.py", root / "src/batocera_gow/application.py"
     )
     (root / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\ntestpaths=["tests/safe"]\n'
@@ -258,11 +149,9 @@ def checkout(tmp_path: Path) -> tuple[BuildSnapshot, Path, Path]:
         encoding="utf-8",
     )
     (root / "tests/safe").mkdir()
-    (root / "tests/safe/test_application.py").write_text(
-        "import runpy\ndef test_answer():\n"
-        '    observed = runpy.run_path("src/batocera_gow/application.py")\n'
-        '    assert observed["answer"] == 42\n',
-        encoding="utf-8",
+    shutil.copyfile(
+        EXECUTABLE_FIXTURES / "application_checks.py",
+        root / "tests/safe/test_application.py",
     )
     (root / "scripts").mkdir()
     shutil.copyfile(ROOT / "conftest.py", root / "conftest.py")
@@ -400,15 +289,10 @@ def test_command_rejects_stale_or_conflicting_image_before_packaged_or_native(
     """Use a real Docker process consumer and require an untouched remote boundary."""
     snapshot, manifest, stock = checkout
     observed = tmp_path / "docker-observation"
-    executable = tmp_path / "docker-process.py"
+    executable = EXECUTABLE_FIXTURES / "docker_inspect.py"
     local = Images(snapshot.inputs["sha256"]).inspect(snapshot.image)
-    executable.write_text(
-        "import pathlib, sys\n"
-        f"pathlib.Path({str(observed)!r}).write_text('inspected')\n"
-        "assert sys.argv[1:3] == ['image', 'inspect']\n"
-        f"print({json.dumps([local])!r})\n",
-        encoding="utf-8",
-    )
+    response = tmp_path / "docker-response.json"
+    response.write_text(json.dumps([local]), encoding="utf-8")
     if damage == "source":
         (snapshot.root / "uv.lock").write_text("changed source", encoding="utf-8")
     output = tmp_path / "qualification"
@@ -437,7 +321,9 @@ def test_command_rejects_stale_or_conflicting_image_before_packaged_or_native(
         ],
         env={
             **os.environ,
-            "DOCKER": shlex.join([sys.executable, str(executable)]),
+            "DOCKER": shlex.join(
+                [sys.executable, str(executable), str(observed), str(response)]
+            ),
             "BATOCERA_GOW_SSH_TARGET": "wolf-test",
             "BATOCERA_GOW_HOST_ROOT": "/etc/wolf",
         },
@@ -464,13 +350,9 @@ def test_independent_numeric_gate_fails_after_successful_real_pytest(
 ) -> None:
     """Successful tests cannot waive uncovered application lines."""
     snapshot, _, _ = checkout
-    (snapshot.root / "src/batocera_gow/application.py").write_text(
-        "answer = 42\n"
-        "if answer == 0:\n"
-        "    never_run = 1\n"
-        "    never_run += 1\n"
-        "    never_run += 1\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        EXECUTABLE_FIXTURES / "application_uncovered.py",
+        snapshot.root / "src/batocera_gow/application.py",
     )
     artifacts = Artifacts(tmp_path / "results", uuid.uuid4().hex)
     try:
@@ -497,12 +379,12 @@ class ContainerBoundary:
 
     def __init__(self, *, failure: str = "none", drift: Path | None = None) -> None:
         """Choose an external fault, never manufacture application/native outcomes."""
-        self.system = SystemProcesses()
-        self.failure = failure
-        self.drift = drift
+        self.system: SystemProcesses = SystemProcesses()
+        self.failure: str = failure
+        self.drift: Path | None = drift
         self.container: dict[str, object] | None = None
-        self.started = 0
-        self.removed = 0
+        self.started: int = 0
+        self.removed: int = 0
 
     def run(
         self,
@@ -612,7 +494,7 @@ class InterruptedWorld(SessionWorld):
     def __init__(self) -> None:
         """Keep later cleanup observations available after the first interruption."""
         super().__init__()
-        self.interrupted = False
+        self.interrupted: bool = False
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Interrupt actual coordinator execution, not a mocked session result."""
@@ -658,9 +540,9 @@ def test_qualification_runs_real_local_gate_and_maintained_native_service(
     """Phase barriers and native no-media/cleanup survive one complete consumer flow."""
     snapshot, manifest, stock = checkout
     if failure == "local":
-        (snapshot.root / "tests/safe/test_application.py").write_text(
-            "def test_failure():\n    assert False\n",
-            encoding="utf-8",
+        shutil.copyfile(
+            EXECUTABLE_FIXTURES / "application_failure.py",
+            snapshot.root / "tests/safe/test_application.py",
         )
     boundary = ContainerBoundary(
         failure="check" if failure == "packaged" else "none",

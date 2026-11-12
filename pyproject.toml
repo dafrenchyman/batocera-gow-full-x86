@@ -98,6 +98,7 @@ venvPath = "."
 venv = ".venv"
 typeCheckingMode = "recommended"
 failOnWarnings = false
+reportUnusedCallResult = false
 
 [tool.coverage.run]
 branch = true

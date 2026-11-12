@@ -9,6 +9,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -58,6 +59,21 @@ from batocera_gow.runtime.mounted_media import ContentRoots
 from batocera_gow.runtime.native_diagnostics import DiagnosticError, frontend_ready_flag
 
 MISSING_OBSERVATION = object()
+FIXTURES = Path(__file__).with_name("native_executable_fixtures")
+
+
+def install_fixture_tools(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tools: dict[str, str]
+) -> None:
+    """Copy checked executable bytes and select the test's exact interpreter."""
+    interpreter = root / "python3"
+    if not interpreter.exists():
+        interpreter.symlink_to(sys.executable)
+    for command, fixture in tools.items():
+        executable = root / command
+        shutil.copyfile(FIXTURES / fixture, executable)
+        executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ.get("PATH", ""))
 
 
 def alter_observations(
@@ -112,7 +128,7 @@ class FakeClock:
 
     def __init__(self) -> None:
         """Start the modeled monotonic clock at zero seconds."""
-        self.value = 0.0
+        self.value: float = 0.0
 
     def now(self) -> float:
         """Return deterministic monotonic seconds."""
@@ -128,24 +144,24 @@ class World:
 
     def __init__(self, clock: FakeClock) -> None:
         """Create isolated resource observations driven by the supplied clock."""
-        self.clock = clock
+        self.clock: FakeClock = clock
         self.effects: list[str] = []
         self.requests: list[dict[str, object]] = []
         self.active: dict[str, object] | None = None
-        self.lobby = False
-        self.container = False
-        self.running = False
-        self.busy = False
-        self.late_contention = False
-        self.discovery_loss = False
-        self.lost_create = False
-        self.late_start = False
-        self.bad_isolation = False
-        self.withhold_report = False
-        self.bad_report = False
-        self.missing_receiver = False
-        self.capture_loss = False
-        self.invalid_compression = False
+        self.lobby: bool = False
+        self.container: bool = False
+        self.running: bool = False
+        self.busy: bool = False
+        self.late_contention: bool = False
+        self.discovery_loss: bool = False
+        self.lost_create: bool = False
+        self.late_start: bool = False
+        self.bad_isolation: bool = False
+        self.withhold_report: bool = False
+        self.bad_report: bool = False
+        self.missing_receiver: bool = False
+        self.capture_loss: bool = False
+        self.invalid_compression: bool = False
         self.devices: list[dict[str, object]] = [
             {
                 "PathOnHost": "/dev/uinput",
@@ -160,10 +176,10 @@ class World:
             "node": "/dev/input/event77",
             "sysname": "input103",
         }
-        self.fail_stop = False
-        self.fail_collect = False
-        self.change_identity = False
-        self.leased = False
+        self.fail_stop: bool = False
+        self.fail_collect: bool = False
+        self.change_identity: bool = False
+        self.leased: bool = False
         self.cleaned: list[str] = []
 
     def snapshot(self) -> dict[str, object]:
@@ -529,93 +545,18 @@ class DeliveredStartupWorld(World):
     ) -> None:
         """Stage local SSH and Docker adapters for bounded startup observations."""
         super().__init__(FakeClock())
+        self.root: Path
+        self.finding: str
         self.root, self.finding = root, finding
-        self.model = root / "startup-docker.json"
-        ssh = root / "ssh"
-        ssh.write_text(
-            "#!" + sys.executable + "\n"
-            "import os, shlex, sys\n"
-            "payload = shlex.split(sys.argv[-1])[-1]\n"
-            "os.execv(sys.executable, [sys.executable, '-I', '-B', '-c', payload])\n",
-            encoding="utf-8",
+        self.model: Path = root / "startup-docker.json"
+        install_fixture_tools(
+            root,
+            monkeypatch,
+            {"ssh": "ssh_payload.py", "docker": "startup_docker.py"},
         )
-        docker = root / "docker"
-        # This stdlib-only Docker transcript may be killed at the output bound.
-        # The delivered application payload above must still load site hooks.
-        docker.write_text(
-            "#!"
-            + sys.executable
-            + " -S\n"
-            + r"""
-import json
-import os
-import pathlib
-import sys
-
-model = json.loads(pathlib.Path(os.environ["STARTUP_DOCKER_STATE"]).read_text())
-action, *args = sys.argv[1:]
-expected = model["container"]["Id"]
-finding = model["finding"]
-secret = "synthetic-private-startup-marker"  # pragma: allowlist secret
-if action == "ps":
-    if args != ["-aq", "--no-trunc", "--filter", "id=" + expected]:
-        raise SystemExit(2)
-    if finding == "unknown-container":
-        print(secret)
-        raise SystemExit(1)
-    if finding != "absent":
-        print(expected)
-elif action == "inspect":
-    if args != [expected]:
-        raise SystemExit(2)
-    print(json.dumps([model["container"]]))
-elif action == "top":
-    if args != [expected, "-eo", "pid,ppid,uid,args"]:
-        raise SystemExit(2)
-    print("PID PPID UID COMMAND")
-    print("4100 4000 0 python3 /opt/gow-full-x86/input_transport.py -- " + secret)
-    print("4107 4100 1000 python3 /opt/gow-full-x86/input_worker.py " + secret)
-    print("4108 4100 1000 python3 /opt/gow-full-x86/runtime.py session " + secret)
-    print("4150 4108 1000 /nix/store/fixture/bin/Xwayland :0 " + secret)
-    print("4160 4108 1000 /private/" + secret)
-elif action == "logs":
-    if args != ["--tail", "64", expected]:
-        raise SystemExit(2)
-    if finding == "oversize":
-        try:
-            sys.stdout.write(secret + "x" * 100000)
-            sys.stdout.write(
-                "\ngow-full-x86: Wolf session Pulse server, "
-                "sink and source are required\n"
-            )
-        except BrokenPipeError:
-            pass
-    elif finding == "many-lines":
-        print(("RuntimeError: " + secret + "\n") * 64, end="")
-        print("gow-full-x86: Wolf session Pulse server, sink and source are required")
-    else:
-        print("RuntimeError: " + secret)
-        if finding == "audio":
-            print(
-                "gow-full-x86: Wolf session Pulse server, "
-                "sink and source are required"
-            )
-        elif finding == "lookalike":
-            print(
-                "gow-full-x86: Wolf session Pulse server, "
-                "sink and source are required " + secret
-            )
-else:
-    raise SystemExit(2)
-""",
-            encoding="utf-8",
-        )
-        for executable in (ssh, docker):
-            executable.chmod(0o700)
-        monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ.get("PATH", ""))
         monkeypatch.setenv("STARTUP_DOCKER_STATE", str(self.model))
         helper = files("batocera_gow.host").joinpath("native_remote.py")
-        self.transport = SSHTransport(
+        self.transport: SSHTransport = SSHTransport(
             SSHConfig("fixture-only"), helper.read_text(encoding="utf-8")
         )
 
@@ -909,173 +850,23 @@ class DeliveredCleanupWorld(World):
     ) -> None:
         """Stage real owned-state cleanup with controlled local Docker races."""
         super().__init__(FakeClock())
-        self.root = root
-        self.model = root / "docker-state.json"
-        self.race = race
-        self.fault = fault
-        self.teardown = False
-        ssh = root / "ssh"
-        ssh.write_text(
-            "#!" + sys.executable + "\n"
-            "import os, shlex, sys\n"
-            "payload = shlex.split(sys.argv[-1])[-1]\n"
-            "os.execv(sys.executable, [sys.executable, '-I', '-B', '-c', payload])\n",
-            encoding="utf-8",
+        self.root: Path = root
+        self.model: Path = root / "docker-state.json"
+        self.race: str = race
+        self.fault: str = fault
+        self.teardown: bool = False
+        install_fixture_tools(
+            root,
+            monkeypatch,
+            {
+                "ssh": "ssh_payload.py",
+                "docker": "cleanup_docker.py",
+                "curl": "empty_curl.py",
+            },
         )
-        docker = root / "docker"
-        docker.write_text(
-            "#!"
-            + sys.executable
-            + "\n"
-            + r"""
-import json
-import os
-import pathlib
-import sys
-
-path = pathlib.Path(os.environ["CLEANUP_DOCKER_STATE"])
-model = json.loads(path.read_text())
-containers = model["containers"]
-expected = "e" * 64
-action, *args = sys.argv[1:]
-output, error, status = "", "", 0
-if action == "ps":
-    filters = [value[3:] for value in args if value.startswith("id=")]
-    if model["unknown"]:
-        status = 1
-    elif filters:
-        if filters != [expected]:
-            status = 1
-        elif model["absence_ready"] and model["fault"].startswith("query-"):
-            model["unknown"] = True
-            fault = model["fault"]
-            if fault == "query-failed":
-                status = 1
-            elif fault == "query-prefix":
-                output = expected[:12] + "\n"
-            elif fault == "query-foreign":
-                output = "f" * 64 + "\n"
-            elif fault == "query-duplicate":
-                output = (expected + "\n") * 2
-            else:
-                output = "malformed observation\n"
-        else:
-            if model["race"] == "before-query":
-                containers.pop(expected, None)
-            output = expected + "\n" if expected in containers else ""
-    else:
-        output = "".join(identifier + "\n" for identifier in containers)
-elif action == "inspect":
-    if model["race"] == "snapshot" and model["scenario"] and not model["absence_ready"]:
-        fault = model["fault"]
-        missing = "f" * 64 if fault == "foreign-missing" else expected
-        removed = containers[missing]
-        if fault != "still-present":
-            containers.pop(missing)
-        model["absence_ready"] = True
-        rows = [containers[identifier] for identifier in args if identifier != missing]
-        if fault == "duplicate-row":
-            rows.append(rows[0])
-        elif fault == "missing-row":
-            rows = []
-        elif fault == "extra-row":
-            rows.append({**removed, "Id": "d" * 64})
-        elif fault == "owned-row":
-            rows.append(removed)
-        elif fault == "incomplete-state":
-            rows[0]["State"] = {}
-        elif fault == "paused-foreign":
-            rows[0]["State"]["Paused"] = True
-        elif fault == "running-foreign":
-            rows[0]["State"]["Running"] = True
-        output = json.dumps(rows)
-        if fault == "malformed-json":
-            output = "["
-        elif fault == "nonlist-json":
-            output = "{}"
-        elif fault == "empty-json":
-            output = ""
-        error = "Error: No such object: " + missing + "\n"
-        status = 1
-        if fault == "unknown-missing":
-            error = "Error: No such object: " + "d" * 64 + "\n"
-        elif fault == "prefix-missing":
-            error = "Error: No such object: " + expected[:12] + "\n"
-        elif fault == "extra-error":
-            error += "private daemon failure must not escape\n"
-        elif fault == "duplicate-error":
-            error *= 2
-        elif fault == "unrelated-error":
-            error = "private daemon failure must not escape\n"
-        elif fault == "exit-two":
-            status = 2
-        elif fault == "success-missing-row":
-            status, output, error = 0, "[]", ""
-    elif model["race"] == "inspect" and args == [expected]:
-        containers.pop(expected, None)
-        model["absence_ready"] = True
-        status = 1
-    elif model["fault"] == "global-inspect":
-        containers.pop("f" * 64, None)
-        status = 1
-    elif model["fault"] == "malformed-inspect" and args == [expected]:
-        output = "{}"
-    elif model["fault"] == "inspect-failed" and args == [expected]:
-        status = 1
-    elif model["fault"].startswith("changed-") and args == [expected]:
-        observed = json.loads(json.dumps(containers[expected]))
-        if model["fault"] == "changed-owner":
-            observed["Config"]["Labels"]["io.gow.integration.owner"] = "foreign"
-        elif model["fault"] == "changed-image":
-            observed["Image"] = "sha256:" + "f" * 64
-        else:
-            observed["Mounts"][0]["Source"] = "/foreign/home"
-        output = json.dumps([observed])
-    elif any(identifier not in containers for identifier in args):
-        status = 1
-    else:
-        output = json.dumps([containers[identifier] for identifier in args])
-elif action in ("stop", "rm"):
-    identifier = args[-1]
-    model["effects"].append({"operation": action, "id": identifier})
-    if identifier != expected or identifier not in containers:
-        status = 1
-    elif model["race"] == action:
-        containers.pop(identifier)
-        model["absence_ready"] = True
-        status = 1
-    elif model["fault"] == action + "-failed":
-        model["absence_ready"] = True
-        status = 1
-    elif action == "stop":
-        containers[identifier]["State"]["Running"] = False
-    else:
-        containers.pop(identifier)
-else:
-    status = 2
-path.write_text(json.dumps(model))
-sys.stdout.write(output)
-sys.stderr.write(error)
-raise SystemExit(status)
-""",
-            encoding="utf-8",
-        )
-        curl = root / "curl"
-        curl.write_text(
-            "#!" + sys.executable + "\n"
-            "import json, sys\n"
-            "endpoint = sys.argv[-1].rsplit('/', 1)[-1]\n"
-            "if endpoint not in ('sessions', 'lobbies'):\n"
-            "    raise SystemExit(2)\n"
-            "print(json.dumps({'success': True, endpoint: []}))\n",
-            encoding="utf-8",
-        )
-        for executable in (ssh, docker, curl):
-            executable.chmod(0o700)
-        monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ.get("PATH", ""))
         monkeypatch.setenv("CLEANUP_DOCKER_STATE", str(self.model))
         helper = files("batocera_gow.host").joinpath("native_remote.py")
-        self.transport = SSHTransport(
+        self.transport: SSHTransport = SSHTransport(
             SSHConfig("fixture-only"), helper.read_text(encoding="utf-8")
         )
 
@@ -1108,7 +899,7 @@ raise SystemExit(status)
             result = self.delivered(value, timeout)
             if action == "remove_state":
                 self.cleaned.append(text(value["case_id"]))
-                self.active = None
+                self.active: dict[str, object] | None = None
             return result
         result = super().request(value, timeout)
         if action == "create":
@@ -1405,7 +1196,7 @@ class RuntimeFiles:
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Create proc-style files with controlled device and pidfd observations."""
-        self.root = root
+        self.root: Path = root
         self.status: dict[str, object] = {
             "pid": 1,
             "app_uid": 1000,
@@ -2339,18 +2130,12 @@ def test_delivered_os_failure_keeps_errno_without_private_exception_path(
 @pytest.mark.parametrize(
     ("failure", "category"),
     [
+        ("uinput", "app-uinput-access"),
+        ("diagnostic", "unknown-diagnostic"),
+        ("runtime", "unexpected-exception; RuntimeError"),
+        ("unknown-type", "unexpected-exception; Exception"),
         (
-            "raise DiagnosticError('Native app cannot read/write uinput')",
-            "app-uinput-access",
-        ),
-        ("raise DiagnosticError(SECRET)", "unknown-diagnostic"),
-        ("raise RuntimeError(SECRET)", "unexpected-exception; RuntimeError"),
-        (
-            "raise type(SECRET, (Exception,), {})(SECRET)",
-            "unexpected-exception; Exception",
-        ),
-        (
-            "raise FileNotFoundError(2, SECRET, '/private/' + SECRET)",
+            "os",
             "os-error; FileNotFoundError; errno=2",
         ),
     ],
@@ -2373,55 +2158,22 @@ def test_packaged_inspection_failure_is_attributed_without_secrets_and_cleans(
         files("batocera_gow.runtime").joinpath("native_checks.py").read_bytes(),
     )
     launcher = tmp_path / "native_checks.py"
-    launcher.write_text(
-        "from batocera_gow.runtime.native_checks import main\n"
-        "raise SystemExit(main())\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        Path(__file__).resolve().parents[3] / "build-assets/runtime/native_checks.py",
+        launcher,
     )
-    (tmp_path / "_inspection_fixture.py").write_text(
-        "SECRET = " + repr(secret) + "\n", encoding="utf-8"
-    )
-    module.write_text(
-        "import sys\n"
-        "from _inspection_fixture import SECRET\n"
-        "print(SECRET)\n"
-        "print(SECRET, file=sys.stderr)\n"
-        "class DiagnosticError(RuntimeError): pass\n"
-        "def inspect_runtime(request):\n"
-        "    " + failure + "\n",
-        encoding="utf-8",
-    )
+    monkeypatch.setenv("INSPECTION_SECRET", secret)
+    monkeypatch.setenv("INSPECTION_FAILURE", failure)
+    shutil.copyfile(FIXTURES / "inspection_diagnostics.py", module)
     module.chmod(0o400)
     # These executable adapters replace only SSH/Docker transport. Both execute
     # the real delivered programs with stdin intact and no native effects.
-    ssh = tmp_path / "ssh"
-    ssh.write_text(
-        "#!" + sys.executable + "\n"
-        "import os, shlex, sys\n"
-        "payload = shlex.split(sys.argv[-1])[-1]\n"
-        "os.execv(sys.executable, [sys.executable, '-I', '-B', '-c', payload])\n",
-        encoding="utf-8",
+    install_fixture_tools(
+        tmp_path,
+        monkeypatch,
+        {"ssh": "ssh_payload.py", "docker": "inspection_docker.py"},
     )
-    docker = tmp_path / "docker"
-    docker.write_text(
-        "#!" + sys.executable + "\n"
-        "import json, os, pathlib, sys\n"
-        "if sys.argv[1] == 'ps':\n"
-        "    print('e' * 64)\n"
-        "elif sys.argv[1] == 'inspect':\n"
-        "    print(pathlib.Path(os.environ['INSPECTION_CONTAINER']).read_text())\n"
-        "elif sys.argv[1] == 'exec':\n"
-        "    args = sys.argv[sys.argv.index('/usr/bin/python3') + 1:]\n"
-        "    args[-2] = os.environ['INSPECTION_LAUNCHER']\n"
-        "    os.execv(sys.executable, [sys.executable, *args])\n"
-        "else:\n"
-        "    raise SystemExit(2)\n",
-        encoding="utf-8",
-    )
-    ssh.chmod(0o700)
-    docker.chmod(0o700)
     container_record = tmp_path / "container.json"
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.setenv("INSPECTION_CONTAINER", str(container_record))
     monkeypatch.setenv("INSPECTION_LAUNCHER", str(launcher))
     helper = files("batocera_gow.host").joinpath("native_remote.py")
@@ -2560,19 +2312,12 @@ def test_ssh_process_timeout_reaps_only_owned_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Exercise a real hung transport process, never a native-success fixture."""
-    executable = tmp_path / "ssh"
     pidfile = tmp_path / "ssh.pid"
-    executable.write_text(
-        "#!" + sys.executable + "\n"
-        "import os, pathlib, time\n"
-        "pathlib.Path(os.environ['NATIVE_TEST_PID']).write_text(str(os.getpid()))\n"
-        "time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    install_fixture_tools(tmp_path, monkeypatch, {"ssh": "hung_ssh.py"})
     monkeypatch.setenv("NATIVE_TEST_PID", str(pidfile))
-    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    unrelated = subprocess.Popen(  # noqa: S603 - Owned local sleeper in the selected interpreter.
+        [sys.executable, str(FIXTURES / "sleep_child.py")]
+    )
     try:
         transport = SSHTransport(SSHConfig("fixture-only"), "unused")
         with pytest.raises(NativeError):
@@ -2747,8 +2492,10 @@ def stage_integrity_runtime(runtime: Path) -> tuple[bytes, Path, Path]:
     wrapper = runtime / "emulator-wrappers/duckstation-qt"
     wrapper.parent.mkdir()
     wrapper.write_bytes(
-        b"#!/bin/sh\n"
-        b'exec /usr/bin/python3 /opt/gow-full-x86/duckstation_wrapper.py "$@"\n',
+        b"""\
+#!/bin/sh
+exec /usr/bin/python3 /opt/gow-full-x86/duckstation_launcher.py "$@"
+""",
     )
     catalog = runtime / "es_systems_gow_duckstation.cfg"
     catalog.write_bytes(b"<systemList/>")
@@ -2761,9 +2508,9 @@ class EmulatorWorld(World):
     def __init__(self, clock: FakeClock, failure: str = "none") -> None:
         """Choose a modeled emulator outcome without performing native effects."""
         super().__init__(clock)
-        self.failure = failure
-        self.reproducing = False
-        self.case_name = "nes-fceumm"
+        self.failure: str = failure
+        self.reproducing: bool = False
+        self.case_name: str = "nes-fceumm"
 
     def inspection(self, request: dict[str, object]) -> dict[str, object]:
         """Observe the emulator command and independently controlled mount access."""
@@ -3034,9 +2781,9 @@ class RemainingLibretroWorld(EmulatorWorld):
     ) -> None:
         """Select the independent stock system, core and modeled failure."""
         super().__init__(clock, failure)
-        self.system = system
-        self.core = core
-        self.case_name = system + "-" + core
+        self.system: str = system
+        self.core: str = core
+        self.case_name: str = system + "-" + core
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Supply each remaining libretro core's distinct installed inventory."""
@@ -3152,8 +2899,10 @@ class DuckstationWorld(EmulatorWorld):
     ) -> None:
         """Select the standalone renderer and a controlled observation failure."""
         super().__init__(clock, failure)
-        self.renderer = renderer
-        self.case_name = "psx-duckstation" + ("-vulkan" if renderer == "Vulkan" else "")
+        self.renderer: str = renderer
+        self.case_name: str = "psx-duckstation" + (
+            "-vulkan" if renderer == "Vulkan" else ""
+        )
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Replace libretro inventory with the independent Qt backend inventory."""
@@ -3494,8 +3243,8 @@ class XemuWorld(EmulatorWorld):
     def __init__(self, clock: FakeClock, failure: str = "none") -> None:
         """Choose the Xbox outcome and public metadata-only disc-format evidence."""
         super().__init__(clock, failure)
-        self.case_name = "xbox-xemu"
-        self.selection_entry = "xbox/private-xbox-disc.iso"
+        self.case_name: str = "xbox-xemu"
+        self.selection_entry: str = "xbox/private-xbox-disc.iso"
         # Public descriptor/extent evidence from the resolved ISO, not the
         # selected archive's suffix, an open CD-ROM FD or rendered BIOS pixels.
         self.disc_format: object = {
@@ -4419,9 +4168,11 @@ class FilesystemEmulatorWorld(EmulatorWorld):
     def __init__(self, root: Path, report_failure: str) -> None:
         """Stage atomic filesystem evidence for a controlled final-report failure."""
         super().__init__(FakeClock())
+        self.root: Path
+        self.report_failure: str
         self.root, self.report_failure = root, report_failure
         self.state: OwnedState | None = None
-        self.published = False
+        self.published: bool = False
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Use actual helper collection and owned removal around modeled input."""
@@ -4660,11 +4411,11 @@ class MatrixWorld(World):
         """Select independent case owners and optional lifecycle-failure controls."""
         super().__init__(FakeClock())
         self.current: World | None = None
-        self.absent = absent
-        self.fail_case = fail_case
-        self.unsafe_cleanup = unsafe_cleanup
-        self.cleanup_failure_case = cleanup_failure_case
-        self.changed_qualified_input = changed_qualified_input
+        self.absent: bool = absent
+        self.fail_case: str = fail_case
+        self.unsafe_cleanup: bool = unsafe_cleanup
+        self.cleanup_failure_case: str = cleanup_failure_case
+        self.changed_qualified_input: bool = changed_qualified_input
         self.allocations: list[str] = []
         self.removals: list[str] = []
 

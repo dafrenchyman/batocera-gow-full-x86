@@ -27,9 +27,9 @@ class RecordingSink:
         self.events: list[tuple[str, int, int]] = []
         self.keys: set[int] = set()
         self.buttons: set[int] = set()
-        self.position = [0, 0]
-        self.flushes = 0
-        self.closes = 0
+        self.position: list[int] = [0, 0]
+        self.flushes: int = 0
+        self.closes: int = 0
 
     def _transition(self, held: set[int], code: int, *, pressed: bool) -> None:
         if pressed:
@@ -77,8 +77,8 @@ class TestInputOwnership:
     def setup_method(self) -> None:
         """Create independent input state for each behavioral case."""
         # Pytest initializes these per-test resources before every test method.
-        self.sink = RecordingSink()  # pyright: ignore[reportUninitializedInstanceVariable]
-        self.state = x11_input.InputState(self.sink)  # pyright: ignore[reportUninitializedInstanceVariable]
+        self.sink: RecordingSink = RecordingSink()  # pyright: ignore[reportUninitializedInstanceVariable]
+        self.state: x11_input.InputState = x11_input.InputState(self.sink)  # pyright: ignore[reportUninitializedInstanceVariable]
 
     def teardown_method(self) -> None:
         """Release remaining holds without closing the borrowed desktop."""

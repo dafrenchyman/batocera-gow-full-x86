@@ -72,13 +72,13 @@ class Build:
         working_tree: bool = False,
     ) -> None:
         """Configure a build without starting processes or creating output."""
-        self.paths = paths
-        self.root = paths.root
-        self.assets = self.root / "build-assets"
-        self.output = paths.assert_local("output/gow-full-x86")
-        self.env = dict(environment)
-        self.docker = list(docker)
-        self.working_tree = working_tree
+        self.paths: ProjectPaths = paths
+        self.root: Path = paths.root
+        self.assets: Path = self.root / "build-assets"
+        self.output: Path = paths.assert_local("output/gow-full-x86")
+        self.env: dict[str, str] = dict(environment)
+        self.docker: list[str] = list(docker)
+        self.working_tree: bool = working_tree
 
     def run(self, arguments: Sequence[str | Path], *, capture: bool = False) -> str:
         """Run argument-vector commands from the explicit root, failing on errors."""

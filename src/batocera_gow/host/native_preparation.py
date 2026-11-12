@@ -113,17 +113,17 @@ class NativeSession:
         if snapshot.image != config.image:
             message = "Native configuration differs from verified image"
             raise NativeError(message)
-        self.snapshot = snapshot
-        self.config = config
-        self.transport = transport
-        self.images = images
-        self.artifacts = artifacts
+        self.snapshot: BuildSnapshot = snapshot
+        self.config: NativeConfig = config
+        self.transport: Transport = transport
+        self.images: LocalImages = images
+        self.artifacts: Artifacts = artifacts
         self.reports: dict[str, dict[str, object]] = {}
         self.preparation: dict[str, object] = {"status": "not-run"}
         self.blocked: str | None = None
-        self.retain_reservation = False
-        self.prepared = False
-        self.running = False
+        self.retain_reservation: bool = False
+        self.prepared: bool = False
+        self.running: bool = False
         self.reservation: tuple[Coordinator, NativeCase] | None = None
         self.psx_selections: dict[str, dict[str, object]] = {}
 

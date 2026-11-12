@@ -10,7 +10,7 @@ import socket
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Never
 
@@ -26,8 +26,8 @@ class ApplianceFiles:
 
     def __init__(self, root: Path) -> None:
         """Select a directory owned by this test, never a production root."""
-        self.root = root
-        self.home = root / "home/retro"
+        self.root: Path = root
+        self.home: Path = root / "home/retro"
 
     def __call__(self, value: str | Path) -> Path:
         """Redirect absolute appliance names without remapping owned paths."""
@@ -49,12 +49,12 @@ class SyntheticOwnership:
 
     def __init__(self, paths: ApplianceFiles, monkeypatch: pytest.MonkeyPatch) -> None:
         """Capture real filesystem operations before injecting ownership."""
-        self.paths = paths
-        self.original_open = os.open
-        self.original_fstat = os.fstat
-        self.original_fchown = os.fchown
-        self.original_chown = os.chown
-        self.original_stat = os.stat
+        self.paths: ApplianceFiles = paths
+        self.original_open: Callable[..., int] = os.open
+        self.original_fstat: Callable[[int], os.stat_result] = os.fstat
+        self.original_fchown: Callable[[int, int, int], None] = os.fchown
+        self.original_chown: Callable[..., None] = os.chown
+        self.original_stat: Callable[..., os.stat_result] = os.stat
         self.transferred: set[Path] = set()
         monkeypatch.setattr(os, "open", self.open_owned)
         monkeypatch.setattr(os, "fstat", self.synthetic_root_stat)
@@ -181,11 +181,11 @@ class PopulationBoundary:
 
     def __init__(self, files: ApplianceFiles, damage: str = "") -> None:
         """Select an explicit external failure or corrupt population output."""
-        self.files = files
-        self.damage = damage
-        self.extractions = 0
-        self.populations = 0
-        self.archive = files.root / "archive"
+        self.files: ApplianceFiles = files
+        self.damage: str = damage
+        self.extractions: int = 0
+        self.populations: int = 0
+        self.archive: Path = files.root / "archive"
         self.archive.mkdir()
         (self.archive / "roms/preexisting").mkdir(parents=True)
         (self.archive / "roms/preexisting/keep.txt").write_bytes(b"archive defaults")
@@ -212,6 +212,11 @@ class PopulationBoundary:
         files.file(
             "/assets/es_systems_gow_duckstation.cfg",
             "<systemList><system><name>psx</name>"
+            "<command>fixture launcher</command></system></systemList>\n",
+        )
+        files.file(
+            "/assets/es_systems_gow_xenia.cfg",
+            "<systemList><system><name>xbox360</name>"
             "<command>fixture launcher</command></system></systemList>\n",
         )
         for name in ("roms", "bios"):
@@ -324,11 +329,15 @@ def test_new_state_is_published_last_and_reentry_preserves_user_changes(
         override.read_bytes()
         == files("/assets/es_systems_gow_duckstation.cfg").read_bytes()
     )
+    xenia_override = (
+        state.final / "system/configs/emulationstation/es_systems_gow_xenia.cfg"
+    )
     identity = state.final / "system/machine-id"
     identity_inode = identity.stat().st_ino
     marker_inode = state.marker.stat().st_ino
     database.write_bytes(b"operator controller mapping\n")
     override.write_bytes(b"operator-owned catalog\n")
+    xenia_override.write_bytes(b"operator-owned Xbox360 catalog\n")
     (state.final / "system/batocera.conf").write_text(
         "system.language=fr_FR\n", encoding="utf-8"
     )
@@ -339,6 +348,7 @@ def test_new_state_is_published_last_and_reentry_preserves_user_changes(
     assert identity.read_text(encoding="utf-8") == "stable-fixture-identity\n"
     assert database.read_bytes() == b"operator controller mapping\n"
     assert override.read_bytes() == b"operator-owned catalog\n"
+    assert xenia_override.read_bytes() == b"operator-owned Xbox360 catalog\n"
     assert (state.final / "system/batocera.conf").read_text(
         encoding="utf-8"
     ) == "system.language=fr_FR\n"
@@ -504,19 +514,19 @@ class StartupBoundary:
         self, files: ApplianceFiles, failure: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Prepare a synthetic appliance without starting external programs."""
-        self.files = files
-        self.failure = failure
-        self.shared = files("/wolf-runtime")
+        self.files: ApplianceFiles = files
+        self.failure: str = failure
+        self.shared: Path = files("/wolf-runtime")
         self.shared.mkdir()
         self.shared.chmod(0o750)
-        self.metadata = files("/run/gow-full-x86-session.json")
+        self.metadata: Path = files("/run/gow-full-x86-session.json")
         self.metadata.parent.mkdir()
         (files.root / "tmp").mkdir()
         self.created_directories: list[Path] = []
         self.connections: list[int] = []
         self.captured_environments: list[dict[str, str]] = []
-        self.original_mkdtemp = tempfile.mkdtemp
-        self.environment = {
+        self.original_mkdtemp: Callable[..., str] = tempfile.mkdtemp
+        self.environment: dict[str, str] = {
             "PUID": str(os.getuid()),
             "PGID": str(os.getgid()),
             "XDG_RUNTIME_DIR": str(self.shared),
@@ -533,7 +543,7 @@ class StartupBoundary:
         monkeypatch.setattr(subprocess, "run", self.startup_command)
         monkeypatch.setattr(os, "execve", self.reject_exec)
         monkeypatch.setattr(os, "environ", self.environment)
-        self.protected = self.prepare_conflict()
+        self.protected: Path | None = self.prepare_conflict()
 
     def private_directory(self, *, prefix: str, **options: str) -> str:
         """Redirect the API's temporary-directory operand into owned storage."""
@@ -752,7 +762,7 @@ def test_hotkeys_ignore_only_disappeared_add_nodes_and_continue_processing(
 
     class Device:
         def __init__(self, path: Path) -> None:
-            self.device_node = str(path)
+            self.device_node: str = str(path)
 
     class ExternalDaemon:
         def __init__(self, *, permanent: bool) -> None:

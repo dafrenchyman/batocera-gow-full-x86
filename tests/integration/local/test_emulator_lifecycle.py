@@ -22,13 +22,15 @@ from batocera_gow.runtime.emulator_lifecycle import (
     stock_termination,
 )
 
+EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
+
 
 class Clock:
     """Advance deterministic monotonic time without wall-clock sleeps."""
 
     def __init__(self) -> None:
         """Start the monotonic fixture at zero seconds."""
-        self.value = 0.0
+        self.value: float = 0.0
 
     def now(self) -> float:
         """Return controlled monotonic seconds for lifecycle deadlines."""
@@ -44,11 +46,11 @@ class Runtime:
 
     def __init__(self) -> None:
         """Start one pinned emulator with independent failure controls."""
-        self.emulator = ProcessIdentity(41, 100)
-        self.stage = "playing"
+        self.emulator: ProcessIdentity = ProcessIdentity(41, 100)
+        self.stage: str = "playing"
         self.effects: list[str] = []
-        self.failure = "none"
-        self.observations = 0
+        self.failure: str = "none"
+        self.observations: int = 0
         self.chord_at: int | None = None
 
     def permission(self) -> None:
@@ -208,7 +210,7 @@ def test_prechord_readiness_recovery_requires_a_new_continuous_interval() -> Non
         def __init__(self) -> None:
             """Retain the observed gap and actual input-delivery time."""
             super().__init__()
-            self.gap_observed = False
+            self.gap_observed: bool = False
             self.chord_time: float | None = None
 
         def observe(self) -> Observation:
@@ -251,10 +253,12 @@ class ProcessRuntime(Runtime):
     def __init__(self, child: subprocess.Popen[bytes], ready: Path) -> None:
         """Pin the owned child with a pidfd and borrow its readiness path."""
         super().__init__()
+        self.child: subprocess.Popen[bytes]
+        self.ready: Path
         self.child, self.ready = child, ready
-        self.descriptor = os.pidfd_open(child.pid)
-        self.emulator = ProcessIdentity(child.pid, 1)
-        self.sent = False
+        self.descriptor: int = os.pidfd_open(child.pid)
+        self.emulator: ProcessIdentity = ProcessIdentity(child.pid, 1)
+        self.sent: bool = False
 
     def observe(self) -> Observation:
         """Observe real pidfd liveness and launcher completion independently."""
@@ -292,11 +296,7 @@ def test_real_process_exit_requires_readiness_and_owned_input(tmp_path: Path) ->
     child = subprocess.Popen(  # noqa: S603 - Run only the controlled readiness/exit fixture.
         [
             sys.executable,
-            "-c",
-            (
-                "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); "
-                "print('ready', flush=True); sys.stdin.buffer.readline()"
-            ),
+            str(EXECUTABLE_FIXTURES / "ready_exit.py"),
             str(ready),
         ],
         stdin=subprocess.PIPE,
@@ -333,7 +333,7 @@ class DiagnosticProcessRuntime(ProcessRuntime):
     ) -> None:
         """Borrow the private output consumer alongside the pinned child."""
         super().__init__(child, ready)
-        self.output = output
+        self.output: PrivateOutput = output
 
     def observe(self) -> Observation:
         """Attach only complete private diagnostics to actual process state."""
@@ -359,14 +359,7 @@ def test_observed_process_exit_passes_with_logging_error_and_no_frontend(
     child = subprocess.Popen(  # noqa: S603 - Run only the controlled logging-error fixture.
         [
             sys.executable,
-            "-c",
-            (
-                "import logging,pathlib,sys; "
-                "pathlib.Path(sys.argv[1]).touch(); "
-                "print('ready', flush=True); "
-                "sys.stdin.buffer.readline(); "
-                "logging.error('private diagnostic', 'private argument')"
-            ),
+            str(EXECUTABLE_FIXTURES / "logging_error_exit.py"),
             str(ready),
         ],
         stdin=subprocess.PIPE,
@@ -793,12 +786,7 @@ def test_real_merged_stream_preserves_split_stock_records(*, negative: bool) -> 
     child = subprocess.Popen(  # noqa: S603 - Run only controlled split byte writes.
         [
             sys.executable,
-            "-c",
-            (
-                "import os,sys; data=bytes.fromhex(sys.argv[1]); "
-                "[os.write(1 if n % 2 else 2, data[n:n+7]) "
-                "for n in range(0, len(data), 7)]"
-            ),
+            str(EXECUTABLE_FIXTURES / "split_output.py"),
             output.hex(),
         ],
         stdout=subprocess.PIPE,
@@ -831,12 +819,7 @@ def test_complete_private_stream_at_retention_limit_can_classify_stock_logs() ->
     child = subprocess.Popen(  # noqa: S603 - Run only the controlled retention-limit fixture.
         [
             sys.executable,
-            "-c",
-            (
-                "import sys; start,end=map(bytes.fromhex, sys.argv[1:]); "
-                "fill=8*1024*1024-len(start)-len(end); "
-                "sys.stdout.buffer.write(start + b'x'*(fill-1) + b'\\n' + end)"
-            ),
+            str(EXECUTABLE_FIXTURES / "retention_limit.py"),
             version.hex(),
             final.hex(),
         ],
@@ -863,16 +846,10 @@ def test_complete_private_stream_at_retention_limit_can_classify_stock_logs() ->
 
 def test_oversized_private_stream_drains_while_child_remains_live() -> None:
     """Exceed pipe capacity and the retention cap before waiting for owned input."""
-    child = subprocess.Popen(
+    child = subprocess.Popen(  # noqa: S603 - Controlled output producer in the selected interpreter.
         [
             sys.executable,
-            "-c",
-            (
-                "import os,sys; "
-                "[os.write(1, b'x' * 65536) for _ in range(192)]; "
-                "print('drained', file=sys.stderr, flush=True); "
-                "sys.stdin.buffer.readline()"
-            ),
+            str(EXECUTABLE_FIXTURES / "oversized_output.py"),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -935,8 +912,7 @@ def test_launcher_completion_without_stream_eof_keeps_classification_unavailable
     child = subprocess.Popen(  # noqa: S603 - Run only the controlled inherited-writer fixture.
         [
             sys.executable,
-            "-c",
-            "import os,sys; os.write(1, bytes.fromhex(sys.argv[1]))",
+            str(EXECUTABLE_FIXTURES / "write_output.py"),
             stock_log(
                 b"INFO (emulatorlauncher.py:700):launch Batocera version: 43.1",
                 (
@@ -980,7 +956,7 @@ class SignaledProcessRuntime(ProcessRuntime):
     def guide_start(self) -> bool:
         """Terminate only the pinned child and record the forced teardown."""
         Runtime.guide_start(self)
-        self.sent = True
+        self.sent: bool = True
         signal.pidfd_send_signal(self.descriptor, signal.SIGTERM)
         self.child.wait(timeout=2)
         return True
@@ -994,11 +970,7 @@ def test_sent_signal_cannot_pass_even_with_normalized_launcher_zero(
     child = subprocess.Popen(  # noqa: S603 - Run only the controlled owned-signal fixture.
         [
             sys.executable,
-            "-c",
-            (
-                "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); "
-                "print('ready', flush=True); sys.stdin.buffer.readline()"
-            ),
+            str(EXECUTABLE_FIXTURES / "ready_exit.py"),
             str(ready),
         ],
         stdin=subprocess.PIPE,

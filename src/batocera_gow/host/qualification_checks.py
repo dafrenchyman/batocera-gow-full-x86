@@ -40,7 +40,7 @@ class ProcessCleanupError(NativeError):
 
     def __init__(self, group: int) -> None:
         """Retain its owned session identifier for deliberate descendant recovery."""
-        self.group = group
+        self.group: int = group
         super().__init__("Owned local process cleanup unresolved")
 
 
@@ -152,9 +152,9 @@ class LocalChecks:
         self, root: Path, processes: Processes, environment: Mapping[str, str]
     ) -> None:
         """Borrow one settings snapshot and process boundary, never synchronize uv."""
-        self.root = root
-        self.processes = processes
-        self.environment = dict(environment)
+        self.root: Path = root
+        self.processes: Processes = processes
+        self.environment: dict[str, str] = dict(environment)
 
     def run(self, artifacts: Artifacts) -> dict[str, object]:
         """Use fresh isolated measurement files; preserve historical root reports."""
@@ -279,10 +279,10 @@ class PackagedChecks:
         environment: Mapping[str, str],
     ) -> None:
         """Borrow trusted Docker argv, immutable image and the invocation snapshot."""
-        self.image = image
-        self.docker = tuple(docker)
-        self.processes = processes
-        self.environment = dict(environment)
+        self.image: str = image
+        self.docker: tuple[str, ...] = tuple(docker)
+        self.processes: Processes = processes
+        self.environment: dict[str, str] = dict(environment)
 
     def run(self, artifacts: Artifacts) -> dict[str, object]:
         """Create, inspect, execute checked stdin source, then verify owned absence."""

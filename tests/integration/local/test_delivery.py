@@ -12,6 +12,12 @@ from batocera_gow.host.common import ProjectPaths
 from batocera_gow.host.remote_payload.contracts import REPOSITORY
 from batocera_gow.host.remote_payload.json_data import Json, record
 from batocera_gow.host.remote_payload.privacy import sanitize
+from batocera_gow.provenance import (
+    INPUT_FILES,
+    INPUT_ROOTS,
+    declared_inputs,
+    tree_source,
+)
 
 SHA = "a" * 40
 IMAGE_ID = "sha256:" + "b" * 64
@@ -28,9 +34,9 @@ class RegistryFixture:
         self.calls: list[tuple[str, ...]] = []
         self.tags: dict[str, str] = {}
         self.registry: dict[str, str] = {}
-        self.dirty = False
+        self.dirty: bool = False
         self.fail_push: str | None = None
-        self.wrong_latest = False
+        self.wrong_latest: bool = False
 
     def __call__(
         self, args: Sequence[str], *, stdin: str | None = None, check: bool = True
@@ -109,6 +115,315 @@ def test_publication_is_immutable_first_and_records_matching_digests(
         json.loads((output / "publication-manifest.json").read_text(encoding="utf-8"))
         == result
     )
+
+
+@pytest.fixture
+def worktree_publication(
+    publication: tuple[publish.Publisher, RegistryFixture, Path],
+) -> tuple[publish.Publisher, RegistryFixture, Path]:
+    """Record canonical source and staged runtime evidence without a Git commit."""
+    publisher, registry, output = publication
+    root = publisher.paths.root
+    for name in INPUT_ROOTS:
+        (root / name).mkdir(parents=True)
+    for name in INPUT_FILES:
+        (root / name).write_text(name + "\n", encoding="utf-8")
+    (root / "src/adapter.py").write_text('"""Adapter input."""\n', encoding="utf-8")
+    runtime = output / "runtime"
+    runtime.mkdir()
+    (runtime / "adapter.py").write_text('"""Staged runtime."""\n', encoding="utf-8")
+    inputs = declared_inputs(root)
+    manifest = publish.read_json(output / "build-manifest.json")
+    manifest.update(
+        source_kind="worktree",
+        source_sha256=inputs["sha256"],
+        adapter_revision="worktree-sha256:" + inputs["sha256"],
+        local_image="batocera-gow-full-experiment:worktree-" + inputs["sha256"],
+        declared_inputs=record(inputs),
+        runtime_inputs=record(tree_source(runtime)),
+    )
+    (output / "build-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    registry.dirty = True
+    return publisher, registry, output
+
+
+def test_worktree_publication_uses_content_identity_without_git(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+) -> None:
+    """Validate current worktree inputs before immutable-first publication."""
+    publisher, registry, output = worktree_publication
+    manifest = publish.read_json(output / "build-manifest.json")
+    immutable = REPOSITORY + ":worktree-" + str(manifest["source_sha256"])
+    result = publisher.publish(working_tree=True)
+    assert result is not None
+    assert result["adapter_revision"] == manifest["adapter_revision"]
+    assert result["sha_reference"] == immutable
+    assert result["latest_reference"] == LATEST
+    assert result["image_id"] == IMAGE_ID
+    assert result["digest"] == DIGEST
+    assert [call[-1] for call in registry.calls if call[:2] == ("docker", "push")] == [
+        immutable,
+        LATEST,
+    ]
+    assert registry.registry[immutable] == registry.registry[LATEST]
+    assert not any(call[0] == "git" for call in registry.calls)
+    assert (
+        json.loads((output / "publication-manifest.json").read_text(encoding="utf-8"))
+        == result
+    )
+
+
+def test_worktree_publication_requires_explicit_opt_in(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+) -> None:
+    """A worktree build never silently replaces the clean committed default."""
+    publisher, registry, output = worktree_publication
+    with pytest.raises(publish.DeliveryError):
+        publisher.publish()
+    assert registry.calls == []
+    assert not (output / "publication-manifest.json").exists()
+
+
+@pytest.mark.parametrize("drift", ["content", "mode", "addition", "removal"])
+def test_worktree_declared_input_drift_prevents_publication(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    drift: str,
+) -> None:
+    """Content, executable modes and complete membership remain part of provenance."""
+    publisher, registry, output = worktree_publication
+    source = publisher.paths.root / "src/adapter.py"
+    if drift == "content":
+        source.write_text('"""Changed source."""\n', encoding="utf-8")
+    elif drift == "mode":
+        source.chmod(source.stat().st_mode ^ 0o100)
+    elif drift == "addition":
+        source.with_name("new.py").write_text('"""New source."""\n', encoding="utf-8")
+    else:
+        source.unlink()
+    with pytest.raises(publish.DeliveryError, match="declared build inputs"):
+        publisher.publish(working_tree=True)
+    assert registry.calls == []
+    assert not (output / "publication-manifest.json").exists()
+
+
+@pytest.mark.parametrize("evidence", ["declared_inputs", "runtime_inputs"])
+def test_worktree_provenance_requires_exact_records_not_only_digest(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    evidence: str,
+) -> None:
+    """An unchanged recorded digest cannot hide missing canonical input entries."""
+    publisher, registry, output = worktree_publication
+    path = output / "build-manifest.json"
+    manifest = publish.read_json(path)
+    entries = record(manifest[evidence])
+    entries["entries"] = {}
+    manifest[evidence] = entries
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(publish.DeliveryError, match="inputs no longer match"):
+        publisher.publish(working_tree=True)
+    assert registry.calls == []
+    assert not (output / "publication-manifest.json").exists()
+
+
+@pytest.mark.parametrize("drift", ["content", "mode", "missing", "symlink"])
+def test_worktree_staged_runtime_drift_prevents_publication(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    drift: str,
+) -> None:
+    """Staged runtime must still match the actual tree verified by the builder."""
+    publisher, registry, output = worktree_publication
+    runtime = output / "runtime/adapter.py"
+    if drift == "content":
+        runtime.write_text('"""Changed runtime."""\n', encoding="utf-8")
+    elif drift == "mode":
+        runtime.chmod(runtime.stat().st_mode ^ 0o100)
+    elif drift == "missing":
+        runtime.unlink()
+        runtime.parent.rmdir()
+    else:
+        runtime.unlink()
+        runtime.symlink_to(publisher.paths.root / "src/adapter.py")
+    with pytest.raises(publish.DeliveryError, match="staged runtime"):
+        publisher.publish(working_tree=True)
+    assert registry.calls == []
+    assert not (output / "publication-manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("source_kind", "git"),
+        ("source_sha256", "not-a-sha256"),
+        ("source_sha256", None),
+        ("adapter_revision", SHA),
+        ("adapter_revision", "worktree-sha256:" + "e" * 64),
+        ("local_image", "batocera-gow-full-experiment:sha-" + SHA),
+        ("local_image", "batocera-gow-full-experiment:worktree-" + "e" * 64),
+        ("image_id", "sha256:" + "e" * 64),
+        ("image_id", "invalid-image-id"),
+        ("inventory_verified", False),
+        ("release", "42"),
+        ("status", "failed"),
+        ("declared_inputs", None),
+        ("runtime_inputs", None),
+    ],
+)
+def test_worktree_invalid_build_identity_never_reaches_registry(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    field: str,
+    value: Json,
+) -> None:
+    """Opt-in does not relax source, stock-verification or exact-image checks."""
+    publisher, registry, output = worktree_publication
+    path = output / "build-manifest.json"
+    manifest = publish.read_json(path)
+    manifest[field] = value
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(publish.DeliveryError):
+        publisher.publish(working_tree=True)
+    assert not any(
+        call[:2]
+        in {
+            ("docker", "manifest"),
+            ("docker", "pull"),
+            ("docker", "push"),
+            ("docker", "tag"),
+        }
+        for call in registry.calls
+    )
+    assert not any(call[0] == "git" for call in registry.calls)
+    assert not (output / "publication-manifest.json").exists()
+
+
+def test_worktree_coherent_but_wrong_source_fingerprint_is_refused(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+) -> None:
+    """Matching identity strings alone cannot substitute for current declared inputs."""
+    publisher, registry, output = worktree_publication
+    path = output / "build-manifest.json"
+    manifest = publish.read_json(path)
+    digest = "e" * 64
+    manifest.update(
+        source_sha256=digest,
+        adapter_revision="worktree-sha256:" + digest,
+        local_image="batocera-gow-full-experiment:worktree-" + digest,
+    )
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(publish.DeliveryError, match="declared build inputs"):
+        publisher.publish(working_tree=True)
+    assert registry.calls == []
+
+
+def test_worktree_retagged_local_image_is_refused(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+) -> None:
+    """The right local tag must still resolve to the stock-verified image ID."""
+    publisher, registry, output = worktree_publication
+    manifest = publish.read_json(output / "build-manifest.json")
+    registry.tags[str(manifest["local_image"])] = "sha256:" + "e" * 64
+    with pytest.raises(publish.DeliveryError, match="local image"):
+        publisher.publish(working_tree=True)
+    assert registry.registry == {}
+    assert not (output / "publication-manifest.json").exists()
+
+
+@pytest.mark.parametrize("existing", ["same-image", "different-image"])
+def test_worktree_immutable_existing_tag_is_never_replaced(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    existing: str,
+) -> None:
+    """Content-addressed tags reuse matching images and refuse image collisions."""
+    publisher, registry, output = worktree_publication
+    manifest = publish.read_json(output / "build-manifest.json")
+    immutable = REPOSITORY + ":worktree-" + str(manifest["source_sha256"])
+    registry.registry[immutable] = DIGEST
+    registry.tags[immutable] = (
+        IMAGE_ID if existing == "same-image" else "sha256:" + "e" * 64
+    )
+    if existing == "same-image":
+        publisher.publish(working_tree=True)
+        assert [
+            call[-1] for call in registry.calls if call[:2] == ("docker", "push")
+        ] == [LATEST]
+    else:
+        with pytest.raises(publish.DeliveryError, match="immutable source tag"):
+            publisher.publish(working_tree=True)
+        assert not any(
+            call[:2] in {("docker", "push"), ("docker", "tag")}
+            for call in registry.calls
+        )
+        assert not (output / "publication-manifest.json").exists()
+    assert registry.registry[immutable] == DIGEST
+
+
+@pytest.mark.parametrize("failure", ["latest-push", "latest-digest"])
+def test_worktree_latest_failure_reports_published_immutable_image(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    failure: str,
+) -> None:
+    """Retain the immutable reference but remove stale success after latest fails."""
+    publisher, registry, output = worktree_publication
+    manifest = publish.read_json(output / "build-manifest.json")
+    immutable = REPOSITORY + ":worktree-" + str(manifest["source_sha256"])
+    success = output / "publication-manifest.json"
+    success.write_text('{"status":"success"}', encoding="utf-8")
+    registry.fail_push = LATEST if failure == "latest-push" else None
+    registry.wrong_latest = failure == "latest-digest"
+    with pytest.raises(publish.DeliveryError) as caught:
+        publisher.publish(working_tree=True)
+    assert immutable + "@" + DIGEST in str(caught.value)
+    assert "latest publication incomplete" in str(caught.value)
+    assert registry.registry[immutable] == DIGEST
+    assert not success.exists()
+
+
+@pytest.mark.parametrize("changed_area", ["declared", "staged"])
+def test_worktree_drift_during_upload_cannot_promote_latest(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    changed_area: str,
+) -> None:
+    """Keep the immutable upload but refuse promotion after source or stage edits."""
+    publisher, registry, output = worktree_publication
+    manifest = publish.read_json(output / "build-manifest.json")
+    immutable = REPOSITORY + ":worktree-" + str(manifest["source_sha256"])
+    target = (
+        publisher.paths.root / "src/adapter.py"
+        if changed_area == "declared"
+        else output / "runtime/adapter.py"
+    )
+
+    def upload_with_edit(
+        args: Sequence[str], *, stdin: str | None = None, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        result = registry(args, stdin=stdin, check=check)
+        if list(args[:2]) == ["docker", "push"] and args[-1] == immutable:
+            target.write_text('"""Edited during upload."""\n', encoding="utf-8")
+        return result
+
+    publisher.run = upload_with_edit
+    with pytest.raises(publish.DeliveryError, match="latest publication incomplete"):
+        publisher.publish(working_tree=True)
+    assert registry.registry[immutable] == DIGEST
+    assert LATEST not in registry.registry
+    assert not (output / "publication-manifest.json").exists()
+
+
+def test_worktree_dry_run_is_local_and_preserves_existing_publication(
+    worktree_publication: tuple[publish.Publisher, RegistryFixture, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Planning validates local worktree identity without any registry activity."""
+    publisher, registry, output = worktree_publication
+    manifest = publish.read_json(output / "build-manifest.json")
+    immutable = REPOSITORY + ":worktree-" + str(manifest["source_sha256"])
+    success = output / "publication-manifest.json"
+    previous = '{"status":"success"}\n'
+    success.write_text(previous, encoding="utf-8")
+    assert publisher.publish(working_tree=True, dry_run=True) is None
+    assert capsys.readouterr().out.splitlines() == [immutable, LATEST]
+    assert all(call[:3] == ("docker", "image", "inspect") for call in registry.calls)
+    assert success.read_text(encoding="utf-8") == previous
+    assert registry.registry == {}
 
 
 @pytest.mark.parametrize(

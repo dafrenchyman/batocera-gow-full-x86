@@ -4,7 +4,6 @@ import json
 import os
 import shlex
 import shutil
-import sys
 import tarfile
 from pathlib import Path
 
@@ -13,6 +12,7 @@ import pytest
 from batocera_gow.host.build import Build, BuildError
 from batocera_gow.host.common import ProjectPaths
 from batocera_gow.host.media import main as media_main
+from tests.integration.local.build_executable_fixtures import install_executable
 
 
 @pytest.fixture
@@ -30,23 +30,9 @@ def closure_build(tmp_path: Path) -> Build:
     (tmp_path / "sizes.json").write_text('[{"narSize": 17}]', encoding="utf-8")
     commands = tmp_path / "bin"
     commands.mkdir()
-    program = (
-        f"#!{sys.executable}\n"
-        "import json,pathlib,sys\n"
-        "root = pathlib.Path(__file__).resolve().parents[1]\n"
-        "name = pathlib.Path(sys.argv[0]).name\n"
-        "if name == 'nix-instantiate': print((root/'outputs.json').read_text())\n"
-        "elif name == 'nix': print((root/'sizes.json').read_text())\n"
-        "elif name == 'nix-store':\n"
-        "    if '--requisites' in sys.argv:\n"
-        "        print(str(root/'store with space'))\n"
-        "        print(str(root/'store with space'))\n"
-        "    else: print('sha256:fixture-closure-hash')\n"
-    )
     for name in ("nix-instantiate", "nix", "nix-store", "nix-build"):
         executable = commands / name
-        executable.write_text(program, encoding="utf-8")
-        executable.chmod(0o700)
+        install_executable("nix_commands.py", executable)
     tar = shutil.which("tar")
     assert tar is not None
     (commands / "tar").symlink_to(tar)

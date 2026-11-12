@@ -16,6 +16,8 @@ import pytest
 
 from batocera_gow.runtime import runtime
 
+EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
+
 
 @pytest.fixture
 def supervisor() -> Iterator[runtime.ProcessSupervisor]:
@@ -199,7 +201,9 @@ class TestProcessOwnership:
         self, supervisor: runtime.ProcessSupervisor
     ) -> None:
         """Treat a completed required dependency as a session failure."""
-        child = supervisor.spawn([sys.executable, "-c", "raise SystemExit(7)"])
+        child = supervisor.spawn(
+            [sys.executable, str(EXECUTABLE_FIXTURES / "required_exit.py")]
+        )
         child.wait(timeout=5)
         with pytest.raises(RuntimeError):
             supervisor.check([child])
@@ -210,7 +214,8 @@ class TestProcessOwnership:
         """Reap the child without closing the caller's supplied output stream."""
         with (tmp_path / "child.log").open("w+", encoding="utf-8") as stream:
             child = supervisor.spawn(
-                [sys.executable, "-c", "print('owned child')"], stdout=stream
+                [sys.executable, str(EXECUTABLE_FIXTURES / "stream_output.py")],
+                stdout=stream,
             )
             child.wait(timeout=5)
             supervisor.close()
@@ -267,7 +272,7 @@ def test_session_partial_setup_revokes_owned_resources(
     }[stage]
     try:
         with pytest.raises(expected_error):
-            session.run([sys.executable, "-c", "raise SystemExit(0)"], env)
+            session.run([true], env)
         if stage == "cookie":
             assert cookie.read_bytes() == b"foreign cookie"
         else:

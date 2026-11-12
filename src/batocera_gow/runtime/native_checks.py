@@ -172,10 +172,10 @@ class _Envelope:
 
     def __init__(self, operation: str) -> None:
         """Prepare operation-specific privacy state without redirecting on import."""
-        self.operation = operation
+        self.operation: str = operation
         self.response: dict[str, object] = {}
-        self.output = -1
-        self.error_output = -1
+        self.output: int = -1
+        self.error_output: int = -1
 
     def __enter__(self) -> Self:
         """Redirect both borrowed process streams for the checked operation."""

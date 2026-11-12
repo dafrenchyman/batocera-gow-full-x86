@@ -13,6 +13,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKER = ROOT / "scripts" / "check_python_coverage.py"
+FIXTURES = Path(__file__).with_name("coverage_executable_fixtures")
 
 
 def consumer_project(tmp_path: Path) -> None:
@@ -24,15 +25,7 @@ def consumer_project(tmp_path: Path) -> None:
     source = tmp_path / "src" / "batocera_gow"
     source.mkdir(parents=True)
     (source / "__init__.py").write_text("", encoding="utf-8")
-    (source / "application.py").write_text(
-        "flag = globals().get('flag', True)\n"
-        "if flag:\n"
-        "    value = 1\n"
-        "else:\n"
-        "    value = 2\n"
-        "result = value + 1\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(FIXTURES / "application.py", source / "application.py")
     (tmp_path / "pyproject.toml").write_text(
         "[tool.pytest.ini_options]\n"
         'addopts = ["--cov", "--cov-report=json:coverage.json"]\n'
@@ -43,13 +36,7 @@ def consumer_project(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "tests").mkdir()
-    (tmp_path / "tests/test_consumer.py").write_text(
-        "import runpy\n"
-        "def test_result():\n"
-        '    result = runpy.run_path("src/batocera_gow/application.py")["result"]\n'
-        "    assert result == 2\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(FIXTURES / "consumer.py", tmp_path / "tests/test_consumer.py")
 
 
 def run_consumer(
@@ -299,7 +286,7 @@ def test_new_unexecuted_module_invalidates_previous_denominator(tmp_path: Path) 
     """Adding source cannot preserve a passing import-selected report."""
     _, receipt = measure(tmp_path)
     path = tmp_path / "src" / "batocera_gow" / "unexecuted.py"
-    path.write_text("unexecuted = 1\n", encoding="utf-8")
+    shutil.copyfile(FIXTURES / "unexecuted.py", path)
     inputs = receipt["inputs"]
     assert isinstance(inputs, dict)
     inputs["src/batocera_gow/unexecuted.py"] = hashlib.sha256(
@@ -351,7 +338,7 @@ def test_pytest_adapter_invalidates_failed_and_collection_only_runs(
     assert collection.returncode == 0
     assert not (tmp_path / "coverage-run.json").exists()
     assert gate(tmp_path).returncode == 2
-    consumer.write_text("def test_result():\n    assert False\n", encoding="utf-8")
+    shutil.copyfile(FIXTURES / "failed_consumer.py", consumer)
     failure = run_consumer(tmp_path)
     assert failure.returncode == 1
     assert not (tmp_path / "coverage-run.json").exists()
@@ -416,37 +403,14 @@ def test_lost_fragment_invalidates_sufficient_numerical_measurement(
 ) -> None:
     """Real combine loss cannot authorize an otherwise sufficient 100% report."""
     consumer_project(tmp_path)
-    (tmp_path / "src/batocera_gow/application.py").write_text(
-        "result = 2\n", encoding="utf-8"
+    shutil.copyfile(
+        FIXTURES / "single_statement_application.py",
+        tmp_path / "src/batocera_gow/application.py",
     )
-    consumer = tmp_path / "tests/test_consumer.py"
-    damage = (
-        "    with sqlite3.connect(data.data_filename()) as connection:\n"
-        "        connection.execute('DELETE FROM coverage_schema')\n"
-        if fragment == "missing-schema"
-        else "    from pathlib import Path\n"
-        "    Path(data.data_filename()).write_bytes(b'truncated')\n"
-    )
-    if fragment == "empty":
-        damage = (
-            "    from pathlib import Path\n"
-            "    Path(data.data_filename()).write_bytes(b'')\n"
-        )
-    consumer.write_text(
-        consumer.read_text(encoding="utf-8") + "\ndef test_contribution():\n"
-        "    from coverage import Coverage, CoverageData\n"
-        "    from pathlib import Path\n"
-        "    measurement = Coverage.current()\n"
-        "    assert measurement is not None\n"
-        "    measurement.json_report(outfile='coverage.json')\n"
-        "    import sqlite3\n"
-        "    data = CoverageData('.coverage.contribution')\n"
-        "    data.add_arcs({'src/batocera_gow/application.py': []})\n"
-        "    data.write()\n"
-        + damage
-        + "    before = Path(data.data_filename()).read_bytes()\n"
-        "    Path('fragment-before').write_bytes(before)\n",
-        encoding="utf-8",
+    (tmp_path / "fragment-kind").write_text(fragment, encoding="utf-8")
+    shutil.copyfile(
+        FIXTURES / "damaged_contribution.py",
+        tmp_path / "tests/test_contribution.py",
     )
     result = run_consumer(tmp_path)
     report = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
@@ -465,21 +429,15 @@ def test_valid_zero_execution_fragment_and_unimported_module_are_complete(
 ) -> None:
     """Schema-valid zero-execution data is not loss; unimported source still counts."""
     consumer_project(tmp_path)
-    (tmp_path / "src/batocera_gow/application.py").write_text(
-        "first = 1\nsecond = 2\nthird = 3\nfourth = 4\nresult = 2\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        FIXTURES / "fully_executed_application.py",
+        tmp_path / "src/batocera_gow/application.py",
     )
-    (tmp_path / "src/batocera_gow/unimported.py").write_text(
-        "unimported = 1\n", encoding="utf-8"
+    shutil.copyfile(
+        FIXTURES / "unimported.py", tmp_path / "src/batocera_gow/unimported.py"
     )
-    consumer = tmp_path / "tests/test_consumer.py"
-    consumer.write_text(
-        consumer.read_text(encoding="utf-8") + "\ndef test_zero_contribution():\n"
-        "    from coverage import CoverageData\n"
-        "    data = CoverageData('.coverage.zero')\n"
-        "    data.add_arcs({'src/batocera_gow/unimported.py': []})\n"
-        "    data.write()\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        FIXTURES / "zero_contribution.py", tmp_path / "tests/test_contribution.py"
     )
     result = run_consumer(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -568,16 +526,12 @@ def test_incomplete_or_legacy_combination_receipt_is_invalid(
 def test_late_uncombined_contribution_cannot_publish_success(tmp_path: Path) -> None:
     """A real fragment arriving after pytest-cov finishes is incomplete evidence."""
     consumer_project(tmp_path)
-    (tmp_path / "src/batocera_gow/application.py").write_text(
-        "result = 2\n", encoding="utf-8"
+    shutil.copyfile(
+        FIXTURES / "single_statement_application.py",
+        tmp_path / "src/batocera_gow/application.py",
     )
-    (tmp_path / "late_contribution.py").write_text(
-        "from coverage import CoverageData\n"
-        "def pytest_sessionfinish(session):\n"
-        "    data = CoverageData('.coverage.late')\n"
-        "    data.add_arcs({'src/batocera_gow/application.py': [(1, 2)]})\n"
-        "    data.write()\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        FIXTURES / "late_contribution.py", tmp_path / "late_contribution.py"
     )
     result = run_consumer(tmp_path, "-p", "late_contribution")
     assert result.returncode == 2
@@ -634,16 +588,8 @@ def test_fragment_arriving_inside_real_combine_is_never_consumed(
 ) -> None:
     """A second Coverage enumeration cannot initialize and delete unaudited bytes."""
     consumer_project(tmp_path)
-    (tmp_path / "arriving_contribution.py").write_text(
-        "from pathlib import Path\n"
-        "import coverage.data\n"
-        "original = coverage.data.combinable_files\n"
-        "def arriving(data_file, data_paths=None):\n"
-        "    Path('.coverage.arriving').write_bytes(b'')\n"
-        "    return original(data_file, data_paths)\n"
-        "def pytest_runtestloop(session):\n"
-        "    coverage.data.combinable_files = arriving\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        FIXTURES / "arriving_contribution.py", tmp_path / "arriving_contribution.py"
     )
     result = run_consumer(tmp_path, "-p", "arriving_contribution")
     assert (tmp_path / "coverage.json").is_file()
@@ -658,25 +604,12 @@ def test_original_fragment_changed_after_audit_is_preserved_and_refused(
 ) -> None:
     """Combining frozen bytes cannot authorize a changed original contribution."""
     consumer_project(tmp_path)
-    consumer = tmp_path / "tests/test_consumer.py"
-    consumer.write_text(
-        consumer.read_text(encoding="utf-8") + "\ndef test_contribution():\n"
-        "    from coverage import CoverageData\n"
-        "    data = CoverageData('.coverage.changing')\n"
-        "    data.add_arcs({'src/batocera_gow/application.py': []})\n"
-        "    data.write()\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        FIXTURES / "changing_shard_consumer.py",
+        tmp_path / "tests/test_contribution.py",
     )
-    (tmp_path / "changing_contribution.py").write_text(
-        "from pathlib import Path\n"
-        "import coverage.data\n"
-        "original = coverage.data.combinable_files\n"
-        "def changing(data_file, data_paths=None):\n"
-        "    Path('.coverage.changing').write_bytes(b'')\n"
-        "    return original(data_file, data_paths)\n"
-        "def pytest_runtestloop(session):\n"
-        "    coverage.data.combinable_files = changing\n",
-        encoding="utf-8",
+    shutil.copyfile(
+        FIXTURES / "changing_contribution.py", tmp_path / "changing_contribution.py"
     )
     result = run_consumer(tmp_path, "-p", "changing_contribution")
     assert (tmp_path / "coverage.json").is_file()

@@ -238,13 +238,13 @@ class Assembler:
         self, image: Path, output: Path, closure_bytes: int = 0, *, project_root: Path
     ) -> None:
         """Configure a fresh output, compressed disk and explicit input root."""
-        self.image = image
-        self.output = output
-        self.project_root = project_root
-        self.closure_bytes = closure_bytes
-        self.disk = self.output / "release.img"
-        self.boot = self.output / "fat"
-        self.root = self.output / "root"
+        self.image: Path = image
+        self.output: Path = output
+        self.project_root: Path = project_root
+        self.closure_bytes: int = closure_bytes
+        self.disk: Path = self.output / "release.img"
+        self.boot: Path = self.output / "fat"
+        self.root: Path = self.output / "root"
         self.partitions: list[Partition] = []
 
     def decompressed_size(self) -> int:

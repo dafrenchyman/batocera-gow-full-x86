@@ -1,4 +1,4 @@
-"""Run through Python stdin in a disposable stock experiment image, without binds."""
+"""Run in a disposable stock experiment image with copied tests, without binds."""
 
 import importlib
 import json
@@ -14,6 +14,7 @@ import pytest
 from batocera_gow.runtime import runtime, transport_probe
 
 pytestmark = pytest.mark.runtime
+FIXTURES = Path(__file__).with_name("executable_fixtures")
 
 
 @pytest.fixture(autouse=True)
@@ -135,12 +136,7 @@ class TestStockLibraryDiscovery:
                 "1234",
                 "--clear-groups",
                 sys.executable,
-                "-c",
-                (
-                    "import configgen.emulatorlauncher; import sdl2; "
-                    "version = sdl2.SDL_version(); sdl2.SDL_GetVersion(version); "
-                    "print(version.major)"
-                ),
+                str(FIXTURES / "stock_sdl.py"),
             ],
             text=True,
             capture_output=True,
@@ -200,11 +196,7 @@ class TestStockLibraryDiscovery:
                     "1234",
                     "--clear-groups",
                     sys.executable,
-                    "-c",
-                    (
-                        "import ctypes, sys; library = ctypes.CDLL(sys.argv[1]); "
-                        "print(library.png_access_version_number())"
-                    ),
+                    str(FIXTURES / "stock_png.py"),
                     str(consumer),
                 ]
                 try:
@@ -311,20 +303,10 @@ class TestStockLibraryDiscovery:
             )
             runtime.chown_tree(root, 1234, 1234)
             env["LD_LIBRARY_PATH"] = "/usr/lib:/lib32:/usr/wine/wine-proton/lib/wine"
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: S603  # Fixed fixture argv in the authorized stock container.
                 [
                     sys.executable,
-                    "-c",
-                    (
-                        "import ctypes; from pathlib import Path; "
-                        'cuda = ctypes.CDLL("libcuda.so.1"); '
-                        "assert cuda.cuInit(0) == 0; "
-                        "loaded = {line.split()[-1] for line in "
-                        'Path("/proc/self/maps").read_text().splitlines() '
-                        'if "/libcuda.so." in line}; '
-                        "assert loaded == {str(Path("
-                        "'/usr/nvidia/lib/libcuda.so.1').resolve())}, loaded"
-                    ),
+                    str(FIXTURES / "stock_cuda.py"),
                 ],
                 env=env,
                 user=1234,

@@ -29,7 +29,7 @@ def main() -> None:
 
         def __init__(self, paths: list[str | None]) -> None:
             """Retain the current ordered snapshot of discovered event paths."""
-            self.paths = paths
+            self.paths: list[str | None] = paths
 
         def SDL_JoystickUpdate(self) -> None:  # noqa: N802  # Exact borrowed SDL API name.
             """Leave the explicitly supplied discovery snapshot unchanged."""
