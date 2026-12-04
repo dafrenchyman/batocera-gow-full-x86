@@ -5,10 +5,12 @@ import json
 import os
 import pwd
 import runpy
+import select
 import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -17,6 +19,7 @@ from typing import Never
 import pytest
 
 from batocera_gow.runtime import runtime
+from batocera_gow.runtime.selection import ImageSelection
 
 STOCK_ACTION_NAME = "_Daemon__handle_actions"
 
@@ -288,7 +291,12 @@ def test_new_state_is_published_last_and_reentry_preserves_user_changes(
     files: ApplianceFiles, population: PopulationBoundary
 ) -> None:
     """Seed once, retain library identities and never repopulate marked userdata."""
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     libraries = {name: (state.final / name).stat().st_ino for name in ("roms", "bios")}
     state.run()
     assert json.loads(state.marker.read_text(encoding="utf-8")) == {
@@ -357,12 +365,54 @@ def test_new_state_is_published_last_and_reentry_preserves_user_changes(
     ) == "untouched\n"
 
 
+def test_v44_startup_installs_xenia_asset_and_preserves_user_destination(
+    files: ApplianceFiles,
+    population: PopulationBoundary,
+    pytestconfig: pytest.Config,
+) -> None:
+    """The startup seam installs44 Wine-only routing alongside the settled PSX asset."""
+    del population
+    root = pytestconfig.rootpath / "build-assets/runtime"
+    for name in ("es_systems_gow_duckstation_v44.cfg", "es_systems_gow_xenia_v44.cfg"):
+        files.file("/assets/" + name, (root / name).read_text(encoding="utf-8"))
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("44", "v3", "stock-labwc"),
+    )
+    state.install_emulator_overrides()
+    installed = state.final / "system/configs/emulationstation/es_systems_gow_xenia.cfg"
+    assert (
+        installed.read_bytes() == (root / "es_systems_gow_xenia_v44.cfg").read_bytes()
+    )
+    psx = state.final / "system/configs/emulationstation/es_systems_gow_duckstation.cfg"
+    assert (
+        psx.read_bytes() == (root / "es_systems_gow_duckstation_v44.cfg").read_bytes()
+    )
+    installed.write_bytes(b"operator-owned44 Xbox360 catalog\n")
+    before = installed.stat()
+    state.install_emulator_overrides()
+    after = installed.stat()
+    assert installed.read_bytes() == b"operator-owned44 Xbox360 catalog\n"
+    assert (before.st_ino, before.st_mtime_ns, before.st_ctime_ns) == (
+        after.st_ino,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    )
+
+
 @pytest.mark.parametrize("missing", [("roms",), ("bios",), ("roms", "bios")])
 def test_home_libraries_are_seeded_only_when_absent(
     missing: tuple[str, ...], files: ApplianceFiles, population: PopulationBoundary
 ) -> None:
     """Initialize without library mounts and preserve operator content on reentry."""
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     retained = {}
     for name in ("roms", "bios"):
         library = state.final / name
@@ -407,7 +457,12 @@ def test_failed_initialization_never_publishes_success_or_retries_partial_state(
 ) -> None:
     """Retain interrupted evidence and refuse a second population over it."""
     population.damage = damage
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
         state.run()
     assert not state.marker.exists()
@@ -431,7 +486,12 @@ def test_unsafe_seed_or_boot_hook_is_refused_before_population(
     damage: str, files: ApplianceFiles, population: PopulationBoundary
 ) -> None:
     """Do not execute stock initialization on redirected identity or user hooks."""
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     if damage == "postshare":
         files.file("/boot/postshare.sh", "operator content\n")
         reason = "unexpected /boot/postshare.sh"
@@ -647,7 +707,10 @@ class StartupBoundary:
                 RuntimeError,
                 match=r"unexpected transient symlink: .*/evmapy/merged\.keys",
             ):
-                runtime.entrypoint(["frontend", "--windowed"])
+                runtime.entrypoint(
+                    ["frontend", "--windowed"],
+                    ImageSelection("43.1", "generic", "xwayland-openbox"),
+                )
             return
         expected: dict[str, tuple[type[OSError], int, str]] = {
             "metadata": (FileExistsError, errno.EEXIST, r"\[Errno 17\] File exists"),
@@ -665,7 +728,10 @@ class StartupBoundary:
         }
         exception, error_number, message = expected[self.failure]
         with pytest.raises(exception, match=message) as error:
-            runtime.entrypoint(["frontend", "--windowed"])
+            runtime.entrypoint(
+                ["frontend", "--windowed"],
+                ImageSelection("43.1", "generic", "xwayland-openbox"),
+            )
         assert error.value.errno == error_number
         if self.failure in {"exec", "replacement"}:
             assert len(self.captured_environments) == 1
@@ -767,6 +833,10 @@ def test_hotkeys_ignore_only_disappeared_add_nodes_and_continue_processing(
     class ExternalDaemon:
         def __init__(self, *, permanent: bool) -> None:
             assert permanent
+            self.input_devices: dict[str, runtime.StockEventDevice] = {}
+            self.input_devices_by_fd: dict[int, runtime.StockEventDevice] = {}
+            self.mappings_by_fd: dict[int, dict[int, str]] = {}
+            self.poll = select.poll()
 
         def handle_actions(
             self, action: str, device: runtime.StockInputDevice
@@ -808,13 +878,69 @@ def test_hotkeys_ignore_only_disappeared_add_nodes_and_continue_processing(
 
 
 @pytest.mark.parametrize(
+    ("fault", "exception", "chords"),
+    [
+        ("none", "", 2),
+        ("replacement", "", 3),
+        ("ioctl-error", "PermissionError", 0),
+        ("mapping-error", "KeyError", 0),
+        ("context-error", "KeyError", 0),
+        ("remove-error", "KeyError", 1),
+        ("unregister-error", "KeyError", 1),
+    ],
+)
+def test_legacy_hotkeys_preserve_forwarding_across_duplicate_add_and_hotplug(
+    tmp_path: Path, fault: str, exception: str, chords: int
+) -> None:
+    """Observe output and required child lifetime, including unrelated failures."""
+    reader, writer = os.pipe2(os.O_CLOEXEC)
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed owned Python fixture and pipe.
+            [
+                sys.executable,
+                "-m",
+                "tests.integration.local.runtime_executable_fixtures.legacy_hotkeys",
+                str(tmp_path),
+                fault,
+                str(writer),
+            ],
+            pass_fds=(writer,),
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        os.close(writer)
+        writer = -1
+        forwarded = os.read(reader, 4096)
+        assert forwarded == b"SPACE:press\nSPACE:release\n" * chords
+        assert result.stderr == b""
+        if exception:
+            assert result.returncode == 23
+            failure = json.loads(result.stdout)
+            assert failure["exception_class"] == exception
+            assert failure["error"]
+        else:
+            assert result.returncode == 0
+            assert result.stdout == b""
+    finally:
+        os.close(reader)
+        if writer >= 0:
+            os.close(writer)
+
+
+@pytest.mark.parametrize(
     "damage", ["symlink", "hardlink", "fifo", "parent-link", "stock-link"]
 )
 def test_marked_state_refuses_unsafe_generated_database_without_leaking_descriptors(
     damage: str, files: ApplianceFiles, population: PopulationBoundary
 ) -> None:
     """Retain foreign files and the successful marker when a later path is unsafe."""
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     state.run()
     marker = state.marker.read_bytes(), state.marker.stat().st_ino
     generated = state.final / "system/.gow-full-x86-generated"
@@ -872,7 +998,12 @@ def test_machine_identity_destination_conflict_keeps_interrupted_state_unmarked(
         destination.mkdir()
         (destination / "keep").write_bytes(b"foreign directory")
     identity = destination.lstat().st_ino
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     with pytest.raises(RuntimeError, match="machine-id"):
         state.run()
     assert destination.lstat().st_ino == identity
@@ -896,7 +1027,12 @@ def test_marker_publication_failure_keeps_installed_state_uncommitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An interrupted final commit never becomes a reusable successful home."""
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     partial = files.home / ".gow-full-x86-state.json.partial"
     original_fsync = os.fsync
     if failure == "existing-partial":
@@ -945,7 +1081,12 @@ def test_marked_state_with_unowned_home_is_refused_before_reinitialization(
     population: PopulationBoundary,
 ) -> None:
     """A matching marker identity cannot authorize another account's filesystem."""
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), files.home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     state.run()
     other_uid = os.getuid() + 1
     state.marker.write_text(
@@ -953,11 +1094,40 @@ def test_marked_state_with_unowned_home_is_refused_before_reinitialization(
         encoding="utf-8",
     )
     before = state.marker.read_bytes(), (state.final / "system/machine-id").read_bytes()
-    other = runtime.StateInitializer(other_uid, os.getgid(), files.home)
+    other = runtime.StateInitializer(
+        other_uid,
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     with pytest.raises(RuntimeError, match="state ownership mismatch"):
         other.run()
     assert (
         state.marker.read_bytes(),
         (state.final / "system/machine-id").read_bytes(),
     ) == before
+    assert (population.extractions, population.populations) == (1, 1)
+
+
+def test_other_release_refuses_without_relabeling_or_populating(
+    files: ApplianceFiles, population: PopulationBoundary
+) -> None:
+    """A44 build cannot reuse an owned43.1 home even with matching account IDs."""
+    old = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
+    old.run()
+    before = old.marker.read_bytes(), old.marker.stat().st_ino
+    new = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        files.home,
+        selection=ImageSelection("44", "v3", "stock-labwc"),
+    )
+    with pytest.raises(RuntimeError, match="state release/identity mismatch"):
+        new.run()
+    assert (old.marker.read_bytes(), old.marker.stat().st_ino) == before
     assert (population.extractions, population.populations) == (1, 1)

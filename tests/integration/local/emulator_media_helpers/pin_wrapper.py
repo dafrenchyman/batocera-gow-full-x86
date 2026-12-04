@@ -9,9 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from batocera_gow.runtime import emulator_probe as module
-from batocera_gow.runtime.emulator_probe import EmulatorProbe
-from batocera_gow.runtime.transport_probe import ProbeError
+from batocera_gow.runtime.diagnostics import emulator_probe as module
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
+from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
 
 
 def main() -> None:
@@ -54,7 +54,9 @@ def observe_wrapper(patches: ExitStack) -> None:
         patch.object(probe, "launcher", SimpleNamespace(pid=os.getpid()))
     )
     patches.enter_context(
-        patch.object(module, "duckstation_identity", lambda: {"fixture": True})
+        patch.object(
+            module, "duckstation_identity", lambda _selection: {"fixture": True}
+        )
     )
     assert child.stdout is not None
     assert child.stdin is not None

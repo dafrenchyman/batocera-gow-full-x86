@@ -18,3 +18,11 @@ target_compile_definitions(windows-sdl-probe PRIVATE
 target_compile_options(windows-sdl-probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_link_options(windows-sdl-probe PRIVATE -static -static-libgcc)
 target_link_libraries(windows-sdl-probe PRIVATE SDL2::SDL2-static)
+
+# This fixed first-use interaction is separate from SDL sampling and guest proof.
+add_executable(xenia-first-use xenia-first-use.c)
+target_compile_features(xenia-first-use PRIVATE c_std_11)
+target_compile_definitions(xenia-first-use PRIVATE _WIN32_WINNT=0x0600)
+target_compile_options(xenia-first-use PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_options(xenia-first-use PRIVATE -static -static-libgcc)
+target_link_libraries(xenia-first-use PRIVATE user32)

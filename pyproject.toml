@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "batocera-gow"
 version = "0.1.0"
 description = "Complete stock Batocera packaging and additive Wolf integration"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12,<3.15"
 dependencies = []
 
 [project.urls]
@@ -30,11 +30,13 @@ dev = [
   "detect-secrets[gibberish]==1.5.0",
   "mypy==2.4.0",
   "pre-commit==4.5.1",
-  "pillow==11.0.0",
+  "pillow==11.0.0; python_version < '3.14'",
+  "pillow==12.0.0; python_version >= '3.14'",
   "pytest==9.1.1",
   "pytest-cov==7.1.0",
   "ruff==0.17.0",
   "types-Pillow==10.2.0.20240822",
+  "dbus-fast==5.2.0",
 ]
 
 [tool.uv]

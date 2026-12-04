@@ -12,12 +12,8 @@ from pathlib import Path
 from typing import BinaryIO, Protocol
 
 from batocera_gow.host.native_remote import NativeError, record, sequence, text
-from batocera_gow.provenance import (
-    InputManifest,
-    declared_inputs,
-    file_sha256,
-    tree_source,
-)
+from batocera_gow.provenance import BUILD_MANIFEST_SCHEMA
+from batocera_gow.runtime.selection import ImageSelection
 
 BUILD_GUIDANCE = (
     "Native setup requires a new explicit batocera-gow-build before retrying"
@@ -137,95 +133,62 @@ class DockerImages:
             raise NativeError(message) from error
 
 
-def _build_image(
-    build: dict[str, object],
-    inputs: InputManifest,
-    staged: InputManifest,
-) -> str:
-    """Require successful stock verification and exact declared/staged identity."""
+def _build_image(build: dict[str, object]) -> str:
+    """Require a successful stock-preserving build with an immutable identity."""
     image = text(build.get("image_id"))
-    source_revision = text(build.get("adapter_revision"))
-    stock = text(build.get("input_sha256"))
+    source = text(build.get("adapter_revision"))
+    kind = build.get("source_kind")
+    build_id = text(build.get("build_id"))
+    try:
+        selection = ImageSelection.from_record(build)
+    except ValueError as error:
+        raise NativeError(BUILD_GUIDANCE) from error
     if (
-        build.get("status") != "success"
+        build.get("schema") != BUILD_MANIFEST_SCHEMA
+        or build.get("status") != "success"
         or build.get("inventory_verified") is not True
-        or build.get("release") != "43.1"
         or re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None
-        or re.fullmatch(
-            r"(?:[a-f0-9]{40}|worktree-sha256:[a-f0-9]{64})",
-            source_revision,
+        or re.fullmatch(r"[a-f0-9]{32}", build_id) is None
+        or not (
+            (kind == "git" and re.fullmatch(r"[a-f0-9]{40}", source))
+            or (kind == "worktree" and source == "worktree")
         )
-        is None
-        or re.fullmatch(r"[a-f0-9]{64}", stock) is None
-        or build.get("declared_inputs") != inputs
-        or build.get("runtime_inputs") != staged
-        or (
-            source_revision.startswith("worktree-sha256:")
-            and source_revision != "worktree-sha256:" + inputs["sha256"]
-        )
+        or re.fullmatch(r"[a-f0-9]{64}", text(build.get("input_sha256"))) is None
+        or build.get("local_image")
+        != "batocera-gow-full-experiment:" + selection.immutable_tag(build_id)
     ):
         raise NativeError(BUILD_GUIDANCE)
     return image
 
 
-def _verify_local_image(
-    local: dict[str, object],
-    build: dict[str, object],
-    inputs: InputManifest,
-) -> None:
-    """Bind immutable local image metadata to the actual declared inputs."""
+def _verify_local_image(local: dict[str, object], build: dict[str, object]) -> None:
+    """Bind selected build metadata to Docker's immutable local image identity."""
     labels = record(record(local.get("Config")).get("Labels"))
-    source = text(build.get("adapter_revision"))
-    source_kind = "worktree" if source.startswith("worktree-sha256:") else "git"
+    selection = ImageSelection.from_record(build)
     expected = {
-        "org.opencontainers.image.revision": source,
-        "org.opencontainers.image.version": "43.1",
+        "org.opencontainers.image.revision": build["adapter_revision"],
+        "org.opencontainers.image.version": selection.release,
+        "io.gow.full-x86.cpu-variant": selection.cpu_variant,
+        "io.gow.full-x86.display-backend": selection.display_backend,
         "io.gow.full-x86.experimental": "true",
-        "io.gow.full-x86.input.sha256": text(build.get("input_sha256")),
-        "io.gow.full-x86.source.kind": source_kind,
-        "io.gow.full-x86.declared-inputs.sha256": inputs["sha256"],
+        "io.gow.full-x86.input.sha256": build["input_sha256"],
+        "io.gow.full-x86.source.kind": build["source_kind"],
+        "io.gow.full-x86.build-id": build["build_id"],
     }
-    if (
-        local.get("Id") != build.get("image_id")
-        or any(labels.get(key) != value for key, value in expected.items())
-        or (
-            source_kind == "worktree"
-            and labels.get("io.gow.full-x86.source.sha256") != inputs["sha256"]
-        )
+    if local.get("Id") != build["image_id"] or any(
+        labels.get(key) != value for key, value in expected.items()
     ):
         raise NativeError(BUILD_GUIDANCE)
 
 
-def _verify_stage(root: Path, runtime: Path) -> None:
-    """Reject a recorded stage that does not contain the actual consumed inputs."""
-    mappings = (
-        (root / "src/batocera_gow/runtime", runtime / "batocera_gow/runtime"),
-        (root / "build-assets/runtime", runtime),
-        (root / "tests/assets/input", runtime),
-    )
-    for source_directory, destination in mappings:
-        for path in source_directory.rglob("*"):
-            if (
-                path.is_file()
-                and path.suffix != ".pyc"
-                and "__pycache__" not in path.parts
-            ):
-                installed = destination / path.relative_to(source_directory)
-                if installed.is_symlink() or file_sha256(path) != file_sha256(
-                    installed
-                ):
-                    raise NativeError(BUILD_GUIDANCE)
-
-
 @dataclass(frozen=True)
 class BuildSnapshot:
-    """A stock-verified exact image bound to complete current and staged inputs."""
+    """A selected stock-verified immutable image, independent of later edits."""
 
     root: Path
     runtime: Path
     image: str
-    inputs: InputManifest
-    runtime_inputs: InputManifest
+    build_id: str
 
     @classmethod
     def verify(
@@ -235,42 +198,11 @@ class BuildSnapshot:
         runtime: Path,
         images: LocalImages,
     ) -> "BuildSnapshot":
-        """Reject stale, incomplete or swapped build evidence before remote work.
-
-        Args:
-            root: Explicit independent project root containing declared inputs.
-            manifest: Successful stock-verified build record, never repaired here.
-            runtime: Explicit staged runtime root, not a path trusted from JSON.
-            images: Borrowed local image inspection boundary.
-
-        Returns:
-            A snapshot suitable for prelaunch and end-of-run drift checks.
-
-        Raises:
-            NativeError: If an explicit rebuild or local immutable image is needed.
-        """
+        """Validate the selected build record and its existing immutable image."""
         try:
             build = record(json.loads(manifest.read_text(encoding="utf-8")))
-            inputs = declared_inputs(root)
-            staged = tree_source(runtime)
-            image = _build_image(build, inputs, staged)
-            _verify_stage(root, runtime)
-            local_image = images.inspect(image)
-            _verify_local_image(local_image, build, inputs)
+            image = _build_image(build)
+            _verify_local_image(images.inspect(image), build)
         except (NativeError, OSError, ValueError, TypeError, KeyError) as error:
             raise NativeError(BUILD_GUIDANCE) from error
-        return cls(root, runtime, image, inputs, staged)
-
-    def assert_current(self) -> None:
-        """Refuse any later launch or passing current-checkout claim after drift."""
-        try:
-            matched = (
-                declared_inputs(self.root) == self.inputs
-                and tree_source(self.runtime) == self.runtime_inputs
-            )
-        except (OSError, ValueError) as error:
-            message = "Native input drift detected; run a new explicit build"
-            raise NativeError(message) from error
-        if not matched:
-            message = "Native input drift detected; run a new explicit build"
-            raise NativeError(message)
+        return cls(root, runtime, image, text(build["build_id"]))

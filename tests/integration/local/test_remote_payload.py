@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.host.remote import payload_archive
-from batocera_gow.host.remote_payload.activation import source_hash
 from batocera_gow.host.remote_payload.json_data import Json, decode, record
 
 IMAGE = "sha256:" + "b" * 64
@@ -58,6 +57,9 @@ def owned_deployment(path: Path) -> None:
                 "native_home": HOME,
                 "registered": False,
                 "prepared_image": IMAGE,
+                "release": "43.1",
+                "cpu_variant": "generic",
+                "display_backend": "xwayland-openbox",
             }
         ),
         encoding="utf-8",
@@ -73,6 +75,9 @@ def test_payload_diagnostics_are_owned_atomic_and_redacted(tmp_path: Path) -> No
         "deployment_root": str(root),
         "image": IMAGE,
         "local": True,
+        "release": "43.1",
+        "cpu_variant": "generic",
+        "display_backend": "xwayland-openbox",
         "filename": "remote-logs.json",
         "diagnostics": {
             "logs": "ready\nAES_key=private-value\ncontroller ready",
@@ -185,7 +190,7 @@ def test_delivered_shared_activation_preserves_failed_restart_state(
             Path(__file__).with_name("remote_activation_fixture.py").read_bytes(),
         )
     result = execute_payload(
-        json.dumps({"path": str(config), "hash": source_hash("old\n")}),
+        json.dumps({"path": str(config), "expected_config": "old\n"}),
         tmp_path,
         archive=buffer.getvalue(),
     )

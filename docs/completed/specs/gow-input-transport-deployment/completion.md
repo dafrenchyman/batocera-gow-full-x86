@@ -68,16 +68,7 @@ DEPLOY-RUNTIME-OWNERSHIP-001 is resolved by the additive-only owner/mode/ACL cor
 
 ## Evidence
 
-Experimental output under output/gow-full-x86 contains:
-
-- build-manifest.json and source-worktree-<source SHA-256>.json.
-- input-transport-image-integrity.json and remote-preparation.json.
-- input-transport-activation.json and remote-registration.json.
-- input-transport-packaged-smoke-first.json, input-transport-packaged-debug.json and input-transport-packaged-receiver-debug.json.
-- input-transport-packaged-smoke.json and input-transport-packaged-frontend.json.
-- input-transport-deployment-cleanup.json and readme-flow-verification.json.
-- input-transport-packaged-visuals/retroarch/retroarch-game.png and retroarch-menu.png.
-- input-transport-packaged-visuals/frontend-ready/emulationstation/emulationstation.png.
+The verification above records the build inventory, app-UID integrity checks, activation, native smoke and visual observations, scoped cleanup and documentation review. These are historical observations of the identified image, not fresh verification. The initial receiver timeout and server-only proof limits remain part of the result.
 
 ## Accepted limits and operator acceptance
 
@@ -93,7 +84,7 @@ The operator subsequently reported that the deployed shortcut changes work in th
 
 The diagrams were checked against runtime/build code and the exact deployed image's stock configgen sources. Stock context cleanup restores hotkeygen's default context, stops/clears evmapy, calls gameStop scripts and restores changed display/mouse state. Corrections clarify the Nix extraction root, absent-or-empty /boot precondition, driver directory paths and StateInitializer's adapter ownership. All three corrected Mermaid 10.9.3 diagrams parsed/rendered in Chromium and were visually reviewed; no runtime source or image changed.
 
-README now includes the deployed experimental app's TOML block inside the existing user-profile context. A read-only server query selected only that app and checked it against the expected registration. The documented TOML parsed and matched the deployed app after JSON whitespace normalization. Credentials, paired clients and unrelated apps/settings were not copied. Evidence: output/gow-full-x86/readme-flow-review.json and readme-config-verification.json.
+README now includes the deployed experimental app's TOML block inside the existing user-profile context. A read-only server query selected only that app and checked it against the expected registration. The documented TOML parsed and matched the deployed app after JSON whitespace normalization. Credentials, paired clients and unrelated apps/settings were not copied.
 
 ## GHCR publication
 
@@ -101,4 +92,4 @@ The exact accepted image was published under `ghcr.io/dafrenchyman/batocera-gow-
 
 A one-time operator program checked successful stock-inventory evidence, current source-content identity, exact image/labels/ENTRYPOINT/Cmd and immutable-tag collisions before publishing. It used existing Docker credentials without printing them, pushed the content tag first, verified it, then updated and verified latest. It completed successfully in 2062.68 seconds and was removed after use. No rebuild, commit, source push, server config write or Wolf restart occurred.
 
-Evidence is output/gow-full-x86/worktree-publication-manifest.json. This deliberately does not masquerade as a Git-SHA publication or replace the normal committed-build publication record. The existing publish.sh and registry-prepare path remain committed-build-only; the live app remains on its already-loaded immutable ID. README records the digest-pinned pull reference and how it differs from the local config ID.
+This publication deliberately does not masquerade as a Git-SHA publication or replace the normal committed-build publication record. The existing publish.sh and registry-prepare path remain committed-build-only; the live app remains on its already-loaded immutable ID. README records the digest-pinned pull reference and how it differs from the local config ID.

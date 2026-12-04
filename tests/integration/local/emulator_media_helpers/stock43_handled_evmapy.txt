@@ -1,0 +1,291 @@
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 122, in main
+    logger.info("%s %s initializing", info['name'], info['version'])
+Message: '%s %s initializing'
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 123, in main
+    logger.info("running as user %s", "root")
+Message: 'running as user %s'
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 124, in main
+    logger.info("using configuration directory %s", info['config_dir'])
+Message: 'using configuration directory %s'
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/site-packages/evmapy/controller.py", line 129, in __init__
+    send_request({
+  File "/usr/lib/python3.12/site-packages/evmapy/controller.py", line 76, in send_request
+    client_socket.sendto(request_data, _get_control_socket_path())
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 125, in main
+    x = evmapy.multiplexer.Multiplexer()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 86, in __init__
+    self._controller = evmapy.controller.Controller(self)
+  File "/usr/lib/python3.12/site-packages/evmapy/controller.py", line 136, in __init__
+    self._logger.info("removing stale control socket")
+Message: 'removing stale control socket'
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 125, in main
+    x = evmapy.multiplexer.Multiplexer()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 89, in __init__
+    target_keys = self._scan_devices()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 148, in _scan_devices
+    self._logger.info("scanning devices...")
+Message: 'scanning devices...'
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 125, in main
+    x = evmapy.multiplexer.Multiplexer()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 89, in __init__
+    target_keys = self._scan_devices()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 153, in _scan_devices
+    target_keys_dev = self._add_device(dev_path)
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 171, in _add_device
+    source = evmapy.source.Source(device)
+  File "/usr/lib/python3.12/site-packages/evmapy/source.py", line 63, in __init__
+    self.load_config()
+  File "/usr/lib/python3.12/site-packages/evmapy/source.py", line 92, in load_config
+    (self._config, self._raw_config) = evmapy.config.load(
+  File "/usr/lib/python3.12/site-packages/evmapy/config.py", line 209, in load
+    logging.getLogger().info("%s: loaded %s", device.fn, path)
+Message: '%s: loaded %s'
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/site-packages/evmapy/config.py", line 201, in load
+    config_input = read(path)
+                   ^^^^^^^^^^
+  File "/usr/lib/python3.12/site-packages/evmapy/config.py", line 223, in read
+    with open(path) as config_file:
+         ^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/var/run/evmapy/event11.json'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 171, in _add_device
+    source = evmapy.source.Source(device)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/site-packages/evmapy/source.py", line 63, in __init__
+    self.load_config()
+  File "/usr/lib/python3.12/site-packages/evmapy/source.py", line 92, in load_config
+    (self._config, self._raw_config) = evmapy.config.load(
+                                       ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/site-packages/evmapy/config.py", line 208, in load
+    raise ConfigError(exc, path)
+evmapy.config.ConfigError: /var/run/evmapy/event11.json: [Errno 2] No such file or directory: '/var/run/evmapy/event11.json'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 125, in main
+    x = evmapy.multiplexer.Multiplexer()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 89, in __init__
+    target_keys = self._scan_devices()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 153, in _scan_devices
+    target_keys_dev = self._add_device(dev_path)
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 177, in _add_device
+    self._logger.error(str(exc))
+Message: "/var/run/evmapy/event11.json: [Errno 2] No such file or directory: '/var/run/evmapy/event11.json'"
+Arguments: ()
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1004, in emit
+    self.socket.send(msg)
+OSError: [Errno 9] Bad file descriptor
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 872, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/logging/handlers.py", line 1007, in emit
+    self._connect_unixsocket(self.address)
+  File "/usr/lib/python3.12/logging/handlers.py", line 883, in _connect_unixsocket
+    self.socket.connect(address)
+FileNotFoundError: [Errno 2] No such file or directory
+Call stack:
+  File "/usr/bin/evmapy", line 8, in <module>
+    sys.exit(main())
+  File "/usr/lib/python3.12/site-packages/evmapy/__main__.py", line 125, in main
+    x = evmapy.multiplexer.Multiplexer()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 89, in __init__
+    target_keys = self._scan_devices()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 156, in _scan_devices
+    self._log_device_count()
+  File "/usr/lib/python3.12/site-packages/evmapy/multiplexer.py", line 139, in _log_device_count
+    self._logger.info("handling %d device(s)", len(self.devices))
+Message: 'handling %d device(s)'
+Arguments: ()

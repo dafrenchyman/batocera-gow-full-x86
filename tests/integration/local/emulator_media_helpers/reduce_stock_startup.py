@@ -3,7 +3,7 @@
 import json
 import sys
 
-from batocera_gow.runtime.emulator_probe import stock_launch_failure
+from batocera_gow.runtime.diagnostics.emulator_probe import stock_launch_failure
 
 
 def main() -> None:

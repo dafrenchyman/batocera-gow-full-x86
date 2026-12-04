@@ -24,6 +24,8 @@ def inspect_runtime(request: dict[str, object]) -> NoReturn:
     if failure == "uinput":
         message = "Native app cannot read/write uinput"
         raise DiagnosticError(message)
+    if failure.startswith("native:"):
+        raise DiagnosticError(failure.removeprefix("native:"))
     if failure == "diagnostic":
         raise DiagnosticError(secret)
     if failure == "runtime":

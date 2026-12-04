@@ -1,17 +1,17 @@
-"""Freshness-gated native image preparation and serial scenario ownership.
+"""Opt-in native image preparation and serial scenario ownership.
 
 Importing this module resolves no settings and performs no Docker or SSH work.
 Only an explicitly authorized caller may construct and prepare a native session.
 """
 
 import base64
-import hashlib
 import json
+import os
 import signal
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from importlib.resources import files
@@ -20,6 +20,7 @@ from types import FrameType, TracebackType
 from typing import NoReturn, Self
 
 from batocera_gow.host.common import docker_command
+from batocera_gow.host.native_artifacts import Artifacts, read_private_artifact
 from batocera_gow.host.native_freshness import (
     MAX_IMAGE_BYTES,
     BuildSnapshot,
@@ -27,13 +28,13 @@ from batocera_gow.host.native_freshness import (
     LocalImages,
 )
 from batocera_gow.host.native_integration import (
-    Artifacts,
     Coordinator,
     NativeCase,
     NativeConfig,
     SSHTransport,
     SystemClock,
     Transport,
+    consume_native_review,
     load_integrity,
     read_reproduction_record,
     sanitize,
@@ -42,6 +43,8 @@ from batocera_gow.host.native_matrix import (
     RECEIVER_CASES,
     advertised_coverage,
     aggregate_regression,
+    native_transport_complete,
+    visual_cases,
 )
 from batocera_gow.host.native_remote import (
     IMAGE_CHUNK_BYTES,
@@ -50,10 +53,17 @@ from batocera_gow.host.native_remote import (
     sequence,
     text,
 )
+from batocera_gow.host.output_retention import evidence_directory
+from batocera_gow.host.qualification_checks import (
+    ParentInputChecks,
+    SystemProcesses,
+    validate_parent_input_binding,
+)
 from batocera_gow.host.settings import HostSettings
-from batocera_gow.provenance import file_sha256
 from batocera_gow.runtime.media_catalog import emulator_case, load_catalog
 from batocera_gow.runtime.mounted_media import ContentRoots
+from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
 
 
 def _interrupt(signum: int, _frame: FrameType | None) -> NoReturn:
@@ -98,6 +108,119 @@ def require_authorization(  # noqa: PLR0913 - connection knowledge and independe
         raise NativeError(message)
 
 
+def _session_rows(
+    reports: Mapping[str, object],
+    selection: ImageSelection,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], bool]:
+    """Retain complete receiver proof without changing any machine disposition."""
+    rows: list[dict[str, object]] = []
+    receivers: list[dict[str, object]] = []
+    for name, value in reports.items():
+        report = record(value)
+        if name == "parent-input":
+            continue
+        if name in RECEIVER_CASES:
+            observed = [record(row) for row in sequence(report.get("receiver_checks"))]
+            receivers.extend(row for row in observed if row.get("name") == name)
+        else:
+            rows.extend(record(row) for row in sequence(report.get("cases")))
+            if name == "receivers":
+                receivers.extend(
+                    record(row) for row in sequence(report.get("receiver_checks"))
+                )
+    receiver_names = [row.get("name") for row in receivers]
+    receiver_passed = (
+        len(receiver_names) == len(RECEIVER_CASES)
+        and all(isinstance(name, str) for name in receiver_names)
+        and set(receiver_names) == set(RECEIVER_CASES)
+        and all(row.get("status") == "passed" for row in receivers)
+    )
+    if receivers and "receivers" not in reports:
+        rows.append(
+            {
+                "name": "receivers",
+                "status": "passed" if receiver_passed else "failed",
+            }
+        )
+    receiver_passed = receiver_passed and any(
+        row.get("name") == "receivers"
+        and row.get("status") == "passed"
+        and native_transport_complete(row, selection=selection)
+        for row in rows
+    )
+    return rows, receivers, receiver_passed
+
+
+def validate_retained_transport(
+    report_path: Path | None, report: Mapping[str, object]
+) -> None:
+    """Read qualifying native proof through its owned coordinator directory."""
+    for value in sequence(report.get("cases")):
+        receiver = record(value)
+        if receiver.get("name") != "receivers" or not native_transport_complete(
+            receiver, selection=ImageSelection.from_record(report)
+        ):
+            continue
+        if report_path is None:
+            message = "Original native receiver coordinator evidence missing"
+            raise NativeError(message)
+        transport = record(receiver.get("native_transport"))
+        root = record(transport.get("root"))
+        reference = record(record(receiver.get("report")).get("native_transport"))
+        consumer_name = (
+            text(receiver.get("name")) + "-native-transport-consumers-raw.json"
+        )
+        for name, expected in (
+            (text(root.get("raw_path")), record(root.get("receipt"))),
+            (
+                consumer_name,
+                record(transport.get("consumers")),
+            ),
+        ):
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                message = "Invalid retained native transport evidence reference"
+                raise NativeError(message)
+            data = read_private_artifact(report_path.parent / relative)
+            retained = record(json.loads(data))
+            if sanitize(retained) != expected or (
+                name == consumer_name and reference.get("bytes") != len(data)
+            ):
+                message = "Retained native transport evidence changed"
+                raise NativeError(message)
+
+
+def retained_coordinator_bindings(
+    session_path: Path,
+    session: Mapping[str, object],
+    reports: Mapping[str, object],
+) -> tuple[dict[str, object], Path | None]:
+    """Admit original coordinator bytes and retain their exact evidence origins."""
+    retained_bindings: dict[str, object] = {}
+    receiver_path: Path | None = None
+    for name, value in record(session.get("report_evidence")).items():
+        reference = record(value)
+        path = Path(text(reference.get("path")))
+        if path.is_absolute() or ".." in path.parts:
+            message = "Invalid original coordinator evidence reference"
+            raise NativeError(message)
+        original_path = session_path.parent / path
+        data = read_private_artifact(original_path)
+        original = record(json.loads(data))
+        if name == "parent-input":
+            original.pop("raw_evidence", None)
+        if original != reports.get(name):
+            message = "Original coordinator evidence changed"
+            raise NativeError(message)
+        if name == "receivers":
+            receiver_path = original_path
+        retained_bindings[name] = {
+            **reference,
+            "path": str(original_path.resolve()),
+        }
+    return retained_bindings, receiver_path
+
+
 class NativeSession:
     """Own one prepared image and independent serial case coordinators."""
 
@@ -118,7 +241,26 @@ class NativeSession:
         self.transport: Transport = transport
         self.images: LocalImages = images
         self.artifacts: Artifacts = artifacts
+        self.parent_input = ParentInputChecks(
+            root=snapshot.root,
+            image=snapshot.image,
+            build_id=snapshot.build_id,
+            processes=SystemProcesses(),
+            environment=os.environ,
+            remote=(
+                SSHTransport(
+                    transport.config,
+                    files("batocera_gow.host")
+                    .joinpath("parent_input_remote.py")
+                    .read_text(encoding="utf-8"),
+                )
+                if isinstance(transport, SSHTransport)
+                else None
+            ),
+            native=config,
+        )
         self.reports: dict[str, dict[str, object]] = {}
+        self.report_evidence: dict[str, object] = {}
         self.preparation: dict[str, object] = {"status": "not-run"}
         self.blocked: str | None = None
         self.retain_reservation: bool = False
@@ -144,7 +286,7 @@ class NativeSession:
         error: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Finalize aggregate evidence and owned reservation without masking drift."""
+        """Finalize aggregate evidence and the owned reservation."""
         self.finish()
 
     def _remove_owned_state(self, coordinator: Coordinator, case: NativeCase) -> None:
@@ -168,10 +310,9 @@ class NativeSession:
         transfer: NativeCase,
         archive: Path,
         deadline: float,
-        identity: tuple[int, str],
+        size: int,
     ) -> None:
-        """Stream one bounded archive and verify digest and loaded image."""
-        size, digest = identity
+        """Stream one bounded archive and require the loaded immutable image."""
         offset = 0
         with archive.open("rb") as stream:
             while data := stream.read(IMAGE_CHUNK_BYTES):
@@ -194,7 +335,7 @@ class NativeSession:
             message = "Native image transfer deadline expired"
             raise NativeError(message)
         request = coordinator.base("image_load", transfer)
-        request.update(offset=size, sha256=digest, timeout=remaining)
+        request.update(offset=size, timeout=remaining)
         loaded = self.transport.request(request, remaining)
         if time.monotonic() >= started + remaining:
             message = "Native image transfer deadline expired"
@@ -206,7 +347,6 @@ class NativeSession:
             status="passed",
             image=self.snapshot.image,
             reused=False,
-            archive_sha256=digest,
             archive_bytes=size,
         )
 
@@ -217,7 +357,6 @@ class NativeSession:
         transfer_evidence: dict[str, object] = {
             "case_id": transfer.case_id,
             "pin": None,
-            "owner_marker_sha256": hashlib.sha256(transfer.token.encode()).hexdigest(),
             "cleanup_complete": False,
         }
         deadline = time.monotonic() + 900
@@ -235,7 +374,6 @@ class NativeSession:
                         "Local image archive exceeds bounded native transfer storage"
                     )
                     raise NativeError(message)
-                digest = file_sha256(archive)
                 coordinator.discover(time.monotonic() + self.config.budgets.call, None)
                 self.preparation = {
                     "status": "preparing",
@@ -245,9 +383,7 @@ class NativeSession:
                 allocation = coordinator.call("allocate", deadline, transfer)
                 transfer.pin = record(allocation.get("pin"))
                 transfer_evidence["pin"] = transfer.pin
-                self._upload_image(
-                    coordinator, transfer, archive, deadline, (size, digest)
-                )
+                self._upload_image(coordinator, transfer, archive, deadline, size)
         finally:
             if attempted:
                 try:
@@ -264,7 +400,7 @@ class NativeSession:
         """Reuse exact remote image or upload/load once after read-only safety gates."""
         if self.prepared:
             return
-        self.snapshot.assert_current()
+
         coordinator = Coordinator(
             self.config, self.transport, SystemClock(), self.artifacts, uuid.uuid4().hex
         )
@@ -274,8 +410,11 @@ class NativeSession:
             prepare_image=True,
             protected=[
                 str(Path(self.config.host_root) / "profile-data"),
-                self.config.roots.roms,
-                self.config.roots.bios,
+                *(
+                    [self.config.roots.roms, self.config.roots.bios]
+                    if self.config.roots is not None
+                    else []
+                ),
             ],
         )
         coordinator.preflight = preflight
@@ -306,7 +445,7 @@ class NativeSession:
             message = "Remote image availability is unknown"
             raise NativeError(message)
         self._transfer_image(coordinator)
-        self.snapshot.assert_current()
+
         self.prepared = True
 
     def run(self, name: str) -> dict[str, object]:
@@ -316,22 +455,41 @@ class NativeSession:
                 self.blocked or "Native session is not ready for a new serial case"
             )
             raise NativeError(message)
-        self.snapshot.assert_current()
+        if (
+            name == "receivers" and any(case in self.reports for case in RECEIVER_CASES)
+        ) or (name in RECEIVER_CASES and "receivers" in self.reports):
+            message = "Combined and selected receiver cases cannot share a session"
+            raise NativeError(message)
+
+        if name == "parent-input":
+            return self._run_parent_input()
+
         receiver = name if name in RECEIVER_CASES else None
         tier = (
             "frontend-smoke"
             if name == "frontend"
             else "receiver-smoke"
-            if receiver
+            if receiver or name == "receivers"
             else emulator_case(name).tier
         )
-        selection = (
-            next(iter(self.psx_selections.values()), None)
-            if name in ("psx-duckstation", "psx-duckstation-vulkan")
-            else None
-        )
+        selection = self.config.case_selections.get(name)
+        if name in ("psx-duckstation", "psx-duckstation-vulkan"):
+            counterpart = (
+                "psx-duckstation-vulkan"
+                if name == "psx-duckstation"
+                else "psx-duckstation"
+            )
+            selection = (
+                selection
+                or self.config.case_selections.get(counterpart)
+                or next(iter(self.psx_selections.values()), None)
+            )
         config = replace(
-            self.config, tier=tier, receiver_case=receiver, selection=selection
+            self.config,
+            tier=tier,
+            receiver_case=receiver,
+            selection=selection,
+            case_selections={},
         )
         run_id = uuid.uuid4().hex
         artifacts = Artifacts(self.artifacts.path, run_id)
@@ -340,19 +498,24 @@ class NativeSession:
             coordinator = Coordinator(
                 config, self.transport, SystemClock(), artifacts, run_id
             )
-            coordinator.verify_inputs = self.snapshot.assert_current
+
             report = coordinator.run()
             self.reports[name] = report
+            self.report_evidence[name] = {
+                "path": (artifacts.path / "report.json")
+                .relative_to(self.artifacts.path)
+                .as_posix(),
+            }
             if report.get("cleanup_complete") is not True:
                 self.retain_reservation = True
                 self.blocked = "Native cleanup or isolation barrier unresolved"
             elif report.get("interruption"):
                 self.blocked = "Native case interrupted after cleanup"
             self._retain_psx_selection(name, report, artifacts.path)
-            self.snapshot.assert_current()
+
         except (NativeError, OSError, ValueError, InterruptedError):
             self.blocked = (
-                self.blocked or "Native case failed before a current-input result"
+                self.blocked or "Native case failed before publishing its result"
             )
             raise
         else:
@@ -360,6 +523,29 @@ class NativeSession:
         finally:
             self.running = False
             artifacts.close()
+
+    def _run_parent_input(self) -> dict[str, object]:
+        """Own the same finite parent regression used by the full qualifier."""
+        if self.config.image_selection.display_backend != "stock-labwc":
+            message = "Parent-input regression requires stock LabWC"
+            raise NativeError(message)
+        owned = Artifacts(self.artifacts.path, uuid.uuid4().hex)
+        self.running = True
+        try:
+            report = self.parent_input.run(owned)
+            self.reports["parent-input"] = report
+            self.report_evidence["parent-input"] = {
+                "path": (owned.path / "parent-input-report.json")
+                .relative_to(self.artifacts.path)
+                .as_posix(),
+            }
+            if report.get("cleanup_complete") is not True:
+                self.retain_reservation = True
+                self.blocked = "Parent-input cleanup unresolved"
+            return report
+        finally:
+            self.running = False
+            owned.close()
 
     def _retain_psx_selection(
         self, name: str, report: dict[str, object], directory: Path
@@ -385,7 +571,7 @@ class NativeSession:
             self.blocked = "DuckStation renderers used different selected media"
 
     def finish(self) -> dict[str, object]:
-        """Publish full aggregate semantics; a selected subset never passes the gate."""
+        """Publish the full aggregate; a selected subset never passes the gate."""
         self._check_psx_selections()
         if self.reservation is not None and not self.retain_reservation:
             coordinator, reservation = self.reservation
@@ -395,37 +581,17 @@ class NativeSession:
             except (NativeError, OSError, ValueError):
                 self.blocked = "Native reservation cleanup unresolved"
                 self.retain_reservation = True
-        drift: str | None = None
-        try:
-            self.snapshot.assert_current()
-        except NativeError as error:
-            drift = str(error)
-            self.blocked = drift
-        rows: list[dict[str, object]] = []
-        receivers: list[dict[str, object]] = []
-        for name, report in self.reports.items():
-            if name in RECEIVER_CASES:
-                observed = [
-                    record(row) for row in sequence(report.get("receiver_checks"))
-                ]
-                receivers.extend(row for row in observed if row.get("name") == name)
-            else:
-                rows.extend(record(row) for row in sequence(report.get("cases")))
-        receiver_passed = len(receivers) == len(RECEIVER_CASES) and all(
-            row.get("status") == "passed" for row in receivers
+        rows, receivers, receiver_passed = _session_rows(
+            self.reports, self.config.image_selection
         )
-        if receivers:
-            rows.append(
-                {
-                    "name": "receivers",
-                    "status": "passed" if receiver_passed else "failed",
-                }
-            )
         evidence = (
             self.prepared
             and not self.blocked
             and all(
                 report.get("evidence_complete") is True
+                and report.get("diagnostic_only") is not True
+                and not report.get("experimental_overlay")
+                and report.get("qualification_eligible") is not False
                 for report in self.reports.values()
             )
         )
@@ -443,21 +609,38 @@ class NativeSession:
             evidence_complete=evidence,
             cleanup_complete=cleanup,
             interrupted=self.blocked is not None,
-        )
-        aggregate.update(
-            schema=1,
+            selection=self.config.image_selection,
+            parent_input=self.reports.get("parent-input"),
             image=self.snapshot.image,
-            declared_inputs=self.snapshot.inputs,
-            runtime_inputs=self.snapshot.runtime_inputs,
+            build_id=self.snapshot.build_id,
+        )
+        if self.config.frontend_scope == "display":
+            aggregate["full_regression_gate"] = False
+            aggregate["acceptance_complete"] = False
+            aggregate["status"] = "failed"
+        aggregate.update(
+            schema=2,
+            image=self.snapshot.image,
             preparation=self.preparation,
+            frontend_scope=self.config.frontend_scope,
+            frontend_keyboard=(
+                "not-run"
+                if self.config.frontend_scope == "display"
+                else "required-for-stock-labwc-frontend"
+            ),
             cases=rows,
             receiver_checks=receivers,
             selected_cases=list(self.reports),
             reports=self.reports,
-            drift=drift,
+            report_evidence=self.report_evidence,
+            source=self.config.source,
+            build_id=self.config.build_id,
+            stock_sha256=self.config.stock_sha256,
+            **self.config.image_selection.record(),
             session_error=self.blocked,
             full_frontend_receiver_gate=(
                 receiver_passed
+                and self.config.frontend_scope == "full"
                 and evidence
                 and cleanup
                 and any(
@@ -479,9 +662,6 @@ class NativeSession:
                 {
                     "case_id": self.reservation[1].case_id,
                     "pin": self.reservation[1].pin,
-                    "owner_marker_sha256": hashlib.sha256(
-                        self.reservation[1].token.encode()
-                    ).hexdigest(),
                 }
                 if self.reservation is not None
                 else None
@@ -492,13 +672,19 @@ class NativeSession:
                     for row in rows
                     if row.get("status") == "passed"
                     and row.get("name") not in ("frontend", "receivers")
+                    and (
+                        row.get("name") not in visual_cases(self.config.image_selection)
+                        or row.get("visual_acceptance") == "accepted"
+                    )
                 ],
                 [
                     name
                     for name in self.reports
-                    if name not in ("frontend", *RECEIVER_CASES)
+                    if name
+                    not in ("frontend", "receivers", "parent-input", *RECEIVER_CASES)
                 ],
                 project_root=self.config.project_root,
+                selection=self.config.image_selection,
             ),
         )
         self.artifacts.put(
@@ -509,18 +695,170 @@ class NativeSession:
             raise NativeError(self.blocked)
         return aggregate
 
+    @staticmethod
+    def resume_review(  # noqa: PLR0913 - original session, review, current identity and output authority are independent.
+        *,
+        snapshot: BuildSnapshot,
+        session_path: Path,
+        reviewed_paths: Sequence[Path],
+        stock_manifest: Path,
+        build_id: str,
+        selection: ImageSelection,
+        artifacts: Artifacts,
+    ) -> dict[str, object]:
+        """Publish a derived session after local review, with no native effects.
+
+        Bind the accepted review to the raw coordinator bytes recorded by this
+        session. All other cases, machine failures and cleanup remain unchanged.
+        """
+        original = read_private_artifact(session_path)
+        session = record(json.loads(original))
+        if session.get("review_resumption") is not None:
+            message = "Review resumption requires the immutable original session"
+            raise NativeError(message)
+        if (
+            session.get("image") != snapshot.image
+            or session.get("build_id") != snapshot.build_id
+            or session.get("build_id") != build_id
+            or ImageSelection.from_record(session) != selection
+        ):
+            message = "Reviewed session does not match current exact build inputs"
+            raise NativeError(message)
+        reports = dict(record(session.get("reports")))
+        retained_bindings, receiver_path = retained_coordinator_bindings(
+            session_path=session_path, session=session, reports=reports
+        )
+        if selection.display_backend == "stock-labwc":
+            validate_parent_input_binding(
+                session_path,
+                session,
+                image=snapshot.image,
+                build_id=snapshot.build_id,
+            )
+        validate_retained_transport(receiver_path, record(reports.get("receivers")))
+        reviewed_reports: dict[str, object] = {}
+        if not reviewed_paths:
+            message = "Review resumption requires explicitly selected native reviews"
+            raise NativeError(message)
+        for reviewed_path in reviewed_paths:
+            reviewed = record(json.loads(read_private_artifact(reviewed_path)))
+            name = text(record(reviewed.get("visual_acceptance")).get("case"))
+            if name not in visual_cases(selection) or name in reviewed_reports:
+                message = "Unknown or duplicate reviewed native case"
+                raise NativeError(message)
+            binding = record(record(session.get("report_evidence")).get(name))
+            relative = Path(text(binding.get("path")))
+            if relative.is_absolute() or ".." in relative.parts:
+                message = "Invalid original coordinator evidence reference"
+                raise NativeError(message)
+            raw_path = session_path.parent / relative
+            raw = record(json.loads(read_private_artifact(raw_path)))
+            if raw != reports.get(name) or any(
+                raw.get(key) != session.get(key)
+                for key in (
+                    "image",
+                    "build_id",
+                    "release",
+                    "cpu_variant",
+                    "display_backend",
+                )
+            ):
+                message = "Review does not identify the session's original coordinator"
+                raise NativeError(message)
+            reviewed_report = consume_native_review(
+                report_path=raw_path,
+                reviewed_path=reviewed_path,
+                stock_manifest=stock_manifest,
+                project_root=snapshot.root,
+            )
+            reports[name] = reviewed_report
+            reviewed_reports[name] = {
+                "report": reviewed_report,
+                "path": str(reviewed_path.resolve()),
+            }
+        rows, receivers, receiver_passed = _session_rows(reports, selection)
+        aggregate = aggregate_regression(
+            cases=rows,
+            receivers=receivers,
+            evidence_complete=session.get("evidence_complete") is True,
+            cleanup_complete=session.get("cleanup_complete") is True,
+            interrupted=bool(session.get("session_error")),
+            selection=selection,
+            parent_input=(
+                record(reports.get("parent-input"))
+                if selection.display_backend == "stock-labwc"
+                else None
+            ),
+            image=snapshot.image,
+            build_id=snapshot.build_id,
+        )
+        derived = {
+            **session,
+            **aggregate,
+            "cases": rows,
+            "report_evidence": retained_bindings,
+            "full_frontend_receiver_gate": (
+                receiver_passed
+                and session.get("frontend_scope") == "full"
+                and session.get("evidence_complete") is True
+                and session.get("cleanup_complete") is True
+                and not session.get("session_error")
+                and any(
+                    row.get("name") == "frontend" and row.get("status") == "passed"
+                    for row in rows
+                )
+            ),
+            "reviewed_reports": reviewed_reports,
+        }
+        if (
+            session.get("selection_status") != "passed"
+            or session.get("frontend_scope") != "full"
+        ):
+            derived.update(
+                status="failed", full_regression_gate=False, acceptance_complete=False
+            )
+        derived.update(
+            original_session_path=str(session_path.resolve()),
+            review_resumption="local-only-no-phase-replay",
+        )
+        derived["coverage"] = advertised_coverage(
+            [
+                str(row["name"])
+                for row in rows
+                if row.get("status") == "passed"
+                and row.get("name") not in ("frontend", "receivers")
+                and (
+                    row.get("name") not in visual_cases(selection)
+                    or row.get("visual_acceptance") == "accepted"
+                )
+            ],
+            [
+                name
+                for name in reports
+                if name
+                not in ("frontend", "receivers", "parent-input", *RECEIVER_CASES)
+            ],
+            project_root=snapshot.root,
+            selection=selection,
+        )
+        artifacts.put("original-session-report.json", original)
+        artifacts.put(
+            "session-report.json",
+            json.dumps(derived, indent=2, sort_keys=True).encode() + b"\n",
+        )
+        return derived
+
 
 def configured_native(
     settings: HostSettings,
     project_root: Path,
     build: Path,
     stock: Path,
-    runtime: Path,
 ) -> NativeConfig:
     """Assemble frozen native configuration from one already-resolved snapshot."""
-    image, source, stock_sha, hashes = load_integrity(
-        build, stock, runtime, "regression"
-    )
+    image, source, stock_sha, inventory = load_integrity(build, stock, "regression")
+    build_record = record(json.loads(build.read_text(encoding="utf-8")))
+    selection = ImageSelection.from_record(build_record)
 
     def setting(name: str, default: str | None = None) -> str:
         value = settings.get("BATOCERA_GOW_" + name, default)
@@ -535,8 +873,16 @@ def configured_native(
             image,
             source,
             stock_sha,
-            ContentRoots.from_environment(settings.values),
-            hashes,
+            (
+                None
+                if selection.display_backend == "stock-labwc"
+                and not any(
+                    settings.get("BATOCERA_GOW_" + kind + "_ROOT")
+                    for kind in ("ROMS", "BIOS")
+                )
+                else ContentRoots.from_environment(settings.values)
+            ),
+            inventory,
             setting("RENDER_NODE"),
             setting("VIDEO_CAPS"),
             tuple(
@@ -551,8 +897,18 @@ def configured_native(
             gid=int(setting("GID", "1000")),
             tier="regression",
             project_root=project_root,
+            image_selection=selection,
+            build_id=text(build_record.get("build_id")),
+            windows_sdl_probe=(
+                Path(value)
+                if (value := settings.get("BATOCERA_GOW_WINDOWS_SDL_PROBE"))
+                else None
+            ),
             catalog=load_catalog(
-                project_root / "tests/assets/media/stock-es_systems.cfg"
+                project_root
+                / "tests/assets/media"
+                / StockContract(selection).catalog_asset,
+                selection=selection,
             ),
         )
     except ValueError:
@@ -588,18 +944,17 @@ def open_native_session(  # noqa: PLR0913 - explicit target/root consent and wor
         settings.get("BATOCERA_GOW_BUILD_MANIFEST")
         or root / "output/gow-full-x86/build-manifest.json"
     )
-    stock_value = settings.get("BATOCERA_GOW_STOCK_MANIFEST")
-    if not stock_value:
-        msg = "BATOCERA_GOW_STOCK_MANIFEST must select the verified stock inventory"
-        raise NativeError(msg)
-    stock = Path(stock_value)
-    runtime = Path(
-        settings.get("BATOCERA_GOW_RUNTIME_ROOT")
-        or root / "output/gow-full-x86/runtime"
+    evidence = evidence_directory(root, build)
+    stock = Path(
+        settings.get("BATOCERA_GOW_STOCK_MANIFEST") or evidence / "stock-manifest.json"
     )
+    runtime = Path(settings.get("BATOCERA_GOW_RUNTIME_ROOT") or evidence / "runtime")
     images = DockerImages(docker_command(settings.values))
     snapshot = BuildSnapshot.verify(root, build, runtime, images)
-    config = configured_native(settings, root, build, stock, runtime)
+    config = configured_native(settings, root, build, stock)
+    if config.image != snapshot.image or config.build_id != snapshot.build_id:
+        message = "Selected build record changed while preparing native configuration"
+        raise NativeError(message)
     artifacts = Artifacts(
         Path(settings.get("BATOCERA_GOW_OUTPUT") or root / "output/integration"),
         uuid.uuid4().hex,
@@ -616,6 +971,20 @@ def open_native_session(  # noqa: PLR0913 - explicit target/root consent and wor
             ),
             images,
             artifacts,
+        )
+        session.parent_input = ParentInputChecks(
+            root=root,
+            image=snapshot.image,
+            build_id=snapshot.build_id,
+            processes=SystemProcesses(),
+            environment=settings.values,
+            remote=SSHTransport(
+                ssh,
+                files("batocera_gow.host")
+                .joinpath("parent_input_remote.py")
+                .read_text(encoding="utf-8"),
+            ),
+            native=config,
         )
         with _cleanup_signals(), session:
             yield session

@@ -1,15 +1,17 @@
 """Pinned advertised stock systems, distinct from installed or qualified support."""
 
-import hashlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-# pragma: allowlist nextline secret
-STOCK_SHA256 = "401638d6cbc26e574456f36a4b59007b823b576b35422f519640be9bfd3efc23"
+from batocera_gow.runtime.selection import LEGACY_SELECTION, ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
+
 # pragma: allowlist nextline secret
 STOCK_REVISION = "155c2d8d304cbb53db52e9479dcf683392821d5c"
-DEFAULT_CATALOG = Path("tests/assets/media/stock-es_systems.cfg")
+DEFAULT_CATALOG = Path("tests/assets/media/stock-es_systems-v43.1.cfg")
+MRBOOM_CONTENT = "/usr/share/batocera/datainit/roms/mrboom/MrBoom.libretro"
+MRBOOM_ENTRY = "mrboom/MrBoom.libretro"
 
 # The recipe identifies source, not the executable's blank compiled SCM strings.
 DUCKSTATION_PACKAGE_SOURCE = {
@@ -31,8 +33,6 @@ XEMU_PACKAGE_SOURCE = {
 }
 XEMU_SDL = "/usr/lib/libSDL3.so.0.4.2"
 XEMU_HDD = "/usr/share/xemu/data/xbox_hdd.qcow2"
-# pragma: allowlist nextline secret
-XEMU_HDD_SHA256 = "eb35d069715dfc0d37cfac086a0b73a89a02e8f12519cd8eda82ad479d1a4eed"
 XEMU_HDD_USE = "unchanged-stock-private-disposable-use"
 
 
@@ -54,27 +54,35 @@ class EmulatorCase:
             "libretro": "/usr/bin/retroarch",
             "duckstation": "/usr/bin/duckstation-qt",
             "xemu": "/usr/bin/xemu",
+            "xenia-canary": "/usr/xenia-canary/xenia_canary.exe",
         }[self.backend]
 
-    @property
-    def inventory_paths(self) -> tuple[str, ...]:
-        """Return backend-specific mandatory stock inventory members."""
+    def inventory_paths(
+        self,
+        selection: ImageSelection = LEGACY_SELECTION,
+    ) -> tuple[str, ...]:
+        """Return mandatory stock inputs for the explicitly selected release."""
+        stock = StockContract(selection)
         if self.backend == "libretro":
-            return self.executable, self.core_path, self.info_path
-        if self.backend == "xemu":
             return (
                 self.executable,
-                XEMU_SDL,
-                XEMU_HDD,
-                *(
-                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/"
-                    + name
-                    for name in ("xemuGenerator.py", "xemuConfig.py", "xemuPaths.py")
-                ),
+                self.core_path,
+                self.info_path,
+                *((MRBOOM_CONTENT,) if self.system == "mrboom" else ()),
+                *stock.emulator_sources(self.backend),
             )
         return (
             self.executable,
-            "/usr/lib/python3.12/site-packages/configgen/generators/duckstation/duckstationGenerator.py",
+            *((stock.sdl3, XEMU_HDD) if self.backend == "xemu" else ()),
+            *(
+                (
+                    stock.wine,
+                    stock.wine_preloader,
+                )
+                if self.backend == "xenia-canary"
+                else ()
+            ),
+            *stock.emulator_sources(self.backend),
         )
 
     @property
@@ -116,7 +124,16 @@ EMULATOR_CASES = (
         "psx", "duckstation", "", "PS1/DuckStation Vulkan", "duckstation", "Vulkan"
     ),
     EmulatorCase("xbox", "xemu", "", "Xbox/xemu", "xemu"),
+    EmulatorCase("mrboom", "mrboom", "Mr.Boom", "MrBoom stock menu/exit"),
+    EmulatorCase(
+        "xbox360", "xenia-canary", "", "Xbox360/Xenia Canary Wine", "xenia-canary"
+    ),
 )
+
+
+def emulator_cases(_selection: ImageSelection) -> tuple[EmulatorCase, ...]:
+    """Require the same nine actual stock emulator variants on both selections."""
+    return EMULATOR_CASES
 
 
 def emulator_case(identifier: str) -> EmulatorCase:
@@ -191,8 +208,8 @@ class Catalog:
     """Immutable pinned declarations used by selection and qualification."""
 
     systems: tuple[SystemRecord, ...]
-    sha256: str
-    revision: str
+    catalog_id: str
+    revision: str | None
 
     def system(self, identifier: str) -> SystemRecord:
         """Find one stock ID, raising CatalogError rather than guessing a folder."""
@@ -228,22 +245,28 @@ def _backends(value: object) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def load_catalog(path: Path = DEFAULT_CATALOG) -> Catalog:
-    """Read maintained declarations and enforce their approved pin and totals.
+def load_catalog(
+    path: Path = DEFAULT_CATALOG,
+    *,
+    selection: ImageSelection = LEGACY_SELECTION,
+) -> Catalog:
+    """Read maintained declarations and enforce their selected release totals.
 
     Args:
         path: Original-byte stock XML catalog, not operator configuration.
+        selection: Declared release whose original stock bytes must match.
 
     Raises:
         CatalogError: If provenance, declarations or catalog totals disagree.
         OSError: If the catalog cannot be read.
     """
+    contract = StockContract(selection)
     original = path.read_bytes()
-    if hashlib.sha256(original).hexdigest() != STOCK_SHA256:
-        msg = "Stock catalog provenance mismatch"
-        raise CatalogError(msg)
-    # Exact original bytes were authenticated against the maintained stock pin.
-    document = ET.fromstring(original)  # noqa: S314 - untrusted XML is rejected above.
+    try:
+        document = ET.fromstring(original)  # noqa: S314 - maintained stock catalog bytes, not operator XML.
+    except ET.ParseError as error:
+        msg = "Stock catalog XML is malformed"
+        raise CatalogError(msg) from error
     systems: list[SystemRecord] = []
     for entry in document.findall("system"):
         backends: list[tuple[str, str]] = []
@@ -263,12 +286,12 @@ def load_catalog(path: Path = DEFAULT_CATALOG) -> Catalog:
                 text(entry.findtext("command")),
             )
         )
-    catalog = Catalog(tuple(systems), STOCK_SHA256, STOCK_REVISION)
+    catalog = Catalog(tuple(systems), contract.catalog_id, contract.revision)
     if len({system.system for system in systems}) != len(systems):
         msg = "Duplicate system ID"
         raise CatalogError(msg)
-    if catalog.counts() != (253, 98, 233, 477):
-        msg = "Stock catalog mapping totals disagree"
+    if catalog.counts() != contract.catalog_counts:
+        msg = "Stock catalog provenance or mapping totals disagree"
         raise CatalogError(msg)
     return catalog
 
@@ -283,8 +306,8 @@ def reconcile_inventory(
     """
     records = (object_record(inventory), object_record(candidates))
     if (
-        records[0].get("source_sha256") != catalog.sha256
-        or records[1].get("stock_catalog_sha256") != catalog.sha256
+        records[0].get("source_catalog_id") != catalog.catalog_id
+        or records[1].get("stock_catalog_id") != catalog.catalog_id
         or any(
             record.get("upstream_revision") != catalog.revision for record in records
         )

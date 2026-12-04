@@ -3,8 +3,8 @@
 import json
 import sys
 
-from batocera_gow.runtime.emulator_probe import parse_duckstation_version
-from batocera_gow.runtime.transport_probe import ProbeError
+from batocera_gow.runtime.diagnostics.emulator_probe import parse_duckstation_version
+from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
 
 
 def main() -> None:

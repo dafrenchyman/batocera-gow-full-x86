@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 """Model Wine's external registry protocol against persistent prefix state."""
 
 import json

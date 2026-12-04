@@ -21,7 +21,12 @@ def main() -> None:
     owned: list[bool] = []
     with suppress(RuntimeError):
         activate_config(
-            path, request["hash"], "new\n", lambda: None, broken_restart, owned.append
+            path,
+            request["expected_config"],
+            "new\n",
+            lambda: None,
+            broken_restart,
+            owned.append,
         )
     sys.stdout.write(
         json.dumps(

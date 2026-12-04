@@ -1,0 +1,6 @@
+# Export the pinned Windows SDL context with scripts/setup-windows-sdl-probe-editor.sh.
+# Keep this scoped: the probe is Windows code, not part of the Batocera runtime.
+If:
+  PathMatch: tests/assets/windows-sdl-probe/probe\.c
+CompileFlags:
+  CompilationDatabase: output/windows-sdl-probe-editor

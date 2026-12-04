@@ -35,7 +35,7 @@ Once the breakdown is settled, ask explicitly whether the user approves this bre
 
 ## Create the approved files
 
-Before creation, read [the original ticket template](references/ticket-template.md). Create one file per approved ticket in the owning spec's `tickets/` folder. Preserve its original Parent, What to build, Acceptance criteria, and Blocked by H2 sections plus Status metadata. Use unchecked acceptance boxes. Put any distinct optional condition in What to build, not in a new H2 section.
+Before creation, read [the original ticket template](references/ticket-template.md). Create one file per approved ticket in the owning spec's `tickets/` folder. Preserve its Parent, What to build, Acceptance criteria and Blocked by H2 sections plus Status metadata, and include the final Progress section governed by the lifecycle. Use unchecked acceptance boxes. Put any distinct optional condition in What to build, not in a new H2 section.
 
 Apply the lifecycle reference's permanent-number and status rules. Inventory existing identities before allocating new numbers. Preserve existing ticket records, user edits, observed evidence, and checked criteria; update approved affected content surgically rather than regenerating completed or in-progress work. Retain invalidated tickets with their disposition instead of deleting or reusing them. Do not create a second execution ledger or alternate ticket tree.
 

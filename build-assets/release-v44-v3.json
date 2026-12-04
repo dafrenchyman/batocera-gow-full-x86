@@ -1,0 +1,10 @@
+{
+  "release": "44",
+  "cpu_variant": "v3",
+  "display_backend": "stock-labwc",
+  "upstream_revision": null,
+  "image_url": "https://mirrors.o2switch.fr/batocera/x86-64-v3/stable/last/batocera-zen3-x86-64-v3-44-20261116.img.gz",
+  "checksum_url": "https://mirrors.o2switch.fr/batocera/x86-64-v3/stable/last/batocera-zen3-x86-64-v3-44-20261116.img.gz.sha256",
+  "compressed_sha256": "6392fdd5f554113afdd96d81082f986dcc52272132cc0b33de1bac731d5e5106",
+  "compressed_md5": "2f4516055e82a37c92876d885e5c512e"
+}

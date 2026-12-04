@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.emulator_lifecycle import (
     EmulatorLifecycle,
     ExitBudgets,
@@ -17,9 +18,8 @@ from batocera_gow.runtime.emulator_lifecycle import (
     ProcessIdentity,
     TransitionError,
 )
-from batocera_gow.runtime.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.input_transport import process_stat
-from batocera_gow.runtime.native_diagnostics import publish_json
+from batocera_gow.runtime.resources import publish_json
 
 
 def main() -> None:  # noqa: C901, PLR0912, PLR0915  # Keep synchronization phases within one owned process lifetime.

@@ -16,6 +16,7 @@ from batocera_gow.host.media_qualification import (
     load_cases,
 )
 from batocera_gow.runtime.media_catalog import CatalogError, array, object_record
+from batocera_gow.runtime.selection import ImageSelection
 
 
 def identity() -> CaseIdentity:
@@ -32,11 +33,12 @@ def identity() -> CaseIdentity:
         "packaged-version",
         "catalog-pin",
         "immutable-image",
-        "source-fingerprint",
-        "private-media-digest",
+        "private-media-path",
         "suite-profile-v1",
         "exit-assertions-v1",
         "firmware-profile-v1",
+        image_profile="batocera-v43.1-generic",
+        build_id="e" * 32,
     )
 
 
@@ -59,22 +61,53 @@ def observations() -> NativeObservations:
     )
 
 
-def test_all_required_cases_and_expanded_gaps_start_unqualified() -> None:
-    """Required systems and expanded gaps have no implied native qualification."""
-    cases = load_cases()
+@pytest.mark.parametrize(
+    ("selection", "catalog"),
+    [
+        (
+            ImageSelection("43.1", "generic", "xwayland-openbox"),
+            Path("tests/assets/media/stock-es_systems-v43.1.cfg"),
+        ),
+        (
+            ImageSelection("44", "v3", "stock-labwc"),
+            Path("tests/assets/media/stock-es_systems-v44.cfg"),
+        ),
+    ],
+)
+def test_all_required_cases_and_expanded_gaps_start_unqualified(
+    selection: ImageSelection, catalog: Path
+) -> None:
+    """Both complete matrices and optional variants remain unqualified declarations."""
+    cases = load_cases(catalog_path=catalog, selection=selection)
     assert {case.system for case in cases if case.required} == {
         "nes",
         "snes",
         "megadrive",
         "atari2600",
         "psx",
+        "mrboom",
+        "xbox360",
         "xbox",
+    }
+    assert {case.identifier for case in cases if case.required} == {
+        "nes-fceumm",
+        "snes-snes9x",
+        "megadrive-genesisplusgx",
+        "atari2600-stella",
+        "psx-duckstation",
+        "psx-duckstation-vulkan",
+        "xbox-xemu",
+        "mrboom-mrboom",
+        "xbox360-xenia-canary",
     }
     assert {case.variant for case in cases if case.system == "psx"} == {
         "duckstation-qt/OpenGL",
         "duckstation-qt/Vulkan",
     }
-    assert {case.system for case in cases if not case.required} == {"ps3", "xbox360"}
+    assert {case.identifier for case in cases if not case.required} == {
+        "ps3-rpcs3",
+        "xbox360-xenia",
+    }
     assert all(case.qualification.status == "unqualified" for case in cases)
     assert all(case.qualification.identity is None for case in cases)
 
@@ -180,7 +213,7 @@ def test_private_authorized_native_case_can_qualify_without_public_source() -> N
         "variant",
         "catalog",
         "image",
-        "source",
+        "build_id",
         "media",
         "profile",
         "assertions",
@@ -284,7 +317,7 @@ def test_renderer_qualification_cannot_be_borrowed(
 
 
 @pytest.mark.parametrize("removed", ["duckstation-qt/OpenGL", "duckstation-qt/Vulkan"])
-def test_catalog_cannot_drop_one_duckstation_renderer_while_retaining_six_backends(
+def test_catalog_cannot_drop_one_duckstation_renderer(
     tmp_path: Path,
     removed: str,
 ) -> None:
@@ -299,3 +332,33 @@ def test_catalog_cannot_drop_one_duckstation_renderer_while_retaining_six_backen
     path.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(CatalogError, match="Both independent DuckStation"):
         load_cases(path)
+
+
+@pytest.mark.parametrize(
+    ("selection", "catalog"),
+    [
+        (
+            ImageSelection("43.1", "generic", "xwayland-openbox"),
+            Path("tests/assets/media/stock-es_systems-v43.1.cfg"),
+        ),
+        (
+            ImageSelection("44", "v3", "stock-labwc"),
+            Path("tests/assets/media/stock-es_systems-v44.cfg"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("missing", ["mrboom-mrboom", "xbox360-xenia-canary"])
+def test_catalog_cannot_omit_required_mrboom_or_canary(
+    tmp_path: Path, selection: ImageSelection, catalog: Path, missing: str
+) -> None:
+    """Other required backends cannot replace either selected stock case."""
+    document = object_record(json.loads(DEFAULT_CASES.read_text(encoding="utf-8")))
+    document["cases"] = [
+        case
+        for case in array(document["cases"])
+        if object_record(case)["id"] != missing
+    ]
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(CatalogError, match="Required selected-release backend matrix"):
+        load_cases(path, catalog_path=catalog, selection=selection)

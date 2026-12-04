@@ -8,11 +8,11 @@ import array
 import ctypes
 import ctypes.util
 import errno
-import hashlib
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -26,9 +26,11 @@ import pytest
 from PIL import Image
 
 from batocera_gow.runtime import input_transport as broker
+from batocera_gow.runtime import legacy_input as supervision
 from batocera_gow.runtime import native_diagnostics as diagnostics
-from batocera_gow.runtime import transport_probe as probe_module
+from batocera_gow.runtime import native_transport_diagnostic as root_diagnostic
 from batocera_gow.runtime import x11_input
+from batocera_gow.runtime.diagnostics import transport_probe as probe_module
 
 if TYPE_CHECKING:
     # ctypes has no public generic annotation for the pointers its callbacks use.
@@ -365,6 +367,28 @@ class PixelDesktop(diagnostics.Desktop):
         self.root: int = 456
 
 
+@pytest.mark.parametrize(
+    "dimensions",
+    [(1920, 1080), (1280, 720), (0, 720), (1280, -1), (100000, 720)],
+)
+def test_authenticated_display_dimensions_refuse_invalid_server_geometry(
+    dimensions: tuple[int, int],
+) -> None:
+    """Producer metadata cannot replace independently read bounded X11 geometry."""
+    library = PixelLibrary()
+    library.dimensions = dimensions
+    desktop = PixelDesktop(library)
+    try:
+        if dimensions in ((1920, 1080), (1280, 720)):
+            assert desktop.dimensions() == dimensions
+        else:
+            with pytest.raises(diagnostics.DiagnosticError, match="display dimensions"):
+                desktop.dimensions()
+        assert library.destroyed == 0
+    finally:
+        desktop.close()
+
+
 def test_screenshot_decodes_stride_and_publishes_private_exclusive_png(
     tmp_path: Path,
 ) -> None:
@@ -379,7 +403,6 @@ def test_screenshot_decodes_stride_and_publishes_private_exclusive_png(
             assert image.getpixel((0, 0)) == (255, 0, 0)
             assert image.getpixel((1, 0)) == (0, 255, 0)
         assert metadata["path"] == "capture.png"
-        assert metadata["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
         assert path.stat().st_mode & 0o777 == 0o600
         original = path.read_bytes()
         with pytest.raises(FileExistsError):
@@ -465,6 +488,17 @@ def test_checkpoint_bounds_real_child_failures_without_disclosing_output(
         assert "private-native-detail" not in str(error.value)
         assert "not json" not in str(error.value)
     assert not (tmp_path / "destination.png").exists()
+
+
+def test_failure_pair_reuses_the_existing_bounded_capture_child(
+    capture_launcher: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the owned original identity extends the existing capture command."""
+    assert (capture_launcher / "native_diagnostics.py").is_file()
+    monkeypatch.setenv("FIXTURE_CAPTURE_MODE", "pair")
+    assert diagnostics.capture_checkpoint(
+        tmp_path / "emulator-failure.png", selected=(123, 456, 77)
+    ) == {"status": "partial", "stage": "selected"}
 
 
 class ObservationDesktop(diagnostics.Desktop):
@@ -583,20 +617,20 @@ class PipeSource(broker.Source):
 
     def summary(self) -> dict[str, object]:
         """Publish only consumer-facing identity, never descriptor numbers."""
-        return {"sysname": self.sysname, "role": "final" if self.final else "semantic"}
+        return {"sysname": self.sysname, "role": "final" if self.final else "shortcut"}
 
 
 @pytest.fixture
-def local_broker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> broker.Broker:
+def local_broker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> supervision.Broker:
     """Configure a broker whose status writes stay in an owned temporary directory."""
     monkeypatch.setattr(broker, "STATUS", tmp_path / "status.json")
-    return broker.Broker(
+    return supervision.Broker(
         ["fixture"], (1234, 2345), broker.start_process, time.monotonic, time.sleep
     )
 
 
 def test_broker_handoff_waits_for_live_final_then_revocation_closes_its_pins(
-    local_broker: broker.Broker,
+    local_broker: supervision.Broker,
 ) -> None:
     """Transfer usable descriptors only after authentication and revoke once."""
     with ExitStack() as cleanup:
@@ -652,22 +686,22 @@ def test_broker_handoff_waits_for_live_final_then_revocation_closes_its_pins(
         os.fstat(duplicate)
 
 
-def test_broker_socket_failure_does_not_prevent_semantic_source_revocation(
-    local_broker: broker.Broker,
+def test_broker_socket_failure_does_not_prevent_shortcut_source_revocation(
+    local_broker: supervision.Broker,
 ) -> None:
     """A dead worker cannot retain source ownership or a stale readiness claim."""
     reader, writer = os.pipe()
-    source = PipeSource("semantic", reader, os.dup(reader), final=False)
+    source = PipeSource("shortcut", reader, os.dup(reader), final=False)
     parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with parent:
         worker.close()
         local_broker.connection = parent
         local_broker.worker_ready = True
-        local_broker.sources["semantic"] = source
-        local_broker.acknowledged.add("semantic")
+        local_broker.sources["shortcut"] = source
+        local_broker.acknowledged.add("shortcut")
         try:
             with pytest.raises(BrokenPipeError):
-                local_broker.revoke("semantic")
+                local_broker.revoke("shortcut")
             assert source.closed
             assert local_broker.sources == {}
             assert local_broker.acknowledged == set()
@@ -682,7 +716,7 @@ def test_broker_socket_failure_does_not_prevent_semantic_source_revocation(
 
 
 def test_broker_cleanup_attempts_every_source_and_publishes_failure(
-    local_broker: broker.Broker,
+    local_broker: supervision.Broker,
 ) -> None:
     """One withdrawal failure cannot leak later sources or leave ready status."""
     with ExitStack() as cleanup:
@@ -718,7 +752,7 @@ def test_broker_cleanup_attempts_every_source_and_publishes_failure(
 
 @pytest.mark.parametrize("packet", [b"[]", b'{"error":"worker rejected source"}'])
 def test_broker_rejects_worker_failure_before_publishing_readiness(
-    local_broker: broker.Broker, packet: bytes
+    local_broker: supervision.Broker, packet: bytes
 ) -> None:
     """Malformed or failed worker messages cannot silently establish readiness."""
     parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -785,6 +819,7 @@ class EventReceiver(probe_module.Receiver):
     ) -> None:
         """Own a synthetic window and diagnostic key allowlist."""
         self.x: ctypes.CDLL = library
+        self.desktop: diagnostics.Desktop | None = None
         self.display: int | None = 123
         self.window: int = 456
         self.names: dict[int, str] = {38: "Control_L", 96: "F12"}
@@ -807,7 +842,7 @@ def server_event(
     return event
 
 
-def test_receiver_discards_private_keys_but_counts_unexpected_semantic_events() -> None:
+def test_receiver_discards_private_keys_but_counts_unexpected_shortcut_events() -> None:
     """Keep ordered allowlisted output while retaining no unrelated key identity."""
     library = EventLibrary(
         [
@@ -963,14 +998,28 @@ def test_render_qualification_requires_stable_owned_fullscreen_game_window(
     assert desktop.render_window(1234) is (fault == "none")
 
 
-@pytest.mark.parametrize("title", [b"xemu | v0.8.134", b"xemu", b"private game title"])
-def test_xemu_window_requires_the_pinned_backend_title(title: bytes) -> None:
-    """Do not accept an arbitrary normal fullscreen window as the pinned SDL backend."""
+@pytest.mark.parametrize(
+    ("version", "title", "expected"),
+    [
+        ("0.8.134", b"xemu | v0.8.134", True),
+        ("0.8.136", b"xemu | v0.8.136", True),
+        ("0.8.136", b"xemu | v0.8.134", False),
+        ("0.8.134", b"xemu | v0.8.136", False),
+        (None, b"xemu | v0.8.136", False),
+        ("0.8.136", b"xemu", False),
+        ("0.8.136", b"private game title", False),
+    ],
+)
+def test_xemu_window_requires_the_observed_backend_version(
+    version: str | None, title: bytes, *, expected: bool
+) -> None:
+    """A stale or missing metadata version cannot authenticate a render title."""
     desktop = PropertyDesktop()
     desktop.properties[(2, "_NET_WM_NAME")] = title
     assert desktop.active_pid() == 1234
-    assert desktop.render_window(1234, application="xemu") is (
-        title == b"xemu | v0.8.134"
+    assert (
+        desktop.render_window(pid=1234, application="xemu", xemu_version=version)
+        is expected
     )
 
 
@@ -994,9 +1043,9 @@ class IncompleteSource(broker.Source):
     allocated: ClassVar[list[int]]
     path: ClassVar[Path]
 
-    def acquire(self, gid: int, *, suite: bool) -> None:
+    def acquire(self, gid: int, *, suite: bool, publish_shortcuts: bool) -> None:
         """Leave partial resources for the Source constructor to unwind."""
-        del gid, suite
+        del gid, suite, publish_shortcuts
         self.node: broker.EventNode | None = FileNode(self.path)
         self.reader: int | None = self.node.open()
         self.allocated.append(self.reader)
@@ -1016,7 +1065,9 @@ def test_source_acquisition_failure_closes_transferred_fds_but_borrows_process(
     reader, writer = os.pipe()
     try:
         with pytest.raises(OSError, match="external device changed"):
-            IncompleteSource(process, (17, reader), "input7", os.getgid())
+            IncompleteSource(
+                process, (17, reader), "input7", os.getgid(), publish_shortcuts=False
+            )
         assert len(allocated) == 1
         assert not path.exists()
         for descriptor in [reader, *allocated]:
@@ -1034,12 +1085,36 @@ def test_source_acquisition_failure_closes_transferred_fds_but_borrows_process(
 
 
 @pytest.mark.parametrize(
-    "failure", ["selection", "existing-report", "relative-results", "absent-results"]
+    "failure",
+    [
+        "selection",
+        "existing-report",
+        "relative-results",
+        "absent-results",
+        "missing-image-selection",
+        "invalid-image-selection",
+        "malformed-image-selection",
+        "unsafe-image-selection",
+    ],
 )
 def test_probe_entrypoint_refuses_before_native_allocation_and_retains_failure(
     tmp_path: Path, failure: str
 ) -> None:
-    """Exercise real installed CLI refusal, cleanup reporting and exclusive output."""
+    """Exercise public main, real immutable metadata and exclusive retained refusals."""
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    selection = installed / "image-selection.json"
+    selection.write_text(
+        json.dumps(
+            {
+                "release": "43.1",
+                "cpu_variant": "generic",
+                "display_backend": "xwayland-openbox",
+            }
+        ),
+        encoding="utf-8",
+    )
+    selection.chmod(0o644)
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -1056,11 +1131,39 @@ def test_probe_entrypoint_refuses_before_native_allocation_and_retains_failure(
     elif failure == "relative-results":
         environment["GOW_INPUT_TRIAL_RESULTS"] = "relative-results"
         reason = "must be an absolute results directory"
-    else:
+    elif failure == "absent-results":
         del environment["GOW_INPUT_TRIAL_RESULTS"]
         reason = "must be an absolute results directory"
-    completed = subprocess.run(
-        [sys.executable, "-m", "batocera_gow.runtime.transport_probe"],
+    elif failure == "missing-image-selection":
+        selection.unlink()
+        reason = "image-selection.json"
+    elif failure == "invalid-image-selection":
+        selection.write_text(
+            json.dumps(
+                {
+                    "release": "44",
+                    "cpu_variant": "generic",
+                    "display_backend": "stock-labwc",
+                }
+            ),
+            encoding="utf-8",
+        )
+        reason = "Unsupported packaged release/CPU/display selection"
+    elif failure == "malformed-image-selection":
+        selection.write_text("[]", encoding="utf-8")
+        reason = "Invalid packaged image configuration"
+    else:
+        selection.chmod(0o666)
+        reason = "Unsafe packaged image configuration"
+    completed = subprocess.run(  # noqa: S603 - fixed installed fixture and owned temporary runtime
+        [
+            sys.executable,
+            str(
+                Path(__file__).with_name("input_executable_fixtures")
+                / "probe_entrypoint.py"
+            ),
+            str(installed),
+        ],
         env=environment,
         capture_output=True,
         text=True,
@@ -1069,6 +1172,7 @@ def test_probe_entrypoint_refuses_before_native_allocation_and_retains_failure(
         check=False,
     )
     assert completed.returncode == 1
+    assert "Traceback" not in completed.stderr
     if failure == "existing-report":
         assert report.read_bytes() == b"operator evidence must survive"
         assert "cannot publish transport diagnostic" in completed.stderr
@@ -1079,12 +1183,15 @@ def test_probe_entrypoint_refuses_before_native_allocation_and_retains_failure(
     )
     assert document["status"] == "failed"
     assert any(reason in error for error in document["errors"])
+    if failure.endswith("image-selection"):
+        assert report.is_file()
+        assert report.stat().st_mode & 0o777 == 0o600
     assert document["cases"] == []
     assert document["cleanup"] == {"status": "passed", "errors": []}
     assert document["not_run_cases"] == [
         "stock_combo_exit_held_and_pointer_reset",
         "stock_context_pointer_button",
-        "context_switch_without_semantic_leakage",
+        "context_switch_without_shortcut_leakage",
         "held_graceful_source_removal_and_recreation",
         "stock_command_once_per_stock_release",
     ]
@@ -1094,7 +1201,7 @@ class DaemonProbe(probe_module.Probe):
     """Read an owned child's identity at the external supervisor status boundary."""
 
     def status(self) -> dict[str, object]:
-        """Expose semantic identity only while the allocated child is alive."""
+        """Expose shortcut identity only while the allocated child is alive."""
         process = self.evmapy
         return {
             "sources": []
@@ -1105,7 +1212,7 @@ class DaemonProbe(probe_module.Probe):
                     "source_pid": process.pid,
                     "sysname": "input42",
                     "node": "/fixture/event42",
-                    "role": "semantic",
+                    "role": "shortcut",
                 },
             ],
         }
@@ -1152,10 +1259,10 @@ def test_daemon_startup_requires_unique_owned_subscription_and_reaps_partial_chi
     try:
         if subscription == "owned":
             owner.start_evmapy()
-            assert owner.semantic_sysname == "input42"
+            assert owner.shortcut_sysname == "input42"
             assert owner.source_records == [
                 {
-                    "role": "semantic",
+                    "role": "shortcut",
                     "name": "evmapy",
                     "sysname": "input42",
                     "node": "/fixture/event42",
@@ -1190,3 +1297,105 @@ def test_daemon_startup_requires_unique_owned_subscription_and_reaps_partial_chi
     assert children[0].poll() is not None
     assert list(runtime.iterdir()) == []
     assert not work.exists()
+
+
+def test_legacy_diagnostic_borrows_original_pad_creator_for_only_guide_south() -> None:
+    """Observe real input_event writes and preserve the app's creator ownership."""
+    reader, creator = os.pipe()
+    source = PipeSource("owned-pad", reader, creator, final=False)
+    # Device acquisition is outside this pipe seam. Supply the already-admitted
+    # owner, then exercise the production fixed chord and cleanup operations.
+    owner = object.__new__(root_diagnostic.LegacyDiagnosticOwner)
+    owner.pad_source = source
+    owner.held = False
+    event = struct.Struct("llHHi")
+    try:
+        owner.chord(pressed=True)
+        with pytest.raises(RuntimeError, match="duplicate chord"):
+            owner.chord(pressed=True)
+        owner.close_diagnostic_pad()
+        assert owner.held is False
+        assert source.creator == creator
+        os.fstat(creator)
+        actual = os.read(reader, event.size * 6)
+        assert [
+            [kind, code, value]
+            for _seconds, _micros, kind, code, value in event.iter_unpack(actual)
+        ] == [
+            [1, 316, 1],
+            [1, 304, 1],
+            [0, 0, 0],
+            [1, 304, 0],
+            [1, 316, 0],
+            [0, 0, 0],
+        ]
+        owner.close_diagnostic_pad()
+        os.set_blocking(reader, False)
+        with pytest.raises(BlockingIOError):
+            os.read(reader, event.size)
+    finally:
+        source.close()
+
+
+def test_legacy_generation_withdrawal_resets_worker_and_does_not_reap_app_child(
+    local_broker: supervision.Broker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close real Broker copies without adopting an application's Popen."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    reader, app_creator = os.pipe()
+    source = PipeSource("evmapy-owned", reader, os.dup(app_creator), final=False)
+    parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    pin = broker.OwnedProcess(child.pid)
+    try:
+        source.process = pin
+        monkeypatch.setattr(
+            root_diagnostic,
+            "_bits",
+            lambda _fd, request, _size: [139] if request == 0x80604521 else [],
+        )
+        generation = root_diagnostic.LegacyGeneration(source)
+        owner = object.__new__(root_diagnostic.LegacyDiagnosticOwner)
+        owner.broker = local_broker
+        owner.active = generation
+        owner.last_stop = {}
+        local_broker.sources[source.sysname] = source
+        local_broker.connection = parent
+        local_broker.worker_ready = True
+        owner.stop_generation(fatal=True)
+        worker.settimeout(1)
+        assert json.loads(worker.recv(8192)) == {
+            "op": "reset",
+            "source": "evmapy-owned",
+        }
+        assert source.reader is None
+        assert source.creator is None
+        assert owner.active is None
+        assert owner.last_stop == {
+            "pid": child.pid,
+            "root_wait": "not-child",
+            "root_reaped": False,
+            "app_wait_required": True,
+            "creator_absent": False,
+            "broker_reader_closed": True,
+        }
+        assert child.poll() is None
+        assert pin.valid()
+        os.fstat(app_creator)
+        child.kill()
+        assert child.wait(timeout=5) < 0
+        assert not pin.valid()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        source.close()
+        pin.close()
+        parent.close()
+        worker.close()
+        os.close(app_creator)

@@ -1,7 +1,6 @@
 """Exercise packaged media, input discovery and private termination evidence."""
 
 import errno
-import hashlib
 import json
 import os
 import select as io_select
@@ -9,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -26,6 +26,7 @@ MIN_THREAD_GROUP_TASKS = 2
 SHUTDOWN_WAIT_POLLS = 4
 LEASE_FAILURE_POLL = 2
 SDL_LOG_PRIORITY_CRITICAL = 5
+RANDOM_UUID_VERSION = 4
 HELPERS = Path(__file__).with_name("emulator_media_helpers")
 EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 
@@ -40,7 +41,7 @@ def stock_catalog(pytestconfig: pytest.Config) -> Path:
     Returns:
         Absolute path of the pinned stock catalog fixture.
     """
-    return pytestconfig.rootpath / "tests/assets/media/stock-es_systems.cfg"
+    return pytestconfig.rootpath / "tests/assets/media/stock-es_systems-v43.1.cfg"
 
 
 # Keep the selection and reproduction inputs explicit at the subprocess boundary.
@@ -126,17 +127,25 @@ def test_eligible_bytes_are_not_promoted_to_a_working_native_case(
     assert value["selected"] is True
     report = record(value["report"])
     assert report["status"] == "failed"
+    public_identity = record(report["media"])["identity"]
+    assert isinstance(public_identity, str)
+    assert UUID(public_identity).version == RANDOM_UUID_VERSION
     assert record(report["native_device_consumption"])["status"] == "untested"
     serialized = json.dumps(report)
     assert "private-title" not in serialized
     assert str(library) not in serialized
     selection = tmp_path / "first/selection.json"
     assert selection.stat().st_mode & 0o777 == PRIVATE_FILE_MODE
+    private = record(json.loads(selection.read_bytes()))
+    assert private["identity"] == public_identity
+    assert private["entry"] == "nes/private-title.nes"
+    assert private["members"]
     code, reproduced = select(
         tmp_path / "second", library, selection, catalog=stock_catalog, required=True
     )
     assert code == 0
     assert reproduced["selected"] is True
+    assert record(record(reproduced["report"])["media"])["identity"] == public_identity
     assert (tmp_path / "second/selection.json").read_bytes() == selection.read_bytes()
 
 
@@ -581,9 +590,6 @@ def test_termination_diagnostics_survive_final_and_incomplete_publication(
     assert stream["read_failed"] is False
     assert stream["cancelled"] is False
     assert stream["eof"] is (variant != "no-eof")
-    assert termination["log_sha256"] == (
-        None if variant == "no-eof" else hashlib.sha256(output).hexdigest()
-    )
     for name in ("launcher-exit", "cleanup-returned"):
         path = tmp_path / ("emulator-" + name + ".json")
         boundary = record(json.loads(path.read_bytes()))
@@ -1724,7 +1730,6 @@ def test_duckstation_failure_diagnostic_freezes_before_reader_cleanup(
                 "private_source_echo",
                 "private_incomplete_value",
                 "late_private_value",
-                hashlib.sha256(output).hexdigest(),
                 output.hex(),
             )
         )
@@ -1893,7 +1898,6 @@ def test_duckstation_identity_keeps_stream_boundaries_and_only_safe_metadata(
     if valid:
         assert observed["variant"] == "duckstation-qt"
         assert observed["executable"] == "/usr/bin/duckstation-qt"
-        assert observed["executable_sha256"] == "a" * 64
         assert observed["reported_version"] == {
             "argument": "-version",
             "exit_code": 1,
@@ -2067,7 +2071,7 @@ def test_metadata_and_node_observations_do_not_authorize_a_discovery_match(
 def test_function_mapping_not_version_or_filename_establishes_loaded_provenance(
     tmp_path: Path, candidate: str
 ) -> None:
-    """An actual loaded C function must map the hashed file, not a lookalike."""
+    """An actual loaded C function must map the opened file, not a lookalike."""
     other = tmp_path / "libc.so.6"
     other.write_bytes(b"private lookalike library")
     if candidate == "symlink":
@@ -2091,12 +2095,12 @@ def test_function_mapping_not_version_or_filename_establishes_loaded_provenance(
     observed = record(value["observation"])
     if candidate == "actual":
         assert observed["status"] == "mapped"
-        assert observed["sha256"] == value["actual_sha256"]
+        assert observed["inventory_path"] == value["actual_path"]
     else:
         assert observed["status"] == (
             "unavailable" if candidate == "symlink" else "different-object"
         )
-        assert "sha256" not in observed
+        assert "inventory_path" not in observed
     assert "private" not in completed.stdout
     assert str(tmp_path) not in completed.stdout
 
@@ -2400,6 +2404,14 @@ def test_standalone_prechord_readiness_loss_never_injects(
     stage = record(observed["stage"])
     assert stage["lost"] is True
     assert stage["pressed"] is False
+    readiness = record(observed["latest_readiness"])
+    assert record(readiness["emulator"]) == observed["identity"]
+    assert readiness["alive"] is True
+    assert readiness["launcher_code"] is None
+    assert readiness["core_loaded"] is False
+    assert readiness["rendered_content"] is False
+    assert readiness["transport_ready"] is True
+    assert isinstance(readiness["observed_monotonic"], float)
 
 
 @pytest.mark.parametrize("loss", ["race-zombie", "race-reaped"])
@@ -2476,6 +2488,37 @@ def test_proc_race_recovery_preserves_identity_errors_and_exit_gates(
         assert observed["child_code"] == FAILURE_EXIT
     if loss == "forced-teardown":
         assert observed["forced"] is True
+
+
+@pytest.mark.parametrize("case", ["nes-fceumm", "mrboom-mrboom"])
+@pytest.mark.parametrize("loss", ["capture-window", "thread-completes"])
+def test_libretro_requires_live_output_before_chord_but_not_during_shutdown(
+    tmp_path: Path, case: str, loss: str
+) -> None:
+    """Real owned thread-group exit must not revalidate vanished startup metadata."""
+    observed = standalone_launch(tmp_path, case, loss)
+    stage = record(observed["stage"])
+    checks = stage.get("display_checks", [])
+    assert isinstance(checks, list)
+    if case == "mrboom-mrboom":
+        assert checks
+        assert set(checks) == {"before-chord"}
+    else:
+        assert checks == []
+    if loss == "capture-window":
+        assert observed["failure"] == "TransitionError"
+        assert observed["chord"] is None
+        assert observed["transition"] is None
+    else:
+        assert observed["failure"] is None
+        assert observed["process_failure"] is None
+        assert stage["waiting_polls"] == SHUTDOWN_WAIT_POLLS
+        assert stage["waiting_live"] is True
+        assert record(stage["zombie"])["pidfd_live"] is True
+        assert record(observed["transition"])["same_emulator_exited"] is True
+        assert record(observed["transition"])["launcher_code"] == 0
+        assert record(observed["chord"])["released"] is True
+        assert observed["forced"] is False
 
 
 def test_zombie_leader_waits_for_real_thread_group_completion(tmp_path: Path) -> None:
@@ -2724,3 +2767,169 @@ def test_native_renderer_observation_requires_generated_mode_and_pinned_open_log
     if mode == "normal":
         assert observed["empty_alive"] is True
         assert record(observed["renderer"])["active"] == renderer
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["none", "tool-error", "unexpected-application", "stderr-on-success"],
+)
+def test_mrboom_window_observer_cannot_reuse_earlier_readiness(
+    tmp_path: Path, fault: str
+) -> None:
+    """Required stock-tool failures after title readiness must remain failures."""
+    completed = subprocess.run(  # noqa: S603 - fixed isolated helper, owned directory.
+        [
+            sys.executable,
+            "-I",
+            str(HELPERS / "observe_mrboom_toplevel.py"),
+            str(tmp_path),
+            fault,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    observed = record(json.loads(completed.stdout))
+    assert observed["initial_ready"] is True
+    assert observed["failed"] is (fault != "none")
+    if fault == "none":
+        assert observed["window_absent"] is True
+    else:
+        assert "window_absent" not in observed
+
+
+@pytest.mark.parametrize(
+    "fault", ["x11-window-before-process", "x11-query-error", "x11-completion-error"]
+)
+def test_mrboom_original_x11_window_survives_fresh_absence(
+    tmp_path: Path, fault: str
+) -> None:
+    """Window loss clears readiness, not the original identity or later errors."""
+    completed = subprocess.run(  # noqa: S603 - fixed isolated helper, owned directory.
+        [
+            sys.executable,
+            "-I",
+            str(HELPERS / "observe_mrboom_toplevel.py"),
+            str(tmp_path),
+            fault,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    observed = record(json.loads(completed.stdout))
+    assert observed["initial_ready"] is True
+    assert observed["initial_window_absent"] is False
+    assert observed["process_still_live"] is True
+    assert observed["fresh_ready"] is False
+    assert observed["current_window"] is None
+    assert observed["window_absent"] is True
+    assert observed["queried_original_window"] == 700
+    assert observed["default_context_reset"] is False
+    assert observed["failed"] is (fault != "x11-window-before-process")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "legacy-buffered",
+        "legacy-gl-only",
+        "legacy-conflicting",
+        "legacy-unsupported",
+        "legacy-wrong-context",
+        "legacy-missing-context",
+        "legacy-forced",
+        "legacy-live-window",
+        "legacy-timing-refusal",
+        "x11-buffered",
+    ],
+)
+def test_mrboom_readiness_uses_release_specific_output_order(
+    tmp_path: Path, fault: str
+) -> None:
+    """Legacy stock buffers child logs; native44 must retain its live log guard."""
+    completed = subprocess.run(  # noqa: S603 - fixed checked public probe helper.
+        [
+            sys.executable,
+            "-I",
+            str(HELPERS / "observe_mrboom_toplevel.py"),
+            str(tmp_path),
+            fault,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    observed = record(json.loads(completed.stdout))
+    assert observed["initial_ready"] is (
+        fault.startswith("legacy-") and fault != "legacy-timing-refusal"
+    )
+    if fault == "legacy-timing-refusal":
+        assert observed["failed"] is True
+        assert (
+            observed["error"]
+            == "Selected MrBoom refresh differs from its fresh producer"
+        )
+        timing = record(observed["session_timing"])
+        assert record(timing["producer"])["refresh"] == 60
+        inspection = record(timing["inspection"])
+        assert inspection["configured_refresh"] == "59"
+        assert inspection["agrees"] is False
+    elif fault.startswith("legacy-"):
+        assert observed["live_context_not_claimed"] is True
+        assert observed["live_output_absent"] is True
+        assert observed["failed"] is (
+            fault not in ("legacy-buffered", "legacy-gl-only")
+        )
+        display = record(observed["completed_display"])
+        if fault in ("legacy-buffered", "legacy-gl-only"):
+            assert display["observed_gl_context"] == "gl_sdl"
+            assert display["gl_context_observation"] == "after-original-launcher-exit"
+        else:
+            assert display.get("observed_gl_context") is None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "x11-proc-vanished",
+        "x11-proc-lookup",
+        "x11-proc-denied",
+        "x11-proc-reused",
+        "x11-proc-replacement",
+    ],
+)
+def test_mrboom_exit_process_scan_accepts_only_expected_disappearance(
+    tmp_path: Path,
+    fault: str,
+) -> None:
+    """A vanish race is expected; denied observations and live replacements fail."""
+    completed = subprocess.run(  # noqa: S603 - checked fixed helper and owned path.
+        [
+            sys.executable,
+            "-I",
+            str(HELPERS / "observe_mrboom_toplevel.py"),
+            str(tmp_path),
+            fault,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    observed = record(json.loads(completed.stdout))
+    assert observed["failed"] is (fault not in ("x11-proc-vanished", "x11-proc-lookup"))
+    if observed["failed"] is False:
+        assert observed["stat_read"] is True
+        assert observed["window_absent"] is True

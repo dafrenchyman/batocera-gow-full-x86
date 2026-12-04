@@ -200,3 +200,34 @@ def test_symlink_target_spelling_is_preserved(stock_root: Path) -> None:
     (stock_root / "raw-link").symlink_to("usr//lib/./libretro/core.so")
     entry = Inventory(stock_root).capture()["entries"]["/raw-link"]
     assert entry.get("target") == "usr//lib/./libretro/core.so"
+
+
+def test_same_size_content_change_with_restored_metadata_is_refused(
+    stock_root: Path,
+) -> None:
+    """Direct upstream bytes catch changes invisible to the metadata inventory."""
+    reference = Inventory(stock_root).capture()
+    archive_path = stock_root.parent / (stock_root.name + "-reference.tar")
+    with tarfile.open(archive_path, "w") as archive:
+        archive.add(stock_root, arcname=".")
+    core = stock_root / "usr/lib/libretro/core.so"
+    info = core.stat()
+    core.write_bytes(b"X" * info.st_size)
+    os.utime(core, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert Inventory(stock_root).capture() == reference
+    with pytest.raises(ValueError, match="changed stock content"):
+        Inventory.compare_archive(
+            archive=archive_path, reference=reference, root=stock_root
+        )
+
+
+def test_original_archive_must_supply_every_stock_file(stock_root: Path) -> None:
+    """A missing original payload cannot turn metadata equality into preservation."""
+    reference = Inventory(stock_root).capture()
+    archive_path = stock_root.parent / (stock_root.name + "-incomplete.tar")
+    with tarfile.open(archive_path, "w"):
+        pass
+    with pytest.raises(ValueError, match="original stock bytes missing"):
+        Inventory.compare_archive(
+            archive=archive_path, reference=reference, root=stock_root
+        )

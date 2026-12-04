@@ -52,7 +52,7 @@ Remote delivery verification:
 - The first registration attempt refused active or paused sessions without a config write or restart.
 - After the operator restarted GoW-Wolf, `remote.sh --register` succeeded with the idle gate enforced, verified the new profile app and API recovery, and preserved preexisting profile/app values.
 - `remote.sh --inspect-session` and `remote.sh --collect-logs` both completed after registration with `{"containers": []}`. There is no experiment runtime evidence yet.
-- Machine-readable evidence remains under `output/gow-full-x86/`, including build/publication manifests, `remote-preparation.json`, and `remote-registration.json`.
+- [The task ledger](tasks.md) records build, publication, preparation and registration outcomes and their limits.
 
 ## Review findings and accepted risks
 
@@ -62,7 +62,7 @@ The idle check cannot atomically reserve Wolf. A new session can begin between t
 
 ## Approved deviations
 
-The user separately authorized deleting generated original-repository build outputs and old Batocera test-image tags to clear the storage gate. Source, saved configs, current images, volumes/shared build cache, and unrelated application resources were protected. Cleanup evidence is retained in `tasks.md` and `output/gow-full-x86/cleanup-report.json`.
+The user separately authorized deleting generated original-repository build outputs and old Batocera test-image tags to clear the storage gate. Source, saved configs, current images, volumes/shared build cache, and unrelated application resources were protected. [The task ledger](tasks.md) records the cleanup boundaries and recovered space.
 
 The new GHCR package initially defaulted to private. The owner approved public visibility and changed its access before remote pull succeeded. Workstation credentials were not copied to the server.
 

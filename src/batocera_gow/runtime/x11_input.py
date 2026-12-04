@@ -375,7 +375,8 @@ class InputState:
 
     def _synchronize(self, source: str, code: int, value: int) -> None:
         """Finish a frame or revoke a dropped source before accepting further input."""
-        if code not in (SYN_REPORT, SYN_DROPPED) or value != 0:
+        # Linux EV_SYN values are undefined, including kernel disconnect reports.
+        if code not in (SYN_REPORT, SYN_DROPPED):
             error_message = f"unsupported synchronization event {code}:{value}"
             raise ValueError(error_message)
         if code == SYN_DROPPED:

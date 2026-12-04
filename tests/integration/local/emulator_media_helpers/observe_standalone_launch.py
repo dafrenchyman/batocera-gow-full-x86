@@ -1,6 +1,5 @@
 """Observe selected-disc launch readiness and real emulator shutdown boundaries."""
 
-import hashlib
 import io
 import json
 import os
@@ -15,8 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, TypedDict
 from unittest.mock import patch
+from uuid import uuid4
 
-from batocera_gow.runtime import emulator_probe as module
+from batocera_gow.runtime.diagnostics import emulator_probe as module
 from batocera_gow.runtime.emulator_lifecycle import (
     EmulatorLifecycle,
     ExitBudgets,
@@ -47,6 +47,7 @@ class Stage(TypedDict, total=False):
     waiting_polls: int
     waiting_live: bool
     premature_termination: bool
+    display_checks: list[str]
 
 
 def main() -> None:
@@ -97,18 +98,20 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
     assert child.stderr is not None
     child_input, child_output = child.stdin, child.stdout
     probe = module.EmulatorProbe(directory, case=case, roms_view=directory)
-    member = MediaMember(str(disc), hashlib.sha256(image).hexdigest(), len(image))
-    identity = {
-        "system": probe.case.system,
-        "entry": str(disc),
-        "members": [[member.relative_path, member.sha256, member.size]],
-    }
-    digest = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    probe.selection = MediaSelection(probe.case.system, str(disc), (member,), digest)
+    if probe.case.backend == "xemu":
+        probe.result["backend_identity"] = {"reported_version": {"version": "0.8.134"}}
+    info = disc.stat()
+    member = MediaMember(
+        str(disc),
+        (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns),
+        len(image),
+    )
+    selection_id = uuid4().hex
+    probe.selection = MediaSelection(
+        probe.case.system, str(disc), (member,), selection_id
+    )
     probe.result["media"] = {
-        "identity": digest,
+        "identity": selection_id,
         "route": "existing-readonly-mounted-private-media",
         "private_record": "selection.json",
     }
@@ -255,15 +258,18 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
         visible: bool = True
         unavailable: bool = False
 
-        def active_pid(self) -> int:
+        def active_pid(self) -> int | None:
             """Return the owned child while display observations remain available."""
             if self.unavailable:
                 message = "Owned display gone during shutdown"
                 raise FileNotFoundError(message)
-            return child.pid
+            return child.pid if self.visible else None
 
-        def render_window(self, pid: int, *, application: str) -> bool:  # noqa: ARG002  # Borrowed desktop API; only visibility is controlled here.
+        def render_window(
+            self, pid: int, *, application: str, xemu_version: str | None = None
+        ) -> bool:
             """Return the selected launch window's controlled visibility."""
+            del pid, application, xemu_version
             if self.unavailable:
                 message = "Owned render window gone during shutdown"
                 raise FileNotFoundError(message)
@@ -271,6 +277,20 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
 
     display = Display()
     patches.enter_context(patch.object(probe, "desktop", display))
+
+    if probe.case.backend == "libretro":
+        # The child executable is the real mapped test stand-in for the core.
+        # Only the unavailable GPU/window boundary is modeled here.
+        probe.core_path = Path(f"/proc/{child.pid}/exe").resolve(strict=True)
+
+        def libretro_display(_pinned: ProcessIdentity) -> int | None:
+            stage.setdefault("display_checks", []).append(
+                "after-chord" if stage["pressed"] else "before-chord"
+            )
+            active = display.active_pid()
+            return active if display.visible else None
+
+        patches.enter_context(patch.object(probe, "native_display", libretro_display))
 
     def lose_readiness() -> None:
         if stage["lost"]:
@@ -306,7 +326,6 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
             zombie_leader()
         return {
             "path": path.name,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         }
 
     patches.enter_context(patch.object(module, "capture_checkpoint", capture))
@@ -347,7 +366,8 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
                 stage["chord_at"] = clock.value
                 lose_readiness()
                 display.visible = False
-                probe.standalone_output()
+                if probe.case.backend != "libretro":
+                    probe.standalone_output()
                 stage["shutdown_live"] = live(emulator_fd)
                 config.unlink()
                 display.unavailable = True
@@ -389,6 +409,18 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
             create=True,
         )
     )
+    if probe.case.system == "mrboom":
+
+        def stock_exit(action: str) -> dict[str, str]:
+            assert action == "exit"
+            for code in (1, 2):
+                probe.active_pad().write(probe.evdev.ecodes.EV_KEY, code, 1)
+            probe.active_pad().syn()
+            probe.release_input()
+            return {"route": "modeled-stock-exit-owned-pad-boundary"}
+
+        patches.enter_context(patch.object(probe, "stock_chord", stock_exit))
+
     native_guide_start = probe.guide_start
 
     def guide_start() -> bool:
@@ -475,6 +507,7 @@ def observe_launch(patches: ExitStack) -> None:  # noqa: C901, PLR0915  # One ow
                     "failure": failure,
                     "stage": stage,
                     "latest_display": probe.result.get("backend_display"),
+                    "latest_readiness": probe.result.get("readiness_observation"),
                     "chord": probe.result.get("chord"),
                     "launch_failure_diagnostic": probe.result.get(
                         "launch_failure_diagnostic"

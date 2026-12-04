@@ -85,7 +85,7 @@ Retain the reasons already recorded in completed project and template research: 
 
 - Existing behavioral test suites under experiments/gow-full-x86/tests, including real filesystem, metadata, process/input ownership and registration failure boundaries.
 - Native probes and screenshot implementation under experiments/gow-full-x86/runtime.
-- output/gow-full-x86/input-transport-packaged-smoke-first.json, final smoke/frontend JSON, visual PNGs and cleanup evidence. These are generated local artifacts, not guaranteed clean-clone inputs.
+- Historical packaged smoke and frontend/receiver observations established actual stock input behavior, server rendering and owned cleanup only for their selected cases. The findings and limits are preserved in [full-x86 history](../../../../completed/specs/gow-full-x86/spec.md) and [Wolf integration delivery](../../../../completed/specs/wolf-integration/completion.md); generated captures are not clean-clone prerequisites.
 - docs/completed/specs/gow-input-transport-trial and deployment; template-standards-and-workflow research for retained hook tradeoffs.
 - ProjectTemplate coverage utility/tests, hook patterns and applicable standards, after correcting applicability and source measurement.
 

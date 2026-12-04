@@ -1,6 +1,5 @@
 """Bind coverage receipts to successful pytest and lossless real combination."""
 
-import hashlib
 import json
 import os
 import runpy
@@ -11,6 +10,7 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import coverage.control
 import pytest
@@ -21,9 +21,9 @@ from coverage.files import PathAliases
 from coverage.sqldata import SCHEMA_VERSION
 
 _ROOT = Path(__file__).resolve().parent
-_RECEIPT_VERSION = 2
+_RECEIPT_VERSION = 3
 _STARTED = pytest.StashKey[int]()
-_INPUTS = pytest.StashKey[dict[str, str]]()
+_RUN_ID = pytest.StashKey[str]()
 _EVIDENCE = pytest.StashKey[Path]()
 _COMBINATION = pytest.StashKey["Combination"]()
 _PATCH = pytest.StashKey[pytest.MonkeyPatch]()
@@ -40,29 +40,16 @@ class Combination:
     complete: bool = True
 
 
-def digest(path: Path) -> str:
-    """Hash a report or data file without importing application source."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def input_identity(root: Path) -> dict[str, str]:
-    """Load canonical tooling without sys.path changes or a measured child process.
-
-    The checker is an executable repository script, not an installed application
-    module. Console pytest's importlib mode need not put the repository on its
-    import path. Execute that exact tool with its CLI main guard inactive.
-    """
+def measurement_record(root: Path, data: Path) -> dict[str, object]:
+    """Read actual measurements using the standalone gate's public data reader."""
     namespace = runpy.run_path(str(root / "scripts/check_python_coverage.py"))
-    snapshot = namespace["input_identity"]
-    if not callable(snapshot):
-        message = "Coverage input snapshot is not callable."
+    reader = namespace["measurement_record"]
+    if not callable(reader):
+        message = "Coverage measurement reader is not callable."
         raise TypeError(message)
-    value: object = snapshot(root)
-    if not isinstance(value, dict) or any(
-        not isinstance(key, str) or not isinstance(item, str)
-        for key, item in value.items()
-    ):
-        message = "Coverage input snapshot must map relative paths to hashes."
+    value: object = reader(data)
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        message = "Coverage measurement must be a JSON object."
         raise TypeError(message)
     return dict(value)
 
@@ -92,8 +79,8 @@ def contribution_survives(expected: CoverageData, actual: CoverageData) -> bool:
 @contextmanager
 def include_fragment(
     expected: CoverageData, path: Path, aliases: PathAliases | None
-) -> Generator[tuple[str, str]]:
-    """Audit and retain the exact private bytes that the real combine may consume.
+) -> Generator[tuple[str, bytes]]:
+    """Audit and retain private bytes that the real combine may consume.
 
     CoverageData.read may initialize an empty SQLite database. Require its actual
     schema first through immutable read-only SQLite, then let Coverage interpret
@@ -120,12 +107,12 @@ def include_fragment(
             expected.update(fragment, map_path=aliases.map if aliases else None)
         finally:
             fragment.close(force=True)
-        yield snapshot.name, hashlib.sha256(contents).hexdigest()
+        yield snapshot.name, contents
 
 
-def retire_fragments(audited: dict[Path, tuple[str, str]], *, keep: bool) -> bool:
+def retire_fragments(audited: dict[Path, tuple[str, bytes]], *, keep: bool) -> bool:
     """Refuse changed originals before deleting any successfully combined inputs."""
-    if any(digest(path) != fingerprint for path, (_, fingerprint) in audited.items()):
+    if any(path.read_bytes() != contents for path, (_, contents) in audited.items()):
         return False
     if not keep:
         for path in audited:
@@ -171,7 +158,8 @@ def observe_combination(config: pytest.Config, data_path: Path) -> None:
         expected = CoverageData(no_disk=True)
         candidates = combinable_files(data.base_filename(), paths)
         with ExitStack() as snapshots:
-            audited: dict[Path, tuple[str, str]] = {}
+            snapshots.callback(expected.close, force=True)
+            audited: dict[Path, tuple[str, bytes]] = {}
             for name in candidates:
                 if name == data.data_filename():
                     continue
@@ -239,12 +227,12 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     (directory / "coverage-run.json").unlink(missing_ok=True)
     config.stash[_STARTED] = time.time_ns()
     observe_combination(config, directory / ".coverage")
-    config.stash[_INPUTS] = input_identity(_ROOT)
+    config.stash[_RUN_ID] = uuid4().hex
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[None]:
-    """Publish only after reporting, input reconciliation and lossless combination."""
+    """Publish only after successful reporting and lossless combination."""
     try:
         yield
     finally:
@@ -286,11 +274,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[
         or not data.is_file()
         or report.stat().st_mtime_ns < started
         or data.stat().st_mtime_ns < started
-        or config.stash[_INPUTS] != input_identity(_ROOT)
     ):
         return
+    document = json.loads(report.read_text(encoding="utf-8"))
+    run_id = config.stash[_RUN_ID]
+    document["meta"]["coverage_run_id"] = run_id
+    report.write_text(json.dumps(document) + "\n", encoding="utf-8")
+    measurement = measurement_record(_ROOT, data)
     record = {
         "version": _RECEIPT_VERSION,
+        "run_id": run_id,
         "started_ns": started,
         "finished_ns": time.time_ns(),
         "exitstatus": int(exitstatus),
@@ -303,9 +296,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[
             "validated": combination.validated,
             "complete": complete,
         },
-        "inputs": config.stash[_INPUTS],
-        "report_sha256": digest(report),
-        "data_sha256": digest(data),
+        "measurement": measurement,
     }
     receipt = directory / "coverage-run.json"
     # Path.open has no opener argument; set private mode at creation, not afterward.

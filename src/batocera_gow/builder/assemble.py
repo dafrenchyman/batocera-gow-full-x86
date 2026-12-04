@@ -15,13 +15,14 @@ import sys
 import tarfile
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
 from batocera_gow.builder.inventory import (
     Inventory,
     checked_local,
-    digest_file,
+    compare_file,
     integer,
     mapping,
     read_object,
@@ -29,7 +30,8 @@ from batocera_gow.builder.inventory import (
     string,
     validate_tar,
 )
-from batocera_gow.provenance import declared_inputs, project_mounts
+from batocera_gow.provenance import project_mounts
+from batocera_gow.runtime.selection import ImageSelection, profile_selection
 
 EFI_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 BASIC_TYPE = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
@@ -181,54 +183,6 @@ def run(
     return subprocess.run(  # noqa: S603
         [str(arg) for arg in command], check=True, input=stdin_text, env=env, text=True
     )
-
-
-def source_fingerprint(root: Path) -> str:
-    """Hash every declared transitive source, asset and dependency input."""
-    return string(declared_inputs(root)["sha256"])
-
-
-def cached_assembly(
-    output: Path, input_sha256: str, closure_bytes: int, *, project_root: Path
-) -> dict[str, object]:
-    """Reuse only complete artifacts with matching inputs and intact bytes."""
-    try:
-        manifest = _assembly_cache(
-            output, input_sha256, closure_bytes, project_root=project_root
-        )
-    except (OSError, KeyError, ValueError) as error:
-        msg = (
-            f"existing assembly is incomplete, changed, or corrupt at {output}; "
-            "choose a fresh --output directory; "
-            "retained input need not be downloaded again"
-        )
-        raise ValueError(msg) from error
-    else:
-        return manifest
-
-
-def _assembly_cache(
-    output: Path, input_sha256: str, closure_bytes: int, *, project_root: Path
-) -> dict[str, object]:
-    """Validate cached input provenance and each independently hashed artifact."""
-    manifest = read_object(output / "assembly-manifest.json")
-    if (
-        manifest.get("input_sha256") != input_sha256
-        or manifest.get("assembly_source_sha256") != source_fingerprint(project_root)
-        or manifest.get("closure_bytes") != closure_bytes
-    ):
-        msg = "assembly inputs changed"
-        raise ValueError(msg)
-    for name, key in (
-        ("stock-root.tar", "stock_root_sha256"),
-        ("stock-share.tar", "stock_share_sha256"),
-        ("stock-manifest.json", "stock_manifest_sha256"),
-        ("share-manifest.json", "share_manifest_sha256"),
-    ):
-        if digest_file(output / name) != manifest[key]:
-            msg = f"cached artifact changed: {name}"
-            raise ValueError(msg)
-    return manifest
 
 
 class Assembler:
@@ -492,8 +446,7 @@ class Assembler:
         )
 
     def assemble(self) -> dict[str, object]:
-        """Export complete stock roots and SHARE, refusing mid-run input drift."""
-        initial_source = source_fingerprint(self.project_root)
+        """Export complete stock roots and SHARE into a fresh attempt."""
         if any(self.output.iterdir()):
             msg = "assembly output must be a fresh empty directory"
             raise ValueError(msg)
@@ -526,25 +479,17 @@ class Assembler:
             ]
         )
         result: dict[str, object] = {
-            "schema": 1,
+            "schema": 2,
             "disk_bytes": disk_size,
             "partitions": self.partitions,
             "squashfs": layers,
             "remaining_space_bound_bytes": remaining,
             "closure_bytes": self.closure_bytes,
             "stock_paths": len(manifest["entries"]),
-            "stock_root_sha256": digest_file(self.output / "stock-root.tar"),
-            "stock_share_sha256": digest_file(self.output / "stock-share.tar"),
-            "stock_manifest_sha256": digest_file(self.output / "stock-manifest.json"),
-            "share_manifest_sha256": digest_file(self.output / "share-manifest.json"),
-            "assembly_source_sha256": initial_source,
         }
         package_list = Path("/builder-packages.tsv")
         if package_list.is_file():
             shutil.copyfile(package_list, self.output / "builder-packages.tsv")
-        if source_fingerprint(self.project_root) != initial_source:
-            msg = "declared build inputs changed during assembly"
-            raise ValueError(msg)
         (self.output / "assembly-manifest.json").write_text(
             json.dumps(result, indent=2) + "\n", encoding="utf-8"
         )
@@ -573,6 +518,7 @@ def assemble_in_builder(  # noqa: PLR0913
     *,
     project_root: Path,
     docker: list[str],
+    profile: str = "batocera-v43.1-generic",
 ) -> dict[str, object]:
     """Check official bytes and run installed assembly without networking."""
     image = checked_local(image, project_root)
@@ -580,22 +526,27 @@ def assemble_in_builder(  # noqa: PLR0913
     if not image.is_file():
         msg = "verified compressed input is missing"
         raise ValueError(msg)
-    release = read_object(project_root / "build-assets/release.json")
+    selection = profile_selection(profile)
+    release = read_object(
+        project_root
+        / "build-assets"
+        / ("release.json" if selection.release == "43.1" else "release-v44-v3.json")
+    )
     md5, sha256 = hashlib.md5(usedforsecurity=False), hashlib.sha256()
     with image.open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
             md5.update(chunk)
             sha256.update(chunk)
-    if md5.hexdigest() != release["compressed_md5"]:
+    if md5.hexdigest() != release["compressed_md5"] or (
+        release.get("compressed_sha256") is not None
+        and sha256.hexdigest() != release["compressed_sha256"]
+    ):
         msg = "official compressed image checksum mismatch"
         raise ValueError(msg)
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
-        manifest = cached_assembly(
-            output, sha256.hexdigest(), closure_bytes, project_root=project_root
-        )
-        manifest["builder"] = builder
-        return manifest
+        msg = "assembly output must be a fresh empty directory"
+        raise ValueError(msg)
     # Docker configuration and validated mounts stay argv data without a shell.
     subprocess.run(  # noqa: S603
         [
@@ -614,6 +565,8 @@ def assemble_in_builder(  # noqa: PLR0913
             builder,
             "--project-root",
             "/project",
+            "--profile",
+            profile,
             "--inside",
             "--image",
             "/inputs/release.img.gz",
@@ -652,30 +605,39 @@ def extract_archive(archive: Path, root: Path) -> None:
     )
 
 
-# Independent archive inputs deliberately remain visible at their cache boundary.
-def package_inputs(  # noqa: PLR0913
-    stock_root: Path,
-    reference: Path,
-    bridge: Path,
-    runtime: Path,
-    seed: Path,
-    *,
-    project_root: Path,
-) -> dict[str, str]:
-    """Identify complete archive inputs and timestamp-independent staged code."""
-    runtime_manifest = Inventory(runtime).capture()
-    for entry in runtime_manifest["entries"].values():
-        entry.pop("mtime_ns", None)
-    return {
-        "stock_root_sha256": digest_file(stock_root),
-        "reference_sha256": digest_file(reference),
-        "bridge_sha256": digest_file(bridge),
-        "seed_sha256": digest_file(seed),
-        "runtime_sha256": hashlib.sha256(
-            json.dumps(runtime_manifest, sort_keys=True).encode()
-        ).hexdigest(),
-        "assembly_source_sha256": source_fingerprint(project_root),
-    }
+def compile_parent_pointer(destination: Path) -> None:
+    """Compile only the declared native44 addition in the networkless builder.
+
+    The staged source, public headers, notices and build instructions remain
+    beside the library. SDK/compiler versions describe this actual build, not
+    the unknown stock binary build identity.
+    """
+    # Parse the generated selection while packaging owns this staging tree.
+    # Immutable root-owned runtime admission applies after installation.
+    selection = ImageSelection.from_record(
+        read_object(destination / "image-selection.json")
+    )
+    library = destination / "native-parent-input"
+    if selection.display_backend != "stock-labwc":
+        if library.exists():
+            message = "Legacy runtime must not contain native parent-input additions"
+            raise ValueError(message)
+        return
+    for name in (
+        "parent-pointer.c",
+        "build.sh",
+        "NOTICE",
+        "BUILDING",
+        "COPYING.LGPL-2.1",
+        "COPYING.GPL-2.0",
+        "COPYING.wlroots",
+    ):
+        if not (library / name).is_file():
+            message = "Native parent-input source/license input missing: " + name
+            raise ValueError(message)
+    run(["/bin/sh", library / "build.sh", library / "parent-pointer.so"])
+    for name in ("parent-pointer.so", "build-info.txt"):
+        (library / name).chmod(0o644)
 
 
 # This is one atomic multi-artifact packaging operation with explicit ownership.
@@ -686,16 +648,11 @@ def package_root(  # noqa: PLR0913, PLR0917
     runtime: Path,
     seed: Path,
     output: Path,
-    *,
-    project_root: Path,
 ) -> dict[str, object]:
     """Package isolated additions without altering any stock metadata."""
     if any(output.iterdir()):
         msg = "packaging output must be fresh"
         raise ValueError(msg)
-    inputs = package_inputs(
-        stock_root, reference, bridge, runtime, seed, project_root=project_root
-    )
     reference_snapshot = read_snapshot(reference)
     # Stock archive, closure, unpacked root, final tar and subsequent Docker
     # import must fit without borrowing any unrelated build's storage.
@@ -709,7 +666,9 @@ def package_root(  # noqa: PLR0913, PLR0917
     root = output / "root"
     root.mkdir()
     extract_archive(stock_root, root)
-    Inventory.compare(reference_snapshot, Inventory(root).capture())
+    Inventory.compare_archive(
+        archive=stock_root, reference=reference_snapshot, root=root
+    )
     # Closure tar must contain only its isolated store paths. Even a harmless
     # archive entry for /usr would otherwise overwrite stock directory metadata.
     with tarfile.open(bridge, "r:*") as archive:
@@ -727,14 +686,16 @@ def package_root(  # noqa: PLR0913, PLR0917
             "-aHAX",
             "--numeric-ids",
             "--chown=0:0",
-            "--chmod=go-w",
+            "--chmod=a+rX,go-w",
             str(runtime) + "/",
             str(destination) + "/",
         ]
     )
+    compile_parent_pointer(destination)
     run(["setfacl", "--recursive", "--remove-all", "--remove-default", destination])
     shutil.copyfile(seed, destination / "stock-share.tar")
     (destination / "stock-share.tar").chmod(0o644)
+    compare_file(seed, destination / "stock-share.tar")
     # Creation of allowed children changes stock parent directory timestamps.
     # Restore them before both the complete comparison and final archive.
     for name, entry in reference_snapshot["entries"].items():
@@ -748,7 +709,9 @@ def package_root(  # noqa: PLR0913, PLR0917
                 ns=(mtime_ns, mtime_ns),
                 follow_symlinks=False,
             )
-    comparison = Inventory.compare(reference_snapshot, Inventory(root).capture())
+    comparison = Inventory.compare_archive(
+        archive=stock_root, reference=reference_snapshot, root=root
+    )
     result: dict[str, object] = dict(comparison)
     run(
         [
@@ -767,16 +730,6 @@ def package_root(  # noqa: PLR0913, PLR0917
             ".",
         ]
     )
-    if (
-        package_inputs(
-            stock_root, reference, bridge, runtime, seed, project_root=project_root
-        )
-        != inputs
-    ):
-        msg = "package inputs changed during assembly"
-        raise ValueError(msg)
-    result["final_root_sha256"] = digest_file(output / "final-root.tar")
-    result["inputs"] = inputs
     (output / "package-manifest.json").write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
     )
@@ -805,7 +758,6 @@ def package_command(
             args.runtime,
             args.seed,
             args.output,
-            project_root=project_root,
         )
     if not args.builder:
         parser.error("--builder is required")
@@ -814,24 +766,8 @@ def package_command(
     for name in ("stock_root", "reference", "bridge", "runtime", "seed"):
         setattr(args, name, checked_local(getattr(args, name), project_root))
     if any(output.iterdir()):
-        try:
-            expected = package_inputs(
-                args.stock_root,
-                args.reference,
-                args.bridge,
-                args.runtime,
-                args.seed,
-                project_root=project_root,
-            )
-            manifest = _package_cache(output, expected)
-        except (OSError, KeyError, ValueError) as error:
-            msg = (
-                f"existing packaging is incomplete, changed, or corrupt at {output}; "
-                "choose a fresh --output directory"
-            )
-            raise ValueError(msg) from error
-        else:
-            return manifest
+        msg = "packaging output must be fresh"
+        raise ValueError(msg)
     command = [
         *docker,
         "run",
@@ -852,18 +788,6 @@ def package_command(
         inner.extend(["--" + name.replace("_", "-"), target])
     run([*command, args.builder, *inner])
     return read_object(output / "package-manifest.json")
-
-
-def _package_cache(output: Path, expected: dict[str, str]) -> dict[str, object]:
-    """Check cache inputs and exact final-layer bytes without contacting Docker."""
-    manifest = read_object(output / "package-manifest.json")
-    if manifest.get("inputs") != expected:
-        msg = "package inputs changed"
-        raise ValueError(msg)
-    if digest_file(output / "final-root.tar") != manifest["final_root_sha256"]:
-        msg = "cached package changed"
-        raise ValueError(msg)
-    return manifest
 
 
 def clean_failed_assembly(output: Path) -> None:
@@ -903,11 +827,105 @@ def clean_failed_assembly(output: Path) -> None:
             shutil.rmtree(child)
 
 
+def retire_assembly_product(output: Path, name: str) -> None:
+    """Remove one host-authorized generated payload without touching siblings.
+
+    The host must prove generation ownership and non-use before invoking this
+    privileged fallback. Unknown names, symlink roots and symlink payloads
+    refuse deletion. Missing payloads are already retired.
+    """
+    generated = {
+        "stock-root.tar",
+        "stock-share.tar",
+        "final-root.tar",
+        "image-save.tar",
+        "filesystem-layer.tar",
+        "release.img",
+        "fat",
+        "root",
+        "batocera",
+        "rufomaculata",
+        "share-inventory-root",
+        "guestfs-cache",
+        "tmp",
+        "unpacked",
+        "bridge.tar",
+    }
+    if output.is_symlink() or not output.is_dir():
+        message = "retirement requires a real owned directory"
+        raise ValueError(message)
+    if name not in generated:
+        message = "refusing retirement of unrecognized payload"
+        raise ValueError(message)
+    payload = output / name
+    if payload.is_symlink():
+        message = "refusing retirement of symlink payload"
+        raise ValueError(message)
+    if not payload.exists():
+        return
+    if payload.is_file():
+        payload.unlink()
+    elif payload.is_dir():
+        shutil.rmtree(payload)
+    else:
+        message = "refusing retirement of nonregular payload"
+        raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class AssemblyInput:
+    """Isolated assembly values copied from the authoritative CLI parser."""
+
+    image: Path
+    output: Path
+    closure_bytes: int
+    input_sha256: str | None
+    profile: str
+
+
+def _assemble_inside(args: AssemblyInput, project_root: Path) -> dict[str, object]:
+    """Verify original compressed bytes and record isolated assembly metadata."""
+    if args.input_sha256:
+        digest = hashlib.sha256()
+        with args.image.open("rb") as stream:
+            for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != args.input_sha256:
+            msg = "verified input changed before isolated assembly"
+            raise ValueError(msg)
+    result = Assembler(
+        image=args.image,
+        output=args.output,
+        closure_bytes=args.closure_bytes,
+        project_root=project_root,
+    ).assemble()
+    if args.input_sha256:
+        selection = profile_selection(args.profile)
+        release = read_object(
+            project_root
+            / "build-assets"
+            / ("release.json" if selection.release == "43.1" else "release-v44-v3.json")
+        )
+        result.update(
+            input_sha256=args.input_sha256,
+            input_md5=release["compressed_md5"],
+            release=release["release"],
+            upstream_revision=release["upstream_revision"],
+            cpu_variant=selection.cpu_variant,
+            display_backend=selection.display_backend,
+        )
+        (args.output / "assembly-manifest.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8"
+        )
+    return result
+
+
 def main() -> None:
     """Parse explicit build roots and invoke installed assembly commands."""
     root_parser = argparse.ArgumentParser(add_help=False)
     root_parser.add_argument("--project-root", type=Path, default=Path.cwd())
     root_parser.add_argument("--docker", default=os.environ.get("DOCKER", "docker"))
+    root_parser.add_argument("--profile", default="batocera-v43.1-generic")
     root_args, remaining = root_parser.parse_known_args()
     parser = argparse.ArgumentParser(description=__doc__, parents=[root_parser])
     docker = shlex.split(root_args.docker)
@@ -916,6 +934,16 @@ def main() -> None:
     project_root = root_args.project_root.resolve()
     # Docker selection belongs to host entry points. Builder execution never
     # imports host orchestration or its optional parser dependencies.
+    if remaining and remaining[0] == "retire":
+        retirement = argparse.ArgumentParser(
+            description=retire_assembly_product.__doc__
+        )
+        retirement.add_argument("--output", type=Path, required=True)
+        retirement.add_argument("--name", required=True)
+        retirement.add_argument("--inside", action="store_true", required=True)
+        retirement_args = retirement.parse_args(remaining[1:])
+        retire_assembly_product(retirement_args.output, retirement_args.name)
+        return
     if remaining and remaining[0] == "cleanup":
         cleanup = argparse.ArgumentParser(description=clean_failed_assembly.__doc__)
         cleanup.add_argument("--output", type=Path, required=True)
@@ -944,23 +972,16 @@ def main() -> None:
     if args.closure_bytes < 0:
         parser.error("closure size must not be negative")
     if args.inside:
-        if args.input_sha256 and digest_file(args.image) != args.input_sha256:
-            msg = "verified input changed before isolated assembly"
-            raise ValueError(msg)
-        result = Assembler(
-            args.image, args.output, args.closure_bytes, project_root=project_root
-        ).assemble()
-        if args.input_sha256:
-            release = read_object(project_root / "build-assets/release.json")
-            result.update(
+        result = _assemble_inside(
+            AssemblyInput(
+                image=args.image,
+                output=args.output,
+                closure_bytes=args.closure_bytes,
                 input_sha256=args.input_sha256,
-                input_md5=release["compressed_md5"],
-                release=release["release"],
-                upstream_revision=release["upstream_revision"],
-            )
-            (Path(args.output) / "assembly-manifest.json").write_text(
-                json.dumps(result, indent=2) + "\n", encoding="utf-8"
-            )
+                profile=args.profile,
+            ),
+            project_root,
+        )
     else:
         if not args.builder:
             parser.error("--builder is required for isolated processing")
@@ -971,6 +992,7 @@ def main() -> None:
             args.closure_bytes,
             project_root=project_root,
             docker=docker,
+            profile=args.profile,
         )
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
 

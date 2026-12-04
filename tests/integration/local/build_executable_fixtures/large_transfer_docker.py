@@ -2,7 +2,6 @@
 """Save a large source and verify the exact compressed load stream."""
 
 import gzip
-import hashlib
 import io
 import json
 import os
@@ -25,17 +24,14 @@ def main() -> None:
         gzip.GzipFile(fileobj=io.BytesIO(encoded)) as actual,
         source_path.open("rb") as expected,
     ):
-        digest = hashlib.sha256()
         while block := expected.read(1048576):
             assert actual.read(len(block)) == block
-            digest.update(block)
         assert actual.read(1) == b""
     Path(os.environ["BUILD_FIXTURE_ARCHIVE_RECEIPT"]).write_text(
         json.dumps(
             {
-                "raw_sha256": digest.hexdigest(),
+                "raw_bytes": source_path.stat().st_size,
                 "encoded_bytes": len(encoded),
-                "encoded_sha256": hashlib.sha256(encoded).hexdigest(),
             }
         ),
         encoding="utf-8",

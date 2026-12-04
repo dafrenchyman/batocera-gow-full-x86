@@ -66,9 +66,8 @@ def main() -> None:
     Path(os.environ["BUILD_FIXTURE_ARCHIVE_RECEIPT"]).write_text(
         json.dumps(
             {
-                "encoded_sha256": hashlib.sha256(encoded).hexdigest(),
                 "encoded_bytes": len(encoded),
-                "raw_sha256": hashlib.sha256(raw).hexdigest(),
+                "raw_bytes": len(raw),
             }
         ),
         encoding="utf-8",

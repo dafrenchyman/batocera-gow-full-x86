@@ -4,7 +4,7 @@ Apply this profile to Python source, tests, stubs, and tooling configuration tog
 
 ## Environment and dependency ownership
 
-Batocera leads interpreter compatibility. Host project environments use Python 3.12.x; the user's reported Nix-provided 3.12.12 is allowed. Disposable stock execution confirmed Python 3.12.8 and successful Pillow 11.0.0, evdev and pyudev 0.24.3 imports. The root `.python-version` and builder project interpreter select 3.12.8. This import evidence does not qualify the moved staged runtime or a new final image. Review the boundary on Batocera upgrades and verify native dependencies in the actual target.
+Batocera leads final-image interpreter compatibility. Supported image selections use stock Python3.12 for generic43.1 and3.14.5 for44-v3. Host development and tests outside Docker use the user's Nix-provided Python3.14; root `.python-version` selects3.14.0. Shared source, Ruff and type-check targets remain compatible with3.12 for the retained43.1 path. The builder project interpreter stays3.12.8. Production import/resource and state evidence must come from each actual selected stock interpreter, not the host or another release's results.
 
 uv owns project environments, dependencies and `uv.lock`, not OS Python. On NixOS, supply the Nix-provided interpreter explicitly through `UV_PYTHON` and disable managed downloads with `UV_PYTHON_DOWNLOADS=never`; do not assume generic downloaded interpreters run there. The builder provisions its project environment before networkless assembly and leaves Debian's OS interpreter intact. Leave stock Python untouched, and never copy host virtualenvs or native extensions into Batocera.
 
@@ -21,6 +21,66 @@ Root [project configuration](../../pyproject.toml) declares the installed `src/b
 - Keep application validation separate from assertions. Assertions may be disabled by the interpreter and are not a reliable input contract.
 - Avoid mutable default arguments and hidden shared state. Make mutation visible in the API, especially when a caller supplies a collection.
 - Prefer cohesive classes for stateful domain concepts and orchestration. Use functions for pure stateless helpers.
+
+### Keyword arguments at call sites
+
+When a function, method or constructor call supplies more than two arguments, pass every argument by keyword, including the first two. Count positional and keyword arguments together; exclude the implicit `self` or `cls` receiver. Use the declared parameter names, not the names of the variables holding the values.
+
+Avoid:
+
+```python
+result = some_method(
+    input_1,
+    input_2,
+    input_3,
+    input_4,
+)
+```
+
+Prefer:
+
+```python
+result = some_method(
+    image_name=input_1,
+    location=input_2,
+    md5_hash=input_3,
+    filename=input_4,
+)
+```
+
+Keep positional arguments only where the API requires them, such as positional-only parameters or variadic `*args`. Name every remaining argument that accepts a keyword. Preserve unpacking when forwarding an existing argument collection; do not build a dictionary or tuple merely to bypass this rule.
+
+### Typed command-line arguments
+
+Every `argparse` CLI must define a dedicated `argparse.Namespace` subclass with annotations for the parsed attributes. Instantiate it before parsing and pass it through `namespace=` so downstream code receives typed values instead of `Any`.
+
+```python
+import argparse
+from pathlib import Path
+
+
+class Arguments(argparse.Namespace):
+    project_root: Path
+    authorized_target: str | None
+    authorize_native: bool
+
+
+def parse_arguments(argv: list[str] | None = None) -> Arguments:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project-root", type=Path, default=Path.cwd())
+    parser.add_argument("--authorized-target", default=None)
+    parser.add_argument("--authorize-native", action="store_true")
+
+    args = Arguments()
+    _ = parser.parse_args(args=argv, namespace=args)
+    return args
+```
+
+Match annotations to each argument's `dest`, conversion, action, cardinality and default. Include `None` when omission produces `None`. An annotation does not initialize, convert or validate a value; the parser still owns those behaviors, help text and usage errors.
+
+Ensure every declared attribute exists on each successful parse path. For subcommands or `argparse.SUPPRESS`, provide appropriate parser defaults or explicitly check attribute presence before access; an optional annotation alone does not make a missing attribute safe.
+
+Keep namespaces at the CLI boundary and pass typed values into application APIs. Fix namespace declarations rather than adding per-access casts or suppressing `Any` diagnostics. Do not add Pydantic or another runtime-validation dependency solely to type parsed arguments.
 
 ## Modules and packages
 

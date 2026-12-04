@@ -23,6 +23,8 @@ def main() -> int:  # noqa: C901, PLR0912, PLR0915
         elif filters:
             if filters != [expected]:
                 status = 1
+            elif model["absence_ready"] and model["fault"] == "lease-still-present":
+                output = expected + "\n"
             elif model["absence_ready"] and model["fault"].startswith("query-"):
                 model["unknown"] = True
                 fault = model["fault"]
@@ -42,6 +44,7 @@ def main() -> int:  # noqa: C901, PLR0912, PLR0915
                 output = expected + "\n" if expected in containers else ""
         else:
             output = "".join(identifier + "\n" for identifier in containers)
+            output += model["wolf"]["Id"] + "\n"
     elif action == "inspect":
         if (
             model["race"] == "snapshot"
@@ -54,8 +57,9 @@ def main() -> int:  # noqa: C901, PLR0912, PLR0915
             if fault != "still-present":
                 containers.pop(missing)
             model["absence_ready"] = True
+            observed = {**containers, model["wolf"]["Id"]: model["wolf"]}
             rows = [
-                containers[identifier] for identifier in args if identifier != missing
+                observed[identifier] for identifier in args if identifier != missing
             ]
             if fault == "duplicate-row":
                 rows.append(rows[0])
@@ -114,10 +118,42 @@ def main() -> int:  # noqa: C901, PLR0912, PLR0915
             else:
                 observed["Mounts"][0]["Source"] = "/foreign/home"
             output = json.dumps([observed])
-        elif any(identifier not in containers for identifier in args):
+        elif any(
+            identifier not in containers and identifier != model["wolf"]["Id"]
+            for identifier in args
+        ):
             status = 1
+            if model["race"] == "completed-lease" and args == [expected]:
+                output = "[]\n"
+                error = "Error: No such object: " + expected + "\n"
+                model["absence_ready"] = True
+                if model["fault"] == "lease-daemon-error":
+                    error = "daemon authorization failed\n"
+                elif model["fault"] == "lease-foreign-id":
+                    error = "Error: No such object: " + "f" * 64 + "\n"
+                elif model["fault"] == "lease-extra-error":
+                    error += "unknown daemon failure\n"
+                elif model["fault"] == "lease-exit-two":
+                    status = 2
+                elif model["fault"] == "lease-malformed-output":
+                    output = "{}"
         else:
-            output = json.dumps([containers[identifier] for identifier in args])
+            observed = {**containers, model["wolf"]["Id"]: model["wolf"]}
+            output = json.dumps([observed[identifier] for identifier in args])
+    elif action == "exec":
+        if args == [
+            model["wolf"]["Id"],
+            "timeout",
+            "5",
+            "pactl",
+            "--server=unix:/tmp/sockets/pulse-socket",
+            "list",
+            "short",
+            args[-1],
+        ] and args[-1] in ("sinks", "sources"):
+            output = "1\towned-fixture-audio\n"
+        else:
+            status = 2
     elif action in ("stop", "rm"):
         identifier = args[-1]
         model["effects"].append({"operation": action, "id": identifier})

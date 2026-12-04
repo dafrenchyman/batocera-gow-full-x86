@@ -38,13 +38,11 @@ def test_load_stream_keeps_layer_bytes_and_digest(tmp_path: Path) -> None:
         with config_stream:
             config_bytes = config_stream.read()
         config = json.loads(config_bytes)
-        assert image == "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+        assert image.image_id == "sha256:" + hashlib.sha256(config_bytes).hexdigest()
         assert config["rootfs"]["diff_ids"] == [
             "sha256:" + hashlib.sha256(layer.read_bytes()).hexdigest()
         ]
-        assert (
-            config["config"]["Entrypoint"][1] == "/opt/gow-full-x86/input_transport.py"
-        )
+        assert config["config"]["Entrypoint"][1] == "/opt/gow-full-x86/startup.py"
         assert config["config"]["Labels"] == {"identity": "fixture"}
 
 

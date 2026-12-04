@@ -57,10 +57,37 @@ def _userdata(stack: ExitStack, home: Path, uid: int, gid: int) -> int:
     return current
 
 
-def _publish(
-    current: int, expected: bytes, uid: int, gid: int, override_name: str
+def publish_absent_config(  # noqa: PLR0913 - publication bytes, pinned directory and ownership/mode are separate immutable inputs.
+    current: int,
+    expected: bytes,
+    uid: int,
+    gid: int,
+    override_name: str,
+    *,
+    mode: int = 0o644,
 ) -> str:
-    """Publish complete bytes exclusively; unwind each successfully owned resource."""
+    """Publish complete bytes exclusively through a pinned owned directory.
+
+    Args:
+        current: Borrowed no-follow directory FD for the admitted destination.
+        expected: Complete trusted configuration bytes.
+        uid: Application owner of the new file.
+        gid: Application group of the new file.
+        override_name: One basename within the supplied directory.
+        mode: Exact mode of newly published project configuration or hook.
+
+    Returns:
+        Installed or preserved-concurrent-destination. Existing files are never
+        opened for writing or replaced.
+
+    Raises:
+        ValueError: If the destination is not a basename.
+        RuntimeError: If the private staging directory is substituted.
+        OSError: If staging or exclusive publication fails.
+    """
+    if not override_name or "/" in override_name or "\x00" in override_name:
+        message = "Configuration destination must be a basename"
+        raise ValueError(message)
     # The app can rename entries in its parent. Pin a root-only staging
     # directory so it cannot substitute the source between write/chown and link.
     with ExitStack() as stack:
@@ -92,7 +119,7 @@ def _publish(
             stream.flush()
             os.fsync(descriptor)
         os.fchown(descriptor, uid, gid)
-        os.fchmod(descriptor, 0o644)
+        os.fchmod(descriptor, mode)
         try:
             os.link(
                 "override",
@@ -130,9 +157,13 @@ def _read_catalog(directory: int, name: str) -> bytes:
 
 
 def _catalog_conflict(
-    directory: int, system_name: str, override_name: str
+    directory: int, system_name: str, override_name: str, *, reference: bytes
 ) -> str | None:
-    """Return a preservation disposition for unreadable or overlapping catalogs."""
+    """Preserve overlapping commands and any emulator list replaced by our asset."""
+    replaces_emulators = any(
+        system.findtext("name") == system_name and system.find("emulators") is not None
+        for system in ET.fromstring(reference).findall("system")  # noqa: S314 - Packaged asset.
+    )
     for name in os.listdir(directory):
         if name == override_name or not (
             name in ("es_systems.cfg", "es_systems_custom.cfg")
@@ -149,6 +180,7 @@ def _catalog_conflict(
             if system.findtext("name") == system_name and (
                 system.find("command") is not None
                 or any("command" in element.attrib for element in system.iter())
+                or (replaces_emulators and system.find("emulators") is not None)
             ):
                 return f"preserved-conflicting-{system_name}-command"
     return None
@@ -217,13 +249,21 @@ def install_override(  # noqa: PLR0913 - App identity and catalog scope stay exp
             return "preserved-modified-destination"
         if existing is not None and existing != expected:
             return "preserved-modified-destination"
-        conflict = _catalog_conflict(current, system_name, override_name)
+        conflict = _catalog_conflict(
+            current, system_name, override_name, reference=expected
+        )
         if conflict is not None:
             return conflict
         if existing is not None:
             return "already-installed"
         # ES merges catalogs at startup. Install-if-missing is not migration.
-        return _publish(current, expected, uid, gid, override_name)
+        return publish_absent_config(
+            current=current,
+            expected=expected,
+            uid=uid,
+            gid=gid,
+            override_name=override_name,
+        )
 
 
 def validate_override(installed: Path, asset: Path, *, system_name: str) -> bytes:
@@ -251,7 +291,10 @@ def validate_override(installed: Path, asset: Path, *, system_name: str) -> byte
         expected = asset.read_bytes()
         if (
             _read_catalog(descriptor, installed.name) != expected
-            or _catalog_conflict(descriptor, system_name, installed.name) is not None
+            or _catalog_conflict(
+                descriptor, system_name, installed.name, reference=expected
+            )
+            is not None
         ):
             message = (
                 f"Expected installed {system_name} command is missing, "

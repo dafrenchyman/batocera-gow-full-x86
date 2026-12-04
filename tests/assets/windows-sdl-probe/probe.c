@@ -1,5 +1,6 @@
 #include <SDL.h>
 #include <SDL_config.h>
+#include <windows.h>
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -19,6 +20,8 @@
 #define SAMPLE_INTERVAL_MS 10
 #define DEFAULT_DURATION_MS 15000
 #define MAX_DURATION_MS 120000
+#define MAX_WINDOWS_MESSAGES_PER_SAMPLE 256
+#define MAX_WINDOWS_PUMP_MS 2
 
 struct Options {
     int duration_ms;
@@ -56,6 +59,8 @@ struct Probe {
     Uint64 raw_axis_transitions;
     Uint64 mapped_axis_transitions;
     SDL_bool output_failed;
+    Uint64 windows_messages;
+    Uint64 rawinput_messages;
     SDL_bool owns_virtual;
     SDL_JoystickID virtual_instance_id;
 };
@@ -192,7 +197,8 @@ static void emit_runtime(struct Probe *probe, const struct Options *options)
         "SDL_JOYSTICK_HIDAPI",
         "SDL_JOYSTICK_RAWINPUT",
         "SDL_JOYSTICK_WGI",
-        "SDL_JOYSTICK_DIRECTINPUT",
+        SDL_HINT_DIRECTINPUT_ENABLED,
+        SDL_HINT_JOYSTICK_THREAD,
     };
     SDL_version version;
     size_t index;
@@ -207,7 +213,9 @@ static void emit_runtime(struct Probe *probe, const struct Options *options)
            (unsigned int)version.patch);
     fputs(",\"source_revision\":", stdout);
     json_string(SDL_SOURCE_REVISION);
-    printf(",\"duration_ms\":%d,\"sample_interval_ms\":%d,\"compiled_backends\":{",
+    printf(",\"duration_ms\":%d,\"sample_interval_ms\":%d,"
+           "\"windows_message_pump\":\"PeekMessage-DispatchMessage\","
+           "\"compiled_backends\":{",
            options->duration_ms, SAMPLE_INTERVAL_MS);
     for (index = 0; index < SDL_arraysize(backends); ++index) {
         if (index != 0) {
@@ -429,7 +437,8 @@ static void sample_device(struct Probe *probe, struct Device *device)
     }
     ++device->state_records;
     printf("{\"schema\":1,\"event\":\"state\",\"instance_id\":%" PRId32
-           ",\"raw_buttons\":", (int32_t)device->instance_id);
+           ",\"ticks_ms\":%" PRIu64 ",\"raw_buttons\":",
+           (int32_t)device->instance_id, (uint64_t)SDL_GetTicks64());
     print_buttons(device->state.raw_buttons, device->button_count);
     fputs(",\"raw_axes\":", stdout);
     print_axes(device->state.raw_axes, device->axis_count);
@@ -444,8 +453,24 @@ static void sample_device(struct Probe *probe, struct Device *device)
     end_record(probe);
 }
 
-static void pump_joysticks(void)
+static void pump_joysticks(struct Probe *probe)
 {
+    MSG message;
+    Uint64 started = SDL_GetTicks64();
+    int count;
+
+    /* SDL's Win32 pump belongs to VIDEO, which this windowless observer omits.
+       RawInput still uses SDL's message-only HWND on this thread by default. */
+    for (count = 0; count < MAX_WINDOWS_MESSAGES_PER_SAMPLE &&
+                    SDL_GetTicks64() - started < MAX_WINDOWS_PUMP_MS &&
+                    PeekMessage(&message, NULL, 0, 0, PM_REMOVE); ++count) {
+        ++probe->windows_messages;
+        if (message.message == WM_INPUT) {
+            ++probe->rawinput_messages;
+        }
+        TranslateMessage(&message);
+        DispatchMessage(&message);
+    }
     SDL_PumpEvents();
     SDL_JoystickUpdate();
     /* State is sampled directly; hotplug is reconciled by instance ID. */
@@ -519,7 +544,7 @@ static int observe(struct Probe *probe, int duration_ms)
         Uint64 next_sample;
         int slot;
 
-        pump_joysticks();
+        pump_joysticks(probe);
         if (discover_devices(probe) < 0) {
             return 1;
         }
@@ -664,7 +689,7 @@ static int self_test(struct Probe *probe)
             }
         }
         SDL_Delay(SAMPLE_INTERVAL_MS);
-        pump_joysticks();
+        pump_joysticks(probe);
         sample_device(probe, device);
         if (verify_self_test_state(probe, device, phase) < 0) {
             result = 1;
@@ -724,10 +749,13 @@ static void emit_summary(struct Probe *probe)
            ",\"raw_button_transitions\":%" PRIu64
            ",\"mapped_button_transitions\":%" PRIu64
            ",\"raw_axis_transitions\":%" PRIu64
-           ",\"mapped_axis_transitions\":%" PRIu64 "}",
+           ",\"mapped_axis_transitions\":%" PRIu64
+           ",\"windows_messages\":%" PRIu64
+           ",\"rawinput_messages\":%" PRIu64 "}",
            (uint64_t)probe->devices_seen, (uint64_t)probe->recognized_devices_seen,
            (uint64_t)probe->raw_button_transitions, (uint64_t)probe->mapped_button_transitions,
-           (uint64_t)probe->raw_axis_transitions, (uint64_t)probe->mapped_axis_transitions);
+           (uint64_t)probe->raw_axis_transitions, (uint64_t)probe->mapped_axis_transitions,
+           (uint64_t)probe->windows_messages, (uint64_t)probe->rawinput_messages);
     end_record(probe);
 }
 

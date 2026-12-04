@@ -10,6 +10,7 @@ from typing import ClassVar
 import pytest
 
 from batocera_gow.runtime import input_transport as broker
+from batocera_gow.runtime import legacy_input as supervision
 from batocera_gow.runtime import udev_input as udev
 
 
@@ -63,6 +64,14 @@ class TestClassificationBoundary:
         assert udev.input_properties(
             "ID_INPUT=1\nID_INPUT_JOYSTICK=1\n", "ID_INPUT_JOYSTICK"
         ) == {"ID_INPUT": "1", "ID_INPUT_JOYSTICK": "1"}
+
+    def test_stock_pointer_class_does_not_invent_keyboard_delivery(self) -> None:
+        """Metadata truth is separate from actual compositor delivery proof."""
+        assert udev.input_properties(
+            "ID_INPUT=1\nID_INPUT_MOUSE=1\n", "ID_INPUT_MOUSE"
+        ) == {"ID_INPUT": "1", "ID_INPUT_MOUSE": "1"}
+        with pytest.raises(RuntimeError):
+            udev.input_properties("ID_INPUT=1\nID_INPUT_KEY=1\n", "ID_INPUT_MOUSE")
 
     @pytest.mark.parametrize(
         "output",
@@ -214,8 +223,9 @@ class FailingPublisher(udev.UdevPublisher):
         self.advertised: bool = True
         self.message: str = message
 
-    def notify(self, action: str) -> None:
+    def notify(self, action: str, *, timeout: float = 5.0) -> None:
         """Fail the external sender boundary after the owned record is revoked."""
+        del timeout
         assert action == "remove"
         raise RuntimeError(self.message)
 
@@ -249,7 +259,7 @@ def test_notification_failure_does_not_abandon_other_owned_resources(
             cleanup.callback(close_source_after_failure, source)
             source.creator = os.open(os.devnull, os.O_RDONLY)
             descriptors.extend((source.reader, source.creator))
-        supervisor = broker.Broker(
+        supervisor = supervision.Broker(
             [],
             (os.getuid(), os.getgid()),
             broker.start_process,

@@ -10,24 +10,26 @@ import sys
 import tomllib
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from typing import Protocol
 
 from batocera_gow.host.common import ProjectPaths
+from batocera_gow.host.output_retention import evidence_directory
 from batocera_gow.host.publish import (
     CommandRunner,
     DeliveryError,
     SystemRunner,
     atomic_json,
     read_json,
+    selected_output,
 )
 from batocera_gow.host.registration import (
     RegistrationError,
     transform_config,
     without_experiment,
 )
-from batocera_gow.host.remote_payload.activation import source_hash
 from batocera_gow.host.remote_payload.contracts import (
     NATIVE_HOME,
     PROFILE,
@@ -44,9 +46,12 @@ from batocera_gow.host.remote_payload.json_data import (
     text,
 )
 from batocera_gow.host.remote_payload.privacy import sanitize
+from batocera_gow.host.remote_payload.publication import validate_receipt
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.host.ssh_config import SettingsError, SSHConfig
+from batocera_gow.provenance import BUILD_MANIFEST_SCHEMA
 from batocera_gow.runtime.mounted_media import ContentRoots
+from batocera_gow.runtime.selection import ImageSelection
 
 
 class Transport(Protocol):
@@ -73,6 +78,7 @@ def payload_archive() -> bytes:
             "activity.py",
             "contracts.py",
             "json_data.py",
+            "publication.py",
             "privacy.py",
             "operations.py",
         ):
@@ -80,6 +86,11 @@ def payload_archive() -> bytes:
                 "batocera_gow/host/remote_payload/" + name,
                 source.joinpath(name).read_bytes(),
             )
+        archive.writestr("batocera_gow/runtime/__init__.py", "")
+        archive.writestr(
+            "batocera_gow/runtime/selection.py",
+            files("batocera_gow.runtime").joinpath("selection.py").read_bytes(),
+        )
         archive.writestr("__main__.py", source.joinpath("launcher.py").read_bytes())
     return buffer.getvalue()
 
@@ -151,22 +162,21 @@ def build_artifact(output: Path) -> dict[str, Json]:
     value = read_json(output / "build-manifest.json")
     revision = text(value.get("adapter_revision", ""))
     source_kind = value.get("source_kind", "git")
-    if source_kind == "worktree":
-        digest = text(value.get("source_sha256", ""))
-        source_valid = (
-            bool(re.fullmatch("[0-9a-f]{64}", digest))
-            and revision == "worktree-sha256:" + digest
-        )
-        expected_tag = "worktree-" + digest
-    else:
-        source_valid = source_kind == "git" and bool(
-            re.fullmatch("[0-9a-f]{40}", revision)
-        )
-        expected_tag = "sha-" + revision
+    try:
+        selection = ImageSelection.from_record(value)
+    except ValueError as error:
+        message = "a verified experimental build manifest is required"
+        raise DeliveryError(message) from error
+    source_valid = (source_kind == "worktree" and revision == "worktree") or (
+        source_kind == "git" and bool(re.fullmatch("[0-9a-f]{40}", revision))
+    )
+    build_id = text(value.get("build_id", ""))
+    source_valid = source_valid and bool(re.fullmatch("[0-9a-f]{32}", build_id))
+    expected_tag = selection.immutable_tag(build_id) if source_valid else ""
     if (
-        value.get("status") != "success"
+        value.get("schema") != BUILD_MANIFEST_SCHEMA
+        or value.get("status") != "success"
         or value.get("inventory_verified") is not True
-        or value.get("release") != "43.1"
         or not source_valid
         or not re.fullmatch("sha256:[0-9a-f]{64}", text(value.get("image_id", "")))
         or value.get("local_image") != "batocera-gow-full-experiment:" + expected_tag
@@ -178,20 +188,41 @@ def build_artifact(output: Path) -> dict[str, Json]:
     return value
 
 
-def publication(output: Path) -> dict[str, Json]:
-    """Require complete immutable/latest publication evidence."""
-    value = read_json(output / "publication-manifest.json")
-    sha, digest = text(value.get("adapter_revision", "")), text(value.get("digest", ""))
-    if (
-        value.get("status") != "success"
-        or not re.fullmatch("[0-9a-f]{40}", sha)
-        or not re.fullmatch("sha256:[0-9a-f]{64}", digest)
-        or value.get("sha_reference") != f"{REPOSITORY}:sha-{sha}"
-        or value.get("latest_reference") != f"{REPOSITORY}:latest"
-    ):
-        message = "a verified complete publication manifest is required"
+def publication(output: Path, *, project_root: Path) -> dict[str, Json]:
+    """Require complete committed publication bound to the selected exact build."""
+    try:
+        build = build_artifact(output)
+        evidence = evidence_directory(project_root, output / "build-manifest.json")
+        value = validate_receipt(
+            read_json(evidence / "publication-manifest.json"), committed_only=True
+        )
+        expected = {
+            **ImageSelection.from_record(build).record(),
+            "adapter_revision": build["adapter_revision"],
+            "source_kind": build["source_kind"],
+            "build_id": build["build_id"],
+            "image_id": build["image_id"],
+            "input_sha256": build["input_sha256"],
+            "input_md5": build["input_md5"],
+        }
+    except (KeyError, TypeError, ValueError) as error:
+        message = (
+            "a verified complete publication manifest matching selected build "
+            "is required"
+        )
+        raise DeliveryError(message) from error
+    if any(value.get(key) != item for key, item in expected.items()):
+        message = "Publication disagrees with selected exact build"
         raise DeliveryError(message)
     return value
+
+
+@dataclass(frozen=True)
+class DeliverySelection:
+    """Select delivery authority and optional exact retained build evidence."""
+
+    local: bool = False
+    build_manifest: Path | None = None
 
 
 class Remote:
@@ -204,9 +235,10 @@ class Remote:
         runner: CommandRunner,
         content_roots: ContentRoots,
         *,
-        local: bool = False,
+        selection: DeliverySelection | None = None,
     ) -> None:
         """Borrow invocation collaborators without constructing hidden defaults."""
+        selection = selection or DeliverySelection()
         self.transport: Transport
         self.paths: ProjectPaths
         self.run: CommandRunner
@@ -217,8 +249,8 @@ class Remote:
             runner,
             content_roots,
         )
-        self.output: Path = paths.root / "output/gow-full-x86"
-        self.local: bool = local
+        self.output: Path = selected_output(paths, selection.build_manifest)
+        self.local: bool = selection.local
 
     def build_artifact(self) -> dict[str, Json]:
         """Read this invocation's configured local build artifact."""
@@ -234,18 +266,24 @@ class Remote:
 
     def publication(self) -> dict[str, Json]:
         """Read this invocation's configured publication artifact."""
-        return publication(self.output)
+        return publication(self.output, project_root=self.paths.root)
 
     def request(self, action: str, **fields: Json) -> dict[str, Json]:
         """Send selected immutable identity and already validated content roots."""
+        artifact = self.build_artifact() if self.local else self.publication()
+        fields.update(ImageSelection.from_record(artifact).record())
+        fields["adapter_revision"] = artifact["adapter_revision"]
+        fields["build_id"] = artifact["build_id"]
+        if not self.local:
+            fields["publication"] = artifact
         if self.local:
-            fields.update(
-                local=True, adapter_revision=self.build_artifact()["adapter_revision"]
-            )
+            fields["local"] = True
         return self.transport(
             {
                 "action": action,
-                "image": self.image(),
+                "image": text(artifact["image_id"])
+                if self.local
+                else f"{REPOSITORY}@{artifact['digest']}",
                 "roms_root": self.content_roots.roms,
                 "bios_root": self.content_roots.bios,
                 **fields,
@@ -289,19 +327,10 @@ class Remote:
                 ]
             ).stdout.strip()
         )
-        references: dict[str, Json] = (
-            {}
-            if self.local
-            else {
-                "sha_reference": artifact["sha_reference"],
-                "latest_reference": artifact["latest_reference"],
-            }
-        )
         result = self.request(
             "prepare",
             image_id=artifact["image_id"],
             required_bytes=2 * size + 1024**3,
-            **references,
         )
         self.confirm_ui(text(result["ui_revision"]))
         atomic_json(self.paths, self.output / "remote-preparation.json", result)
@@ -319,12 +348,12 @@ class Remote:
             image,
             mounts=self.content_roots.wolf_mounts(),
             owned=prepared["owned"] is True,
-            expected_hash=source_hash(before),
+            expected_config=before,
         )
         result = self.request(
             "activate",
             config=transformed,
-            expected_hash=source_hash(before),
+            expected_config=before,
             ui_revision=prepared["ui_revision"],
         )
         if tomllib.loads(text(result["config"])) != tomllib.loads(transformed):
@@ -394,7 +423,9 @@ class Remote:
         sys.stdout.write(json.dumps(result, indent=2) + "\n")
 
 
-def _configured_remote(settings: HostSettings, root: Path, *, local: bool) -> Remote:
+def _configured_remote(
+    settings: HostSettings, root: Path, *, local: bool, build_manifest: Path | None
+) -> Remote:
     """Assemble only remote operations, refusing missing explicit deployment roots."""
     deployment = settings.get("BATOCERA_GOW_DEPLOYMENT_ROOT")
     if not deployment:
@@ -403,12 +434,39 @@ def _configured_remote(settings: HostSettings, root: Path, *, local: bool) -> Re
     paths = ProjectPaths(root, deployment_root=deployment)
     runner = SystemRunner(paths, settings.values)
     return Remote(
-        SSHTransport(settings.ssh(), paths, deployment, runner),
-        paths,
-        runner,
-        ContentRoots.from_environment(settings.values),
-        local=local,
+        transport=SSHTransport(
+            config=settings.ssh(),
+            paths=paths,
+            deployment_root=deployment,
+            runner=runner,
+        ),
+        paths=paths,
+        runner=runner,
+        content_roots=ContentRoots.from_environment(settings.values),
+        selection=DeliverySelection(local=local, build_manifest=build_manifest),
     )
+
+
+class Arguments(argparse.Namespace):
+    """Typed remote command inputs, including explicit retained evidence."""
+
+    prepare: bool = False
+    register: bool = False
+    inspect_session: bool = False
+    collect_logs: bool = False
+    local: bool = False
+    dry_run: bool = False
+    env_file: Path | None = None
+    project_root: Path
+    deployment_root: str | None = None
+    ssh_target: str | None = None
+    ssh_identity_file: str | None = None
+    build_manifest: Path | None = None
+
+    def __init__(self) -> None:
+        """Initialize the invocation-relative root without import-time I/O."""
+        super().__init__()
+        self.project_root = Path.cwd()
 
 
 def main() -> int:
@@ -429,10 +487,16 @@ def main() -> int:
     )
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--project-root", type=Path, default=Path.cwd())
+    parser.add_argument(
+        "--build-manifest",
+        type=Path,
+        help="Select exact retained build and its matching publication evidence.",
+    )
     parser.add_argument("--deployment-root")
     parser.add_argument("--ssh-target")
     parser.add_argument("--ssh-identity-file")
-    args = parser.parse_args()
+    args = Arguments()
+    _ = parser.parse_args(namespace=args)
     overrides = {
         key: value
         for key, value in {
@@ -447,16 +511,21 @@ def main() -> int:
         paths = ProjectPaths(args.project_root)
         # Local planning reads only public artifacts; it never resolves SSH or media.
         if args.dry_run:
-            output = paths.root / "output/gow-full-x86"
+            output = selected_output(paths, args.build_manifest)
             if args.local:
                 build_artifact(output)
             else:
-                publication(output)
+                publication(output, project_root=paths.root)
             sys.stdout.write(
                 "Local delivery plan only; no SSH or remote mutation performed.\n"
             )
             return 0
-        remote = _configured_remote(settings, args.project_root, local=args.local)
+        remote = _configured_remote(
+            settings=settings,
+            root=args.project_root,
+            local=args.local,
+            build_manifest=args.build_manifest,
+        )
         if args.prepare:
             remote.prepare()
         elif args.register:

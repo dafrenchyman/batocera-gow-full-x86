@@ -2,7 +2,7 @@
 
 ## Applicability and defaults
 
-Read this standard for every change. Read [Python](python.md) for Python source, tests and tooling, [Nix](nix-nixos.md) for Nix expressions and build environments, [Batocera](batocera.md) for startup, emulator integration and userdata overrides, and [repository layout](repo-layout.md) when adding or reorganizing files.
+Read this standard for every change. Read [Python](python.md) for Python source, tests and tooling, [Nix](nix-nixos.md) for Nix expressions and build environments, [Batocera](batocera.md) for startup, display/input integration, emulator integration and userdata overrides, and [repository layout](repo-layout.md) when adding or reorganizing files.
 
 This application packages complete official x86 Batocera with additive Wolf/GoW startup and input integration. Maintained Python lives in `src/batocera_gow/`, with non-Python inputs in `build-assets/` and tests in root `tests/`. Standards describe required policy for new or changed work, not measured compliance of existing code. Do not create frontend tooling, a managed host or application scaffolds to satisfy inherited template prose.
 
@@ -37,6 +37,12 @@ Review the change as a future maintainer:
 
 Required checks must pass. Prefer correcting code over suppressing a diagnostic. If a check is genuinely inapplicable or wrong, scope the exception to the affected rule and smallest useful location, explain why, and retain unrelated checks. Reassess exceptions during tool upgrades. Blanket disables and unexplained excludes are not substitutes for review.
 
+### Integrity checks during development
+
+Custom integrity hashing is limited to the original official Batocera input image. Do not hash project source, staged runtime, diagnostic helpers, planning documents, reports or generated archives, or require such hashes to authorize an experiment. Use the selected release/backend, ordinary file paths, build/run records and optional Git revisions to describe development work. Do not claim that a source revision proves a later runtime result.
+
+Docker/OCI image and manifest digests are intrinsic identifiers, not custom project-work hash gates. They may identify an image or pinned upstream dependency. Keep real behavioral checks and resource-ownership protections; successful packaging alone does not establish startup, rendering, input or cleanup behavior.
+
 ## Environment and verification entry points
 
 Read [current tooling](../current/tooling.md) before selecting commands. Root `pyproject.toml` and `uv.lock` own the installed project and dependency environment. The supplied [hook configuration](../../.pre-commit-config.yaml) does not establish passing application checks. uv owns project environments and dependencies, not the OS interpreter.
@@ -55,13 +61,15 @@ Report missing configuration or environment prerequisites rather than installing
 
 Document contracts and non-obvious reasons, not a paraphrase of the code. Explain constraints, side effects, and relevant failure behavior at public boundaries. Update descriptions of implemented behavior when a change makes them inaccurate. Keep proposed behavior in planning documents, not in claims about current behavior.
 
+Keep verification records readable without local artifacts: summarize the command or scenario, relevant observations, outcome and limits in maintained Markdown. Cite committed files or stable public sources, not ignored result JSON, logs, screenshots, `output/` paths or session-local artifacts. This applies to plain-text filenames and paths as well as hyperlinks; replace private artifact inventories with the findings they establish. Generic command examples may show generated inputs and outputs when needed to use the tool; they are not evidence citations.
+
 Use direct prose, sentence-case headings, and no em dashes. Keep detailed standards here and route to them from agent guidance rather than copy them into every instruction file. Repository organization belongs in [repository layout](repo-layout.md); planning and lifecycle behavior belongs to the corresponding skills.
 
 ### README content
 
 Root and directory `README.md` files are task-oriented entry points, not execution logs. Explain the component's purpose, how to use it, expected outcomes and constraints that affect safe use. Link to detailed topic documentation rather than copying it.
 
-Keep run-by-run results, image/source hashes, run IDs, timings, test counts and cleanup observations in the owning ticket, research or completion record. Generated reports belong under `output/`. Include an exact value in a README only when the reader needs it to perform a documented task, such as selecting an immutable deployment image or reproducing a failure.
+Keep selected verification findings and limits in the owning ticket, research or completion record, not a README or an inventory of runs and hashes. Generated reports belong under `output/`; summarize their useful findings in the maintained record. Include an exact value in a README only when the reader needs it to perform a documented task, such as selecting an immutable deployment image or reproducing a failure.
 
 When verification status affects use, state the current limitation briefly and link to the supporting record. Preserve the distinction between verified and unverified behavior without narrating every attempt. Update or replace stale status instead of appending another run. Current-topic documentation should describe present behavior and relevant limits, with links to historical evidence rather than a copied run diary. Follow [repository layout](repo-layout.md#documentation-and-planning) for document placement.
 

@@ -1,10 +1,13 @@
 """Provide a harmless process whose lifetime belongs to its test."""
 
+import sys
 import time
 
 
 def main() -> None:
-    """Remain live for the test's explicit process cleanup."""
+    """Announce interpreter readiness, then wait for explicit test cleanup."""
+    sys.stdout.write("ready\n")
+    sys.stdout.flush()
     time.sleep(60)
 
 

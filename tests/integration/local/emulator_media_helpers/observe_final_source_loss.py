@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from batocera_gow.runtime import emulator_probe as module
+from batocera_gow.runtime.diagnostics import emulator_probe as module
 from batocera_gow.runtime.emulator_lifecycle import ProcessIdentity
 from batocera_gow.runtime.input_transport import live, process_stat
 

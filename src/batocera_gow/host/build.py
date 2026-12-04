@@ -1,4 +1,4 @@
-"""Build complete pinned userspace with explicit roots and checked provenance."""
+"""Build complete pinned userspace with fresh attempts and immutable images."""
 
 import argparse
 import hashlib
@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,24 +17,32 @@ from batocera_gow.builder.assemble import assemble_in_builder
 from batocera_gow.builder.inventory import verify_image
 from batocera_gow.host.common import ProjectPaths, docker_command, isolated_environment
 from batocera_gow.host.image import ImagePackager
+from batocera_gow.host.output_retention import OutputRetention, atomic_record
 from batocera_gow.host.remote_payload.contracts import SOURCE_URL
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.provenance import (
-    InputManifest,
-    declared_inputs,
-    file_sha256,
+    BUILD_MANIFEST_SCHEMA,
+    PRESERVATION_SCHEMA,
     project_mounts,
-    tree_source,
 )
+from batocera_gow.runtime.selection import ImageSelection, profile_selection
 
 
 class BuildError(RuntimeError):
     """An operator-actionable refusal whose message contains no private inputs."""
 
 
-def working_tree_source(root: Path) -> InputManifest:
-    """Identify all declared inputs, including assets and dependency configuration."""
-    return declared_inputs(root)
+class PromotedBuildError(BuildError):
+    """A usable image was selected, but output retention could not finish."""
+
+    def __init__(self, local: str) -> None:
+        """Retain the usable image reference without exposing filesystem errors."""
+        super().__init__(
+            "Image verified and promoted as " + local + "; "
+            "output retention/reporting incomplete. "
+            "The durable build selection remains usable; "
+            "retention-report.json and availability records may be stale."
+        )
 
 
 def _record(value: object) -> dict[str, object]:
@@ -52,24 +61,26 @@ def _text(value: object) -> str:
 
 @dataclass(frozen=True)
 class BuildSource:
-    """Separate publication revision from the complete current input identity."""
+    """Describe the source mode separately from one unique build attempt."""
 
     kind: str
     revision: str
     tag: str
-    inputs: InputManifest
+    build_id: str
 
 
 class Build:
     """Own a local build attempt, borrowing explicitly configured process settings."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - Source authorization, profile and cached input are independent.
         self,
         paths: ProjectPaths,
         docker: list[str],
         environment: Mapping[str, str],
         *,
         working_tree: bool = False,
+        profile: str = "batocera-v43.1-generic",
+        input_image: Path | None = None,
     ) -> None:
         """Configure a build without starting processes or creating output."""
         self.paths: ProjectPaths = paths
@@ -79,6 +90,9 @@ class Build:
         self.env: dict[str, str] = dict(environment)
         self.docker: list[str] = list(docker)
         self.working_tree: bool = working_tree
+        self.selection: ImageSelection = profile_selection(profile)
+        self.input_image: Path | None = input_image
+        self.stage: str = "not-started"
 
     def run(self, arguments: Sequence[str | Path], *, capture: bool = False) -> str:
         """Run argument-vector commands from the explicit root, failing on errors."""
@@ -96,18 +110,17 @@ class Build:
     def save(self, name: str, value: object) -> None:
         """Atomically replace an owned record without exposing private settings."""
         path = self.paths.assert_local(self.output / name)
-        temporary = path.with_suffix(".partial")
-        temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(path)
+        atomic_record(path, value)
 
     def source_identity(self) -> BuildSource:
-        """Snapshot inputs; publishable builds also require clean committed source."""
-        inputs = working_tree_source(self.root)
+        """Allocate a build identity; publication still requires committed source."""
+        # Refuse incomplete or escaping inputs before Docker consumes the context.
+        project_mounts(self.root)
+        build_id = uuid.uuid4().hex
+        tag = self.selection.immutable_tag(build_id)
         if self.working_tree:
-            digest = inputs["sha256"]
-            self.save("source-worktree-" + digest + ".json", inputs)
             return BuildSource(
-                "worktree", "worktree-sha256:" + digest, "worktree-" + digest, inputs
+                kind="worktree", revision="worktree", tag=tag, build_id=build_id
             )
         if self.run(["git", "status", "--porcelain"], capture=True).strip():
             message = (
@@ -116,22 +129,19 @@ class Build:
             )
             raise BuildError(message)
         revision = self.run(["git", "rev-parse", "HEAD"], capture=True).strip()
-        return BuildSource("git", revision, "sha-" + revision, inputs)
-
-    def verify_source(self, source: BuildSource) -> None:
-        """Refuse promotion after any declared-input change in either build mode."""
-        if declared_inputs(self.root) != source.inputs:
-            message = "Build inputs changed during assembly; candidate not promoted"
-            raise BuildError(message)
+        return BuildSource(kind="git", revision=revision, tag=tag, build_id=build_id)
 
     def download(self, release: dict[str, object]) -> tuple[Path, str]:
         """Reuse verified input or finish its owned partial download."""
         url = _text(release.get("image_url"))
         name = url.rsplit("/", 1)[-1]
-        path = self.paths.assert_local("cache/" + name)
+        path = self.paths.assert_local(self.input_image or ("cache/" + name))
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(path.suffix + ".partial")
         checked = path if path.exists() else partial
+        if self.input_image is not None and not path.is_file():
+            message = "Explicit compressed input is missing"
+            raise BuildError(message)
         if not path.exists():
             self.run(
                 [
@@ -154,7 +164,10 @@ class Build:
             for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
                 md5.update(block)
                 sha256.update(block)
-        if md5.hexdigest() != release.get("compressed_md5"):
+        if md5.hexdigest() != release.get("compressed_md5") or (
+            release.get("compressed_sha256") is not None
+            and sha256.hexdigest() != release["compressed_sha256"]
+        ):
             message = "Official compressed input checksum mismatch"
             raise BuildError(message)
         if checked != path:
@@ -162,9 +175,11 @@ class Build:
         return path, sha256.hexdigest()
 
     def bridge(self) -> int:
-        """Build and inventory the unchanged pinned x86_64 Nix runtime closure."""
+        """Build and inventory the selected pinned x86_64 Nix runtime closure."""
         expression = (
-            "{ bridgePath }: let b = import (builtins.toPath bridgePath); "
+            "{ bridgePath, displayBackend }: "
+            "let b = import (builtins.toPath bridgePath) "
+            "{ inherit displayBackend; }; "
             "in builtins.mapAttrs (_: p: p.outPath) b"
         )
         raw: object = json.loads(
@@ -179,6 +194,9 @@ class Build:
                     "--argstr",
                     "bridgePath",
                     self.assets / "bridge.nix",
+                    "--argstr",
+                    "displayBackend",
+                    self.selection.display_backend,
                 ],
                 capture=True,
             )
@@ -192,6 +210,9 @@ class Build:
                     "-A",
                     attribute,
                     "--no-out-link",
+                    "--argstr",
+                    "displayBackend",
+                    self.selection.display_backend,
                 ]
             )
         requisites = sorted(
@@ -240,18 +261,16 @@ class Build:
                 *[path.lstrip("/") for path in requisites],
             ]
         )
-        hashes = {
-            path: self.run(
-                ["nix-store", "--query", "--hash", path], capture=True
-            ).strip()
-            for path in requisites
-        }
         bridge_env = {
-            "GOW_XWAYLAND": outputs["xwayland"] + "/bin/Xwayland",
-            "GOW_XAUTH": outputs["xauth"] + "/bin/xauth",
-            "GOW_SETPRIV": outputs["util-linux"] + "/bin/setpriv",
-            "GOW_MESA_DRIVERS": outputs["mesa"] + "/lib/dri",
+            "GOW_SETPRIV": _text(outputs.get("util-linux")) + "/bin/setpriv",
         }
+        if self.selection.display_backend == "xwayland-openbox":
+            bridge_env.update(
+                GOW_XWAYLAND=_text(outputs.get("xwayland")) + "/bin/Xwayland",
+                GOW_XAUTH=_text(outputs.get("xauth")) + "/bin/xauth",
+                GOW_MESA_DRIVERS=_text(outputs.get("mesa")) + "/lib/dri",
+            )
+        self.save("image-selection.json", self.selection.record())
         (self.output / "bridge.env").write_text(
             "".join(
                 f"export {key}={shlex.quote(value)}\n"
@@ -261,7 +280,11 @@ class Build:
         )
         self.save(
             "bridge-manifest.json",
-            {"outputs": outputs, "hashes": hashes, "closure_bytes": closure_bytes},
+            {
+                "outputs": outputs,
+                "closure_bytes": closure_bytes,
+                "selection": self.selection.record(),
+            },
         )
         return closure_bytes
 
@@ -330,10 +353,10 @@ class Build:
 
     def assemble(self, image: Path, builder: str, closure_bytes: int) -> Path:
         """Assemble complete stock input, cleaning only fresh failed owned staging."""
-        fingerprint = declared_inputs(self.root)["sha256"]
-        assembly = self.paths.assert_local(self.output / ("assembly-" + fingerprint))
-        assembly.mkdir(exist_ok=True)
-        fresh = not any(assembly.iterdir())
+        assembly = self.paths.assert_local(
+            self.output / ("assembly-" + uuid.uuid4().hex)
+        )
+        assembly.mkdir()
         try:
             assemble_in_builder(
                 image,
@@ -342,9 +365,14 @@ class Build:
                 closure_bytes,
                 project_root=self.root,
                 docker=self.docker,
+                profile=self.selection.profile,
             )
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
-            if fresh and not (assembly / "assembly-manifest.json").exists():
+            if not (
+                assembly / "assembly-manifest.json"
+            ).exists() and not OutputRetention(
+                self.root, self.docker, self.env
+            ).references.protected([assembly]):
                 self.run(
                     [
                         *self.docker,
@@ -386,7 +414,18 @@ class Build:
             if path.is_file():
                 shutil.copyfile(path, runtime / path.name)
         shutil.copyfile(self.root / "LICENSE", runtime / "LICENSE")
+        if self.selection.display_backend == "stock-labwc":
+            shutil.copytree(
+                self.assets / "native-parent-input",
+                runtime / "native-parent-input",
+            )
         shutil.copyfile(self.output / "bridge.env", runtime / "bridge.env")
+        self.save("image-selection.json", self.selection.record())
+        shutil.copyfile(
+            self.output / "image-selection.json", runtime / "image-selection.json"
+        )
+        # This public immutable selection is also consumed after privilege drop.
+        (runtime / "image-selection.json").chmod(0o644)
         return runtime
 
     def package(
@@ -423,45 +462,162 @@ class Build:
         return packaging
 
     def execute(self) -> str:
-        """Stock-verify and promote an exact image, without deployment/publication."""
-        self.output.mkdir(parents=True, exist_ok=True)
-        for name in ("build-manifest.json", "publication-manifest.json"):
-            (self.output / name).unlink(missing_ok=True)
-        source = self.source_identity()
-        raw: object = json.loads(
-            (self.assets / "release.json").read_text(encoding="utf-8")
+        """Preserve last-good evidence through every replacement failure."""
+        lifecycle = OutputRetention(self.root, self.docker, self.env)
+        with lifecycle.locked():
+            lifecycle.preserve_previous()
+            canonical = self.output
+            attempt = lifecycle.attempt()
+            self.output = attempt
+            try:
+                local = self._execute(lifecycle)
+            except BaseException as error:
+                # Diagnostics intentionally omit raw argv and environment.
+                try:
+                    self.save(
+                        "failure.json",
+                        {
+                            "status": "failed",
+                            "stage": self.stage,
+                            "error": type(error).__name__,
+                        },
+                    )
+                    staged_record = attempt / "build-manifest.json"
+                    if staged_record.exists():
+                        failed = _record(
+                            json.loads(staged_record.read_text(encoding="utf-8"))
+                        )
+                        failed["status"] = "not-promoted"
+                        self.save("build-manifest.json", failed)
+                except OSError:
+                    sys.stderr.write(
+                        "Failure evidence could not be saved; "
+                        "partial output may remain.\n"
+                    )
+                try:
+                    lifecycle.settle(failed_attempt=attempt)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    sys.stderr.write(
+                        "Failed build output cleanup unresolved; "
+                        "last-good selection preserved.\n"
+                    )
+                raise
+            finally:
+                self.output = canonical
+            try:
+                retention = lifecycle.settle()
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as error:
+                raise PromotedBuildError(local) from error
+            if retention["status"] != "complete":
+                sys.stderr.write(
+                    "Image verified and promoted; output retention deferred. "
+                    "See retention-report.json.\n"
+                )
+            return local
+
+    def release_input(self) -> dict[str, object]:
+        """Resolve selected input without inventing an upstream binary revision."""
+        release_path = self.assets / (
+            "release.json"
+            if self.selection.profile == "batocera-v43.1-generic"
+            else "release-v44-v3.json"
         )
+        raw: object = json.loads(release_path.read_text(encoding="utf-8"))
         release = _record(raw)
+        if ImageSelection.from_record(release) != self.selection:
+            message = "Official input and selected profile disagree"
+            raise BuildError(message)
+        return release
+
+    def _execute(self, lifecycle: OutputRetention) -> str:
+        """Run one fresh attempt; only the final atomic record changes selection."""
+        self.stage = "inputs"
+        source = self.source_identity()
+        release = self.release_input()
         image, sha256 = self.download(release)
         closure_bytes = self.bridge()
         builder, base = self.builder()
+        lifecycle.builder = builder
+        self.stage = "assembly"
         assembly = self.assemble(image, builder, closure_bytes)
         shutil.copyfile(
             assembly / "stock-manifest.json", self.output / "stock-manifest.json"
         )
         runtime = self.stage_runtime()
-        runtime_inputs = tree_source(runtime)
-        self.verify_source(source)
+        # Each attempt stages current source once. The immutable image, not a
+        # later checkout state, identifies its eventual verification result.
+        self.stage = "packaging"
         packaging = self.package(assembly, runtime, builder, source)
         candidate = "batocera-gow-full-experiment-candidate:" + source.tag
         local = "batocera-gow-full-experiment:" + source.tag
         labels = {
             "org.opencontainers.image.source": SOURCE_URL,
             "org.opencontainers.image.revision": source.revision,
-            "org.opencontainers.image.version": "43.1",
+            "org.opencontainers.image.version": self.selection.release,
+            "io.gow.full-x86.cpu-variant": self.selection.cpu_variant,
+            "io.gow.full-x86.display-backend": self.selection.display_backend,
             "io.gow.full-x86.input.sha256": sha256,
             "io.gow.full-x86.input.md5": _text(release.get("compressed_md5")),
             "io.gow.full-x86.experimental": "true",
             "io.gow.full-x86.source.kind": source.kind,
-            "io.gow.full-x86.declared-inputs.sha256": source.inputs["sha256"],
+            "io.gow.full-x86.build-id": source.build_id,
         }
-        if source.kind == "worktree":
-            labels["io.gow.full-x86.source.sha256"] = source.inputs["sha256"]
-        loaded_image = ImagePackager(self.docker, self.root, self.env).load(
+        self.stage = "image-load"
+        loaded = ImagePackager(self.docker, self.root, self.env).load(
             packaging / "final-root.tar", candidate, labels
         )
+        loaded_image = loaded.image_id
+        self.stage = "verification"
+        preservation = self._verify_image(
+            loaded_image, builder, source, stock_root=assembly / "stock-root.tar"
+        )
+        lifecycle.retire_intermediates(self.output)
+        artifact = packaging / "final-root.tar"
+        self.stage = "promotion"
+        image_id = self._tag_image(
+            loaded_image,
+            local,
+            lifecycle.output / "build-manifest.json",
+        )
+        manifest: dict[str, object] = {
+            "schema": BUILD_MANIFEST_SCHEMA,
+            "build_id": source.build_id,
+            "status": "success",
+            "adapter_revision": source.revision,
+            **self.selection.record(),
+            "upstream_revision": release.get("upstream_revision"),
+            "input_md5": release["compressed_md5"],
+            "input_sha256": sha256,
+            "local_image": local,
+            "image_id": image_id,
+            "inventory_verified": True,
+            "builder_base": base,
+            "source_kind": source.kind,
+            "preservation": preservation,
+            "artifact": {
+                "path": artifact.relative_to(self.root).as_posix(),
+                "format": "rootfs-layer-tar",
+            },
+        }
+        lifecycle.promote(self.output, manifest)
+        self.stage = "complete"
+        return local
+
+    def _verify_image(
+        self,
+        loaded_image: str,
+        builder: str,
+        source: BuildSource,
+        *,
+        stock_root: Path,
+    ) -> dict[str, object]:
+        """Bind saved-image byte and metadata comparison to this immutable image."""
         verification = Path(tempfile.mkdtemp(prefix="verification-", dir=self.output))
-        stock_sha256 = file_sha256(self.output / "stock-manifest.json")
         preservation = verify_image(
             self.output / "stock-manifest.json",
             loaded_image,
@@ -469,67 +625,63 @@ class Build:
             verification,
             project_root=self.root,
             docker=self.docker,
+            stock_root=stock_root,
+            stock_share=stock_root.with_name("stock-share.tar"),
         )
         inventory_report = verification / "inventory-verification.json"
-        report_sha256 = file_sha256(inventory_report)
         inventory_result = _record(
             json.loads(inventory_report.read_text(encoding="utf-8"))
         )
-        if (
-            preservation.get("image") != loaded_image
-            or file_sha256(self.output / "stock-manifest.json") != stock_sha256
-            or inventory_result
-            != {key: value for key, value in preservation.items() if key != "image"}
-        ):
+        if preservation.get("image") != loaded_image or inventory_result != {
+            key: value for key, value in preservation.items() if key != "image"
+        }:
             message = "Saved-image preservation report changed before promotion"
             raise BuildError(message)
-        self.verify_source(source)
-        if tree_source(runtime) != runtime_inputs:
-            message = "Staged runtime inputs changed; candidate not promoted"
-            raise BuildError(message)
-        if (
-            file_sha256(self.output / "stock-manifest.json") != stock_sha256
-            or file_sha256(inventory_report) != report_sha256
-        ):
-            message = "Preservation evidence changed; candidate not promoted"
-            raise BuildError(message)
-        self.run([*self.docker, "tag", loaded_image, local])
-        image_id = self.run(
+        return {
+            "schema": PRESERVATION_SCHEMA,
+            "image": loaded_image,
+            "build_id": source.build_id,
+            "stock": "stock-manifest.json",
+            "report": inventory_report.relative_to(self.output).as_posix(),
+            "result": inventory_result,
+        }
+
+    def _tag_image(self, image: str, local: str, previous: Path) -> str:
+        """Protect an existing immutable attempt tag before changing selection."""
+        if previous.exists():
+            old = _record(json.loads(previous.read_text(encoding="utf-8")))
+            if old.get("local_image") == local and old.get("image_id") != image:
+                message = "Immutable local build tag already identifies another image"
+                raise BuildError(message)
+        existing = self.run(
+            [
+                *self.docker,
+                "image",
+                "ls",
+                "--quiet",
+                "--no-trunc",
+                "--filter",
+                "reference=" + local,
+            ],
+            capture=True,
+        ).strip()
+        if existing:
+            identity = self.run(
+                [*self.docker, "image", "inspect", "--format", "{{.Id}}", local],
+                capture=True,
+            ).strip()
+            if identity != image:
+                message = "Immutable local build tag already identifies another image"
+                raise BuildError(message)
+        self.run([*self.docker, "tag", image, local])
+        promoted = self.run(
             [*self.docker, "image", "inspect", "--format", "{{.Id}}", local],
             capture=True,
         ).strip()
-        if image_id != loaded_image:
+        if promoted != image:
             message = "Promoted image differs from stock-verified immutable image"
             raise BuildError(message)
-        self.save(
-            "build-manifest.json",
-            {
-                "status": "success",
-                "adapter_revision": source.revision,
-                "release": "43.1",
-                "input_sha256": sha256,
-                "local_image": local,
-                "image_id": image_id,
-                "inventory_verified": True,
-                "builder_base": base,
-                "source_kind": source.kind,
-                "source_sha256": source.inputs["sha256"]
-                if source.kind == "worktree"
-                else None,
-                "declared_inputs": source.inputs,
-                "runtime_inputs": runtime_inputs,
-                "preservation": {
-                    "schema": 1,
-                    "image": image_id,
-                    "declared_inputs_sha256": source.inputs["sha256"],
-                    "stock_sha256": stock_sha256,
-                    "report": inventory_report.relative_to(self.output).as_posix(),
-                    "report_sha256": report_sha256,
-                    "result": inventory_result,
-                },
-            },
-        )
-        return local
+        return promoted
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -537,6 +689,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path.cwd())
     parser.add_argument("--env-file", type=Path)
+    parser.add_argument(
+        "--profile",
+        choices=("batocera-v43.1-generic", "batocera-v44-v3"),
+        default="batocera-v43.1-generic",
+    )
+    parser.add_argument("--input-image", type=Path)
     parser.add_argument(
         "--working-tree",
         action="store_true",
@@ -556,7 +714,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             docker_command(settings.values),
             environment,
             working_tree=arguments.working_tree,
+            profile=arguments.profile,
+            input_image=arguments.input_image,
         ).execute()
+    except PromotedBuildError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 1
     except BuildError as error:
         sys.stderr.write(f"Build refused: {error}\n")
         return 1

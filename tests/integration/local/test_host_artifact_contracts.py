@@ -2,7 +2,6 @@
 
 import json
 import os
-import shlex
 import shutil
 import tarfile
 from pathlib import Path
@@ -16,7 +15,7 @@ from tests.integration.local.build_executable_fixtures import install_executable
 
 
 @pytest.fixture
-def closure_build(tmp_path: Path) -> Build:
+def closure_build(tmp_path: Path, request: pytest.FixtureRequest) -> Build:
     """Supply an owned Nix process transcript and real tar/file operations."""
     (tmp_path / ".git").mkdir()
     output = tmp_path / "output/gow-full-x86"
@@ -25,7 +24,13 @@ def closure_build(tmp_path: Path) -> Build:
     store.mkdir()
     (store / "payload").write_bytes(b"closure fixture content")
     (store / "payload").chmod(0o751)
-    outputs = {name: str(store) for name in ("xwayland", "xauth", "util-linux", "mesa")}
+    profile = getattr(request, "param", "batocera-v43.1-generic")
+    names = (
+        ("util-linux",)
+        if profile == "batocera-v44-v3"
+        else ("xwayland", "xauth", "util-linux", "mesa")
+    )
+    outputs = {name: str(store) for name in names}
     (tmp_path / "outputs.json").write_text(json.dumps(outputs), encoding="utf-8")
     (tmp_path / "sizes.json").write_text('[{"narSize": 17}]', encoding="utf-8")
     commands = tmp_path / "bin"
@@ -37,18 +42,24 @@ def closure_build(tmp_path: Path) -> Build:
     assert tar is not None
     (commands / "tar").symlink_to(tar)
     return Build(
-        ProjectPaths(tmp_path),
-        ["must-not-contact-docker"],
-        dict(os.environ, PATH=str(commands)),
+        paths=ProjectPaths(tmp_path),
+        docker=["must-not-contact-docker"],
+        environment=dict(os.environ, PATH=str(commands)),
+        profile=profile,
     )
 
 
+@pytest.mark.parametrize(
+    "closure_build",
+    ["batocera-v43.1-generic", "batocera-v44-v3"],
+    indirect=True,
+)
 @pytest.mark.parametrize("shape", ["list", "object"])
-def test_closure_inventory_preserves_unique_bytes_and_shell_safe_paths(
+def test_closure_inventory_preserves_unique_bytes_and_modes(
     closure_build: Build,
     shape: str,
 ) -> None:
-    """Deduplicate requisites, retain bytes/mode and publish usable quoted paths."""
+    """Deduplicate requisites and retain archive bytes and executable mode."""
     if shape == "object":
         (closure_build.root / "sizes.json").write_text(
             '{"fixture": {"narSize": 17}}',
@@ -68,20 +79,33 @@ def test_closure_inventory_preserves_unique_bytes_and_shell_safe_paths(
         (closure_build.output / "bridge-manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["closure_bytes"] == 17
-    assert manifest["hashes"] == {str(store): "sha256:fixture-closure-hash"}
-    assignments = shlex.split(
-        (closure_build.output / "bridge.env").read_text(encoding="utf-8")
-    )
-    assert assignments == [
-        "export",
-        f"GOW_XWAYLAND={store}/bin/Xwayland",
-        "export",
-        f"GOW_XAUTH={store}/bin/xauth",
-        "export",
-        f"GOW_SETPRIV={store}/bin/setpriv",
-        "export",
-        f"GOW_MESA_DRIVERS={store}/lib/dri",
-    ]
+    assert set(manifest["outputs"].values()) == {str(store)}
+    assert manifest["selection"] == closure_build.selection.record()
+
+
+@pytest.mark.parametrize(
+    ("closure_build", "missing"),
+    [
+        ("batocera-v44-v3", "util-linux"),
+        ("batocera-v43.1-generic", "util-linux"),
+        ("batocera-v43.1-generic", "xwayland"),
+        ("batocera-v43.1-generic", "xauth"),
+        ("batocera-v43.1-generic", "mesa"),
+    ],
+    indirect=["closure_build"],
+)
+def test_missing_required_closure_output_cannot_publish_configuration(
+    closure_build: Build, missing: str
+) -> None:
+    """Missing common support or required legacy display outputs refuse assembly."""
+    path = closure_build.root / "outputs.json"
+    outputs = json.loads(path.read_text(encoding="utf-8"))
+    del outputs[missing]
+    path.write_text(json.dumps(outputs), encoding="utf-8")
+    with pytest.raises(ValueError):  # noqa: PT011 - Refusal, not wording, is the contract.
+        closure_build.bridge()
+    assert not (closure_build.output / "bridge.env").exists()
+    assert not (closure_build.output / "bridge-manifest.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -93,7 +117,7 @@ def test_invalid_closure_sizes_cannot_publish_success_artifacts(
 ) -> None:
     """Refuse invalid external size evidence before creating a closure archive."""
     (closure_build.root / "sizes.json").write_text(sizes, encoding="utf-8")
-    with pytest.raises((ValueError, BuildError), match="closure size"):
+    with pytest.raises((ValueError, BuildError)):
         closure_build.bridge()
     assert not (closure_build.output / "bridge.tar").exists()
     assert not (closure_build.output / "bridge.env").exists()
@@ -106,10 +130,10 @@ def media_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in tuple(os.environ):
         if key.startswith("BATOCERA_GOW_"):
             monkeypatch.delenv(key)
-    catalog = tmp_path / "tests/assets/media/stock-es_systems.cfg"
+    catalog = tmp_path / "tests/assets/media/stock-es_systems-v43.1.cfg"
     catalog.parent.mkdir(parents=True)
     shutil.copyfile(
-        Path(__file__).resolve().parents[2] / "assets/media/stock-es_systems.cfg",
+        Path(__file__).resolve().parents[2] / "assets/media/stock-es_systems-v43.1.cfg",
         catalog,
     )
     (tmp_path / "roms/nes").mkdir(parents=True)

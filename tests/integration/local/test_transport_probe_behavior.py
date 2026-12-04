@@ -3,8 +3,10 @@
 Injected event transcripts do not qualify stock evmapy, X11 or native devices.
 """
 
+import errno
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -18,7 +20,9 @@ from typing import ClassVar
 
 import pytest
 
-from batocera_gow.runtime import transport_probe as transport
+from batocera_gow.runtime.diagnostics import transport_probe as transport
+from batocera_gow.runtime.diagnostics import transport_probe_entrypoint as entrypoint
+from batocera_gow.runtime.selection import LEGACY_SELECTION
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
 
@@ -227,7 +231,7 @@ def test_chord_requires_order_duration_pointer_reset_and_complete_release(
     [
         ("wrong-order", "unexpected chord press sequence"),
         ("missing-held", "X11 held key state differs"),
-        ("leaked-button", "semantic key leaked"),
+        ("leaked-button", "shortcut key leaked"),
         ("stuck-key", "X11 key remained held"),
         ("short-hold", "held action duration was shortened"),
         ("missing-reset", "pointer reset did not precede chord"),
@@ -281,7 +285,7 @@ def test_pointer_scenario_requires_one_click_without_key_leakage(
     receiver_probe: tuple[transport.Probe, TranscriptReceiver, TranscriptPad],
     fault: str,
 ) -> None:
-    """Keep pointer consumer evidence distinct from the semantic controller key."""
+    """Keep pointer consumer evidence distinct from the shortcut controller key."""
     probe, _, pad = receiver_probe
     pad.presses = [
         {
@@ -541,7 +545,7 @@ def test_stock_key_aliases_preserve_order_and_pin_exact_file_bytes(
         ("trial", {"menu": [272], "exit": ["KEY_LEFTCTRL", "KEY_F12"]}),
     ],
 )
-def test_different_stock_context_semantics_are_never_claimed(
+def test_different_stock_context_shortcuts_are_never_claimed(
     scratch_probe: transport.Probe, name: str, keys: dict[str, object]
 ) -> None:
     """Alias handling must not admit changed actions, order, types or commands."""
@@ -592,8 +596,9 @@ def test_integrity_failure_still_closes_pad_receiver_and_private_directory(
     """Changed stock-input bytes veto success without preventing later cleanup."""
     fixture = scratch_probe.work_directory().parent / "stock-input"
     fixture.write_bytes(b"before")
-    scratch_probe.hash_paths = [fixture]
-    scratch_probe.hash_evidence = {"before": scratch_probe.stock_hashes()}
+    scratch_probe.stock_paths = [fixture]
+    scratch_probe.stock_baseline = {str(fixture): b"before"}
+    scratch_probe.stock_evidence = {"unchanged": False}
     fixture.write_bytes(b"after")
     receiver = TranscriptReceiver()
     receiver.query_failure = True
@@ -684,7 +689,7 @@ def stock_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     """Redirect only stock configuration reads to independent disposable files.
 
     Returns:
-        Action and semantic-mapping files consumed by real configuration rules.
+        Action and shortcut-mapping files consumed by real configuration rules.
     """
     actions = tmp_path / "hotkeys.keys"
     actions.write_text(
@@ -765,7 +770,7 @@ def test_controller_configuration_selects_only_stock_actions_and_refuses_overwri
 
 
 @pytest.mark.parametrize(
-    "fault", ["duplicate-action", "wrong-action-type", "wrong-semantics"]
+    "fault", ["duplicate-action", "wrong-action-type", "wrong-shortcuts"]
 )
 def test_configuration_refuses_ambiguous_or_changed_stock_rules_before_write(
     scratch_probe: transport.Probe,
@@ -774,7 +779,7 @@ def test_configuration_refuses_ambiguous_or_changed_stock_rules_before_write(
 ) -> None:
     """Reject changed upstream prerequisites rather than invent replacement policy."""
     actions, mappings = stock_inputs
-    if fault == "wrong-semantics":
+    if fault == "wrong-shortcuts":
         mappings.write_text('{"KEY_EXIT":"menu"}', encoding="utf-8")
     else:
         action: dict[str, object] = {
@@ -874,3 +879,94 @@ def test_unbounded_polling_is_refused_before_observation_or_lease(
     with pytest.raises(transport.ProbeError, match="finite and nonnegative"):
         transport.wait_for("fixture", observe, timeout)
     assert calls == []
+
+
+def test_legacy_entrypoint_reaps_source_before_destroying_app_pad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owned_child: subprocess.Popen[bytes],
+) -> None:
+    """Actual Popen wait must precede closing the application's creator on failure."""
+    selection = tmp_path / "image-selection.json"
+    selection.write_text(
+        json.dumps(LEGACY_SELECTION.record()),
+        encoding="utf-8",
+    )
+    original_lstat = Path.lstat
+
+    def root_owned(path: Path) -> os.stat_result:
+        info = original_lstat(path)
+        if path == selection:
+            fields = list(info)
+            fields[4] = 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", root_owned)
+    monkeypatch.setattr(entrypoint, "RUNTIME_ROOT", tmp_path)
+    monkeypatch.delenv("GOW_NATIVE_RESULTS", raising=False)
+    pads: list[SourceOwnedPad] = []
+
+    class FailedProbe(transport.Probe):
+        def run(self) -> None:
+            """Fail with a live source and creator owned by entrypoint cleanup."""
+            self.output = tmp_path / "transport-probe.json"
+            self.evmapy = owned_child
+            pad = SourceOwnedPad(tmp_path / "pad.creator", owned_child)
+            pads.append(pad)
+            self.pad = pad
+            message = "owned failure before diagnostic completion"
+            raise transport.ProbeError(message)
+
+    monkeypatch.setattr(entrypoint, "Probe", FailedProbe)
+    handlers = {
+        signum: signal.getsignal(signum)
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM)
+    }
+    try:
+        assert entrypoint.main() == 1
+        report = json.loads(
+            (tmp_path / "transport-probe.json").read_text(encoding="utf-8")
+        )
+        assert report["errors"] == ["owned failure before diagnostic completion"]
+        assert report["cleanup"] == {"status": "passed", "errors": []}
+        assert len(pads) == 1
+        assert owned_child.returncode is not None
+        assert pads[0].closed is True
+        with pytest.raises(ChildProcessError):
+            os.waitpid(owned_child.pid, os.WNOHANG)
+        with pytest.raises(OSError, match="Bad file descriptor") as closed_fd:
+            os.fstat(pads[0].fd)
+        assert closed_fd.value.errno == errno.EBADF
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+class SourceOwnedPad:
+    """Expose the real creator FD lifetime independently of its source child's wait."""
+
+    def __init__(self, path: Path, child: subprocess.Popen[bytes]) -> None:
+        """Allocate a creator descriptor tied to the borrowed source process."""
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        self.child, self.closed = child, False
+
+    def write(self, event_type: int, code: int, value: int) -> None:
+        """Write one event to the owned creator descriptor."""
+        os.write(self.fd, json.dumps([event_type, code, value]).encode())
+
+    def syn(self) -> None:
+        """Flush the owned creator's pending event bytes."""
+        os.fsync(self.fd)
+
+    def close(self) -> None:
+        """Close the creator only after its source child has been reaped."""
+        if self.closed:
+            return
+        try:
+            if self.child.poll() is None:
+                message = "pad creator closed before source wait"
+                raise transport.ProbeError(message)
+        finally:
+            os.close(self.fd)
+            self.closed = True

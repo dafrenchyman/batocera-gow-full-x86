@@ -1,6 +1,5 @@
 """One stdlib compare-and-activate transaction for local and remote callers."""
 
-import hashlib
 import os
 import stat
 import tempfile
@@ -12,14 +11,9 @@ class ActivationError(RuntimeError):
     """Refuse a changed source before overwriting or restarting Wolf."""
 
 
-def source_hash(text: str) -> str:
-    """Return the SHA-256 of the exact UTF-8 configuration bytes."""
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
 def activate_config(  # noqa: PLR0913, PLR0917  # Three transaction inputs and three independent effect callbacks.
     config_path: Path,
-    expected_hash: str,
+    expected_config: str,
     text: str,
     idle: Callable[[], None],
     restart: Callable[[], object],
@@ -31,7 +25,7 @@ def activate_config(  # noqa: PLR0913, PLR0917  # Three transaction inputs and t
 
     Args:
         config_path: Canonical config destination, already ownership-validated.
-        expected_hash: Digest of the source used for transformation.
+        expected_config: Exact original configuration used for transformation.
         text: Complete intended configuration. Never saved to a backup.
         idle: Establish idle immediately before mutation, twice.
         restart: Restart Wolf, propagating failure without false activation.
@@ -47,7 +41,7 @@ def activate_config(  # noqa: PLR0913, PLR0917  # Three transaction inputs and t
     """
 
     def unchanged() -> None:
-        if hashlib.sha256(config_path.read_bytes()).hexdigest() != expected_hash:
+        if config_path.read_bytes() != expected_config.encode():
             message = "source config changed; no overwrite or restart"
             raise ActivationError(message)
 

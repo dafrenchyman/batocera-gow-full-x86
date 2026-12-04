@@ -14,6 +14,11 @@ def main() -> int:
     if mode == "failure":
         sys.stderr.write("private-native-detail")
         return 7
+    if mode == "pair":
+        assert sys.argv[1] == "capture-failure"
+        assert sys.argv[3:] == ["123", "456", "77"]
+        sys.stdout.write(json.dumps({"status": "partial", "stage": "selected"}) + "\n")
+        return 0
     if mode == "malformed":
         sys.stdout.write("not json" + "\n")
     elif mode == "array":

@@ -25,6 +25,7 @@ from typing import BinaryIO, TypedDict, Unpack
 import pytest
 
 from batocera_gow.builder import assemble, inventory
+from batocera_gow.runtime.selection import profile_selection
 from tests.integration.local.build_executable_fixtures import FIXTURES
 
 
@@ -44,6 +45,60 @@ def project(tmp_path: Path) -> Path:
         (root / name).write_text("independent input\n", encoding="utf-8")
     (root / "src/batocera_gow/__init__.py").write_text("", encoding="utf-8")
     return root
+
+
+def test_legacy_packaging_never_requires_native_compiler_or_source(
+    tmp_path: Path,
+) -> None:
+    """The43.1 branch returns before any compiler or native source requirement."""
+    (tmp_path / "image-selection.json").write_text(
+        json.dumps(profile_selection("batocera-v43.1-generic").record()),
+        encoding="utf-8",
+    )
+    assemble.compile_parent_pointer(tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["image-selection.json"]
+    (tmp_path / "native-parent-input").mkdir()
+    with pytest.raises(ValueError, match="Legacy runtime"):
+        assemble.compile_parent_pointer(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "parent-pointer.c",
+        "build.sh",
+        "NOTICE",
+        "BUILDING",
+        "COPYING.LGPL-2.1",
+        "COPYING.GPL-2.0",
+        "COPYING.wlroots",
+    ],
+)
+def test_native_packaging_refuses_incomplete_source_and_legal_inputs(
+    tmp_path: Path,
+    missing: str,
+) -> None:
+    """No compiled-only or missing-license artifact can reach packaging success."""
+    (tmp_path / "image-selection.json").write_text(
+        json.dumps(profile_selection("batocera-v44-v3").record()),
+        encoding="utf-8",
+    )
+    library = tmp_path / "native-parent-input"
+    library.mkdir()
+    for name in (
+        "parent-pointer.c",
+        "build.sh",
+        "NOTICE",
+        "BUILDING",
+        "COPYING.LGPL-2.1",
+        "COPYING.GPL-2.0",
+        "COPYING.wlroots",
+    ):
+        if name != missing:
+            (library / name).write_text("fixture " + name, encoding="utf-8")
+    with pytest.raises(ValueError, match="missing: " + missing):
+        assemble.compile_parent_pointer(tmp_path)
+    assert not (library / "parent-pointer.so").exists()
 
 
 def create_tar(source: Path, destination: Path) -> None:
@@ -99,7 +154,6 @@ class PackageCase:
             self.runtime,
             self.seed,
             self.output,
-            project_root=self.project,
         )
 
 
@@ -132,6 +186,10 @@ def package_case(project: Path) -> PackageCase:
     write_members(bridge, [("nix/store/fixture/bin/tool", b"isolated closure")])
     runtime = project / "runtime"
     runtime.mkdir()
+    (runtime / "image-selection.json").write_text(
+        json.dumps(profile_selection("batocera-v43.1-generic").record()),
+        encoding="utf-8",
+    )
     (runtime / "launcher").write_bytes(b"runtime entrypoint\n")
     (runtime / "launcher").chmod(0o777)
     (runtime / "launcher-link").symlink_to("launcher")
@@ -179,10 +237,7 @@ def test_package_preserves_stock_and_embeds_only_isolated_additions(
     result = inventory.read_object(case.output / "package-manifest.json")
     assert json.loads(capsys.readouterr().out) == result
     assert result["verified_stock_paths"] == 8
-    assert (
-        result["final_root_sha256"]
-        == hashlib.sha256((case.output / "final-root.tar").read_bytes()).hexdigest()
-    )
+    assert inventory.integer(result["added_paths"]) > 0
     restored = case.project / "restored"
     restored.mkdir()
     assemble.extract_archive(case.output / "final-root.tar", restored)
@@ -207,6 +262,32 @@ def test_package_preserves_stock_and_embeds_only_isolated_additions(
         "package-manifest.json",
     ]
     assert inventory.read_object(case.output / "package-manifest.json") == result
+
+
+def test_public_runtime_permissions_survive_restrictive_staging(
+    package_case: PackageCase,
+) -> None:
+    """Real rsync makes public code/resources readable without granting writes."""
+    case = package_case
+    case.runtime.chmod(0o700)
+    (case.runtime / "launcher").chmod(0o700)
+    package = case.runtime / "batocera_gow"
+    package.mkdir(mode=0o700)
+    module = package / "__init__.py"
+    module.write_bytes(b'"""Packaged application module."""\n')
+    module.chmod(0o600)
+    config = case.runtime / "image-selection.json"
+    config.chmod(0o600)
+    case.package()
+    restored = case.project / "restored"
+    restored.mkdir()
+    assemble.extract_archive(case.output / "final-root.tar", restored)
+    installed = restored / "opt/gow-full-x86"
+    assert installed.stat().st_mode & 0o777 == 0o755
+    assert (installed / "batocera_gow").stat().st_mode & 0o777 == 0o755
+    assert (installed / "batocera_gow/__init__.py").stat().st_mode & 0o777 == 0o644
+    assert (installed / "image-selection.json").stat().st_mode & 0o777 == 0o644
+    assert (installed / "launcher").stat().st_mode & 0o777 == 0o755
 
 
 @pytest.mark.parametrize(
@@ -252,11 +333,11 @@ def test_package_refuses_nonfresh_output_without_touching_operator_content(
     assert sentinel.read_bytes() == b"retain"
 
 
-def test_package_input_drift_prevents_success_record(
+def test_later_runtime_edit_does_not_rewrite_packaged_payload(
     package_case: PackageCase,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A boundary-side edit during final archive creation invalidates promotion."""
+    """A post-archive worktree edit does not change the already packaged image."""
     original = assemble.run
 
     def mutate_after_tar(
@@ -271,13 +352,16 @@ def test_package_input_drift_prevents_success_record(
         return result
 
     monkeypatch.setattr(assemble, "run", mutate_after_tar)
-    with pytest.raises(ValueError, match="package inputs changed during assembly"):
-        package_case.package()
-    assert (package_case.output / "final-root.tar").is_file()
-    assert not (package_case.output / "package-manifest.json").exists()
+    result = package_case.package()
+    assert result["verified_stock_paths"] == 8
+    with tarfile.open(package_case.output / "final-root.tar") as archive:
+        launcher = archive.extractfile("./opt/gow-full-x86/launcher")
+        assert launcher is not None
+        with launcher:
+            assert launcher.read() == b"runtime entrypoint\n"
     assert (
-        package_case.output / "root/usr/lib/core.so"
-    ).read_bytes() == b"stock core\x00\xff"
+        package_case.runtime / "launcher"
+    ).read_bytes() == b"changed during packaging"
 
 
 class SpawnOptions(TypedDict, total=False):
@@ -532,16 +616,15 @@ def test_assembly_exports_all_layers_boot_and_share_then_cleans_owned_products(
     ):
         assert not (builder.output / name).exists()
     assert inventory.read_object(builder.output / "assembly-manifest.json") == result
-    reused = assemble.assemble_in_builder(
-        builder.image,
-        builder.output,
-        "new-tools-selector",
-        13,
-        project_root=builder.project_root,
-        docker=["must-not-execute"],
-    )
-    assert reused["builder"] == "new-tools-selector"
-    assert reused["stock_root_sha256"] == result["stock_root_sha256"]
+    with pytest.raises(ValueError, match="fresh empty directory"):
+        assemble.assemble_in_builder(
+            builder.image,
+            builder.output,
+            "new-tools-selector",
+            13,
+            project_root=builder.project_root,
+            docker=["must-not-execute"],
+        )
     assert inventory.read_object(builder.output / "assembly-manifest.json") == result
 
 
@@ -582,14 +665,14 @@ def test_assembly_refuses_stock_collisions_without_exporting_success(
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing-layer", "wrong-filesystem", "listing-failure", "input-drift"]
+    "failure", ["missing-layer", "wrong-filesystem", "listing-failure"]
 )
 def test_assembly_failure_retains_verified_input_and_never_commits_manifest(
     disk_case: tuple[assemble.Assembler, DiskTools],
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """External-reader errors and source drift cannot leave reusable successes."""
+    """External-reader failures cannot leave a successful assembly record."""
     builder, tools = disk_case
     if failure == "missing-layer":
         (tools.boot / "boot/rufomaculata").unlink()
@@ -597,32 +680,10 @@ def test_assembly_failure_retains_verified_input_and_never_commits_manifest(
         tools.filesystem = "xfs"
     elif failure == "listing-failure":
         tools.listing_status = 7
-    else:
-        (tools.main / "usr/bin/frontend").write_bytes(b"main layer")
     tools.install(monkeypatch)
-    if failure == "input-drift":
-        original = assemble.run
-
-        def drift(
-            command: Sequence[str | Path],
-            *,
-            stdin_text: str | None = None,
-            env: Mapping[str, str] | None = None,
-        ) -> subprocess.CompletedProcess[str]:
-            result = original(command, stdin_text=stdin_text, env=env)
-            if builder.output / "stock-root.tar" in command:
-                (builder.project_root / "uv.lock").write_text(
-                    "changed\n", encoding="utf-8"
-                )
-            return result
-
-        monkeypatch.setattr(assemble, "run", drift)
     with pytest.raises(
         ValueError,
-        match=(
-            r"root layer missing|expected ext4|"
-            r"cannot list complete SquashFS|inputs changed"
-        ),
+        match=(r"root layer missing|expected ext4|cannot list complete SquashFS"),
     ):
         builder.assemble()
     assert not (builder.output / "assembly-manifest.json").exists()
@@ -684,12 +745,11 @@ def test_inventory_serialization_refuses_ambiguous_metadata(
         "mtime_ns": 123,
         "xattrs": {},
         "size": 3,
-        "sha256": "digest",
     }
     document[field] = value
     reference = tmp_path / "reference.json"
     reference.write_text(
-        json.dumps({"schema": 1, "entries": {"/file": document}}), encoding="utf-8"
+        json.dumps({"schema": 2, "entries": {"/file": document}}), encoding="utf-8"
     )
     with pytest.raises(
         ValueError,
@@ -818,6 +878,7 @@ class ImageTransport:
     output: Path
     reference: Path
     monkeypatch: pytest.MonkeyPatch
+    stock_root: Path
 
     def install(self) -> None:
         """Run installed verification using real host tar at the process boundary.
@@ -860,6 +921,8 @@ class ImageTransport:
                         "--saved-image",
                         "--reference",
                         str(self.reference),
+                        "--stock-root",
+                        str(self.stock_root),
                         "--output",
                         str(self.output),
                     ],
@@ -892,7 +955,7 @@ def test_image_verification_compares_real_layer_and_cleans_only_after_success(
         ],
     )
     output = case.project / "verification"
-    transport = ImageTransport(saved, output, case.reference, monkeypatch)
+    transport = ImageTransport(saved, output, case.reference, monkeypatch, case.stock)
     transport.install()
     if changed:
         with pytest.raises(ValueError, match="changed stock path: /usr/lib/core"):
@@ -903,6 +966,7 @@ def test_image_verification_compares_real_layer_and_cleans_only_after_success(
                 output,
                 project_root=case.project,
                 docker=["synthetic-docker"],
+                stock_root=case.stock,
             )
         assert not (output / "inventory-verification.json").exists()
         assert (output / "image-save.tar").is_file()
@@ -921,6 +985,8 @@ def test_image_verification_compares_real_layer_and_cleans_only_after_success(
                 "verify",
                 "--reference",
                 str(case.reference),
+                "--stock-root",
+                str(case.stock),
                 "--image",
                 "fixture-image",
                 "--builder",
@@ -964,6 +1030,7 @@ def test_image_save_process_failure_preserves_partial_evidence_without_success(
             "must-not-run",
             output,
             project_root=project,
+            stock_root=project / "stock.tar",
             docker=[
                 sys.executable,
                 str(FIXTURES / "partial_save.py"),
@@ -993,6 +1060,7 @@ def test_image_verification_refuses_nonfresh_output_before_saving(
             output,
             project_root=project,
             docker=["must-not-execute"],
+            stock_root=project / "stock.tar",
         )
     assert list(output.iterdir()) == [sentinel]
     assert sentinel.read_bytes() == b"previous evidence"
@@ -1024,6 +1092,7 @@ def test_image_verification_refuses_unowned_destinations(
             output,
             project_root=project,
             docker=["must-not-execute"],
+            stock_root=project / "stock.tar",
         )
     assert list(foreign.iterdir()) == []
     assert not (project / "image-save.tar").exists()
@@ -1055,10 +1124,8 @@ def test_inventory_capture_command_serializes_real_metadata(
     )
     inventory.main()
     snapshot = inventory.read_snapshot(output)
-    assert snapshot["entries"]["/program"].get("sha256") == (
-        # pragma: allowlist nextline secret
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    )
+    assert snapshot["schema"] == 2
+    assert snapshot["entries"]["/program"].get("size") == 3
     assert snapshot["entries"]["/program"]["mode"] == 0o751
     assert snapshot["entries"]["/program"].get("hardlinks") == ["/alias", "/program"]
     assert snapshot["entries"]["/link"].get("target") == "/program"

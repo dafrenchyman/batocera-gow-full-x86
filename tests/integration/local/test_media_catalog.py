@@ -9,23 +9,29 @@ from batocera_gow.runtime.media_catalog import (
     DEFAULT_CATALOG,
     CatalogError,
     array,
+    emulator_cases,
     load_catalog,
     object_record,
     reconcile_inventory,
 )
 from batocera_gow.runtime.mounted_media import ContentRoots, EffectiveMount, MediaError
+from batocera_gow.runtime.selection import ImageSelection
 
-RESEARCH = Path("docs/completed/epics/repository-maturation/research/artifacts")
+CATALOG_FIXTURES = Path("tests/assets/media/catalog")
 
 
 def test_catalog_reconciles_all_advertised_mappings_and_actual_directories() -> None:
     """Retained research and stock declarations agree on every mapping."""
     catalog = load_catalog()
     inventory = json.loads(
-        (RESEARCH / "packaged-system-inventory.json").read_text(encoding="utf-8")
+        (CATALOG_FIXTURES / "packaged-system-inventory.json").read_text(
+            encoding="utf-8"
+        )
     )
     candidates = json.loads(
-        (RESEARCH / "fixture-candidate-catalog.json").read_text(encoding="utf-8")
+        (CATALOG_FIXTURES / "fixture-candidate-catalog.json").read_text(
+            encoding="utf-8"
+        )
     )
     reconcile_inventory(catalog, inventory, candidates)
     assert catalog.counts() == (253, 98, 233, 477)
@@ -36,17 +42,73 @@ def test_catalog_reconciles_all_advertised_mappings_and_actual_directories() -> 
         catalog.system("not-a-stock-system")
 
 
+def test_v44_catalog_retains_actual_mappings_and_refuses_cross_release_bytes() -> None:
+    """Selected44 catalog admits stock cases, never another release's catalog."""
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    path = Path("tests/assets/media/stock-es_systems-v44.cfg")
+    catalog = load_catalog(path, selection=selection)
+    assert catalog.counts() == (256, 104, 242, 487)
+    assert catalog.revision is None
+    assert catalog.system("nes").command.startswith("batocera-launch ")
+    assert ("libretro", "fceumm") in catalog.system("nes").backends
+    assert ("duckstation", "duckstation") in catalog.system("psx").backends
+    assert ("xemu", "xemu") in catalog.system("xbox").backends
+    with pytest.raises(CatalogError, match="provenance"):
+        load_catalog(DEFAULT_CATALOG, selection=selection)
+    with pytest.raises(CatalogError, match="provenance"):
+        load_catalog(path)
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ImageSelection("43.1", "generic", "xwayland-openbox"),
+        ImageSelection("44", "v3", "stock-labwc"),
+    ],
+)
+def test_selected_cases_require_all_nine_stock_variants(
+    selection: ImageSelection,
+) -> None:
+    """Neither selected regression may omit shipped MrBoom or Wine Canary."""
+    declarations = {case.identifier: case for case in emulator_cases(selection)}
+    assert set(declarations) == {
+        "nes-fceumm",
+        "snes-snes9x",
+        "megadrive-genesisplusgx",
+        "atari2600-stella",
+        "psx-duckstation",
+        "psx-duckstation-vulkan",
+        "xbox-xemu",
+        "mrboom-mrboom",
+        "xbox360-xenia-canary",
+    }
+    assert "/usr/share/batocera/datainit/roms/mrboom/MrBoom.libretro" in declarations[
+        "mrboom-mrboom"
+    ].inventory_paths(selection)
+    wine = declarations["xbox360-xenia-canary"].inventory_paths(selection)
+    if selection.display_backend == "xwayland-openbox":
+        assert "/usr/wine/wine-proton/bin/wine64" in wine
+        assert "/usr/wine/wine-proton/bin/wine64-preloader" in wine
+    else:
+        assert "/usr/wine/wine-proton/bin/wine" in wine
+        assert "/usr/wine/wine-proton/lib/wine/x86_64-unix/wine64-preloader" in wine
+
+
 def test_lost_mapping_and_wrong_provenance_are_rejected() -> None:
     """Removed backends and altered provenance cannot pass reconciliation."""
     catalog = load_catalog()
     inventory = object_record(
         json.loads(
-            (RESEARCH / "packaged-system-inventory.json").read_text(encoding="utf-8"),
+            (CATALOG_FIXTURES / "packaged-system-inventory.json").read_text(
+                encoding="utf-8"
+            ),
         ),
     )
     candidates = object_record(
         json.loads(
-            (RESEARCH / "fixture-candidate-catalog.json").read_text(encoding="utf-8"),
+            (CATALOG_FIXTURES / "fixture-candidate-catalog.json").read_text(
+                encoding="utf-8"
+            ),
         ),
     )
     systems = array(inventory["systems"])
@@ -56,7 +118,7 @@ def test_lost_mapping_and_wrong_provenance_are_rejected() -> None:
     inventory["systems"] = systems
     with pytest.raises(CatalogError, match="mapping"):
         reconcile_inventory(catalog, inventory, candidates)
-    candidates["stock_catalog_sha256"] = "0" * 64
+    candidates["stock_catalog_id"] = "wrong-release:generic:stock-catalog"
     with pytest.raises(CatalogError, match="provenance"):
         reconcile_inventory(catalog, inventory, candidates)
 
@@ -121,18 +183,6 @@ def test_invalid_mount_sources_fail_without_filesystem_discovery(bad: str) -> No
         ContentRoots.from_environment(
             {"BATOCERA_GOW_ROMS_ROOT": bad, "BATOCERA_GOW_BIOS_ROOT": "/bios"}
         )
-
-
-def test_modified_original_catalog_cannot_claim_approved_pin(tmp_path: Path) -> None:
-    """Changing a stock directory invalidates the approved catalog digest."""
-    modified = tmp_path / "es_systems.cfg"
-    modified.write_bytes(
-        DEFAULT_CATALOG.read_bytes().replace(
-            b"/userdata/roms/nes", b"/userdata/roms/foreign"
-        )
-    )
-    with pytest.raises(CatalogError, match="provenance"):
-        load_catalog(modified)
 
 
 def test_effective_mount_inspection_rejects_unknown_writable_and_shadowing() -> None:

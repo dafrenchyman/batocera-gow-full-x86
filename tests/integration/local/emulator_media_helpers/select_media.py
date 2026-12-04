@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from batocera_gow.runtime.emulator_probe import EmulatorProbe
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
 
 
 def main() -> None:

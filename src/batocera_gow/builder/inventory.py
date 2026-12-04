@@ -2,7 +2,6 @@
 
 import argparse
 import base64
-import hashlib
 import json
 import os
 import shlex
@@ -12,11 +11,12 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
-from typing import NotRequired, TypedDict
+from typing import IO, NotRequired, TypedDict
 
 from batocera_gow.provenance import project_mounts
 
 BUILDER_PYTHON = "/opt/batocera-gow/bin/python"
+INVENTORY_SCHEMA = 2
 
 
 class Entry(TypedDict):
@@ -29,7 +29,6 @@ class Entry(TypedDict):
     mtime_ns: NotRequired[int]
     xattrs: dict[str, str]
     size: NotRequired[int]
-    sha256: NotRequired[str]
     target: NotRequired[str]
     device: NotRequired[list[int]]
     hardlinks: NotRequired[list[str]]
@@ -95,8 +94,6 @@ def read_snapshot(path: Path) -> Snapshot:
         }
         if "size" in data:
             entry["size"] = integer(data["size"])
-        if "sha256" in data:
-            entry["sha256"] = string(data["sha256"])
         if "target" in data:
             entry["target"] = string(data["target"])
         if "device" in data:
@@ -118,13 +115,29 @@ def read_snapshot(path: Path) -> Snapshot:
     return {"schema": integer(document.get("schema")), "entries": entries}
 
 
-def digest_file(path: Path) -> str:
-    """Hash file bytes in bounded chunks without interpreting archive content."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _compare_streams(
+    original: IO[bytes], candidate: IO[bytes], *, message: str
+) -> None:
+    """Compare file streams in bounded chunks, including trailing candidate bytes."""
+    while True:
+        block = original.read(4 * 1024 * 1024)
+        if candidate.read(len(block) if block else 1) != block:
+            raise ValueError(message)
+        if not block:
+            return
+
+
+def compare_file(reference: Path, candidate: Path) -> None:
+    """Compare original stock file bytes in bounded memory without following links."""
+    if (
+        not stat.S_ISREG(reference.lstat().st_mode)
+        or not stat.S_ISREG(candidate.lstat().st_mode)
+        or reference.stat().st_size != candidate.stat().st_size
+    ):
+        message = "changed stock content or file type"
+        raise ValueError(message)
+    with reference.open("rb") as original, candidate.open("rb") as actual:
+        _compare_streams(original, actual, message="changed stock content")
 
 
 def checked_local(path: Path, project_root: Path) -> Path:
@@ -203,10 +216,9 @@ class Inventory:
         self.root: Path = root
 
     def capture(self) -> Snapshot:
-        """Capture ownership, nanosecond times, xattrs, links and content hashes."""
+        """Capture ownership, nanosecond times, xattrs and link relationships."""
         entries: dict[str, Entry] = {}
         groups: dict[tuple[int, int], list[str]] = {}
-        hashes: dict[tuple[int, int], str] = {}
         pending = [(self.root, "/")]
         while pending:
             path, name = pending.pop()
@@ -214,10 +226,7 @@ class Inventory:
             entry = _metadata(path, info, name)
             if stat.S_ISREG(info.st_mode):
                 inode = (info.st_dev, info.st_ino)
-                if inode not in hashes:
-                    hashes[inode] = digest_file(path)
                 entry["size"] = info.st_size
-                entry["sha256"] = hashes[inode]
                 groups.setdefault(inode, []).append(name)
             elif stat.S_ISLNK(info.st_mode):
                 # Path.readlink normalizes spelling; stock target text is exact.
@@ -236,12 +245,15 @@ class Inventory:
             if len(paths) > 1:
                 for name in paths:
                     entries[name]["hardlinks"] = sorted(paths)
-        return {"schema": 1, "entries": dict(sorted(entries.items()))}
+        return {"schema": INVENTORY_SCHEMA, "entries": dict(sorted(entries.items()))}
 
     @staticmethod
     def compare(reference: Snapshot, candidate: Snapshot) -> dict[str, int]:
         """Refuse stock changes or additions outside isolated integration roots."""
-        if reference["schema"] != 1 or candidate["schema"] != 1:
+        if (
+            reference["schema"] != INVENTORY_SCHEMA
+            or candidate["schema"] != INVENTORY_SCHEMA
+        ):
             message = "unsupported inventory schema"
             raise ValueError(message)
         old, new = reference["entries"], candidate["entries"]
@@ -273,6 +285,52 @@ class Inventory:
         if errors:
             raise ValueError("\n".join(errors))
         return {"verified_stock_paths": len(old), "added_paths": len(new) - len(old)}
+
+    @staticmethod
+    def compare_archive(
+        archive: Path, reference: Snapshot, root: Path
+    ) -> dict[str, int]:
+        """Compare all stock metadata and stream original file bytes directly.
+
+        The assembly's original stock archive is the read-only reference until
+        saved-image verification finishes. No duplicate reference tree is needed.
+        Added project files are checked for allowed placement, not fingerprinted.
+        """
+        result = Inventory.compare(reference, Inventory(root).capture())
+        seen: set[str] = set()
+        with tarfile.open(archive, "r|*") as stock:
+            for member in stock:
+                name = "/" + str(PurePosixPath(member.name)).removeprefix("./")
+                if name == "/.":
+                    name = "/"
+                if name not in reference["entries"]:
+                    message = f"unexpected original archive path: {name}"
+                    raise ValueError(message)
+                if not member.isfile():
+                    continue
+                seen.add(name)
+                original = stock.extractfile(member)
+                if original is None:
+                    message = f"original stock bytes missing: {name}"
+                    raise ValueError(message)
+                with original, (root / name.lstrip("/")).open("rb") as candidate:
+                    _compare_streams(
+                        original,
+                        candidate,
+                        message=f"changed stock content: {name}",
+                    )
+        regular = {
+            name
+            for name, entry in reference["entries"].items()
+            if entry["type"] == stat.S_IFREG
+        }
+        # Hardlink records carry no payload; their canonical sibling does.
+        for name in regular - seen:
+            links = reference["entries"][name].get("hardlinks", [])
+            if not any(link in seen for link in links):
+                message = f"original stock bytes missing: {name}"
+                raise ValueError(message)
+        return result
 
 
 def saved_image_layer(archive: Path, output: Path) -> Path:
@@ -320,6 +378,8 @@ def verify_image(  # noqa: PLR0913
     *,
     project_root: Path,
     docker: list[str],
+    stock_root: Path,
+    stock_share: Path | None = None,
 ) -> dict[str, object]:
     """Save an exact image and compare its sole layer in a networkless builder.
 
@@ -330,12 +390,24 @@ def verify_image(  # noqa: PLR0913
         output: Fresh owned verification destination.
         project_root: Explicit independent checkout root.
         docker: Configured Docker argv, borrowed from the command boundary.
+        stock_root: Original stock archive retained by the current assembly.
+        stock_share: Original SHARE archive when verifying a packaged image.
 
     Returns:
         Stock comparison counts and the verified image selector.
     """
     output = checked_local(output, project_root)
     reference = checked_local(reference, project_root)
+    stock_root = checked_local(stock_root, project_root)
+    share_mounts: list[str] = []
+    share_arguments: list[str] = []
+    if stock_share is not None:
+        stock_share = checked_local(stock_share, project_root)
+        share_mounts = [
+            "--mount",
+            f"type=bind,src={stock_share},dst=/inputs/stock-share.tar,readonly",
+        ]
+        share_arguments = ["--stock-share", "/inputs/stock-share.tar"]
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         message = "verification output must be fresh"
@@ -361,6 +433,9 @@ def verify_image(  # noqa: PLR0913
             f"type=bind,src={output},dst=/work",
             "--mount",
             f"type=bind,src={reference},dst=/inputs/reference.json,readonly",
+            "--mount",
+            f"type=bind,src={stock_root},dst=/inputs/stock-root.tar,readonly",
+            *share_mounts,
             "--entrypoint",
             BUILDER_PYTHON,
             builder,
@@ -374,6 +449,9 @@ def verify_image(  # noqa: PLR0913
             "--saved-image",
             "--reference",
             "/inputs/reference.json",
+            "--stock-root",
+            "/inputs/stock-root.tar",
+            *share_arguments,
             "--output",
             "/work",
         ],
@@ -394,6 +472,8 @@ def main() -> None:
     capture.add_argument("--output", required=True, type=Path)
     verify = commands.add_parser("verify")
     verify.add_argument("--reference", required=True, type=Path)
+    verify.add_argument("--stock-root", required=True, type=Path)
+    verify.add_argument("--stock-share", type=Path)
     verify.add_argument("--image", required=True)
     verify.add_argument("--builder", required=True)
     verify.add_argument("--output", type=Path)
@@ -402,6 +482,8 @@ def main() -> None:
     unpack.add_argument("--archive", required=True, type=Path)
     unpack.add_argument("--saved-image", action="store_true")
     unpack.add_argument("--reference", required=True, type=Path)
+    unpack.add_argument("--stock-root", required=True, type=Path)
+    unpack.add_argument("--stock-share", type=Path)
     unpack.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.command == "capture":
@@ -429,6 +511,8 @@ def main() -> None:
                     output,
                     project_root=project_root,
                     docker=docker,
+                    stock_root=args.stock_root,
+                    stock_share=args.stock_share,
                 ),
                 indent=2,
             )
@@ -462,7 +546,12 @@ def main() -> None:
         ],
         check=True,
     )
-    result = Inventory.compare(read_snapshot(args.reference), Inventory(root).capture())
+    result = Inventory.compare_archive(
+        archive=args.stock_root, reference=read_snapshot(args.reference), root=root
+    )
+    if args.stock_share is not None:
+        compare_file(args.stock_share, root / "opt/gow-full-x86/stock-share.tar")
+        result["share_verified"] = True
     (output / "inventory-verification.json").write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
     )

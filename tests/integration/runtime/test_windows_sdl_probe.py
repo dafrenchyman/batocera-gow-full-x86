@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.host.common import docker_command
+from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
 
 pytestmark = pytest.mark.runtime
 
@@ -83,6 +85,47 @@ def read_probe_records(stdout: str) -> list[dict[str, object]]:
     return records
 
 
+def selected_probe_stock(docker: list[str], image: str) -> StockContract:
+    """Read the opted-in image's stock Wine layout without retaining a container."""
+    __tracebackhide__ = True
+    selection_name = f"gow-windows-sdl-selection-{uuid.uuid4().hex}"
+    try:
+        selected = subprocess.run(  # noqa: S603 - Read immutable image configuration only.
+            [
+                *docker,
+                "run",
+                "--rm",
+                "--pull=never",
+                "--name",
+                selection_name,
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user=1000:1000",
+                "--entrypoint=/bin/cat",
+                image,
+                "/opt/gow-full-x86/image-selection.json",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=30,
+        )
+        if selected.returncode != 0:
+            pytest.fail("Cannot read the selected image configuration", pytrace=False)
+        value: object = json.loads(selected.stdout)
+        if not isinstance(value, dict):
+            pytest.fail("Invalid selected image configuration", pytrace=False)
+        stock = StockContract(ImageSelection.from_record(value))
+    except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError, TypeError):
+        pytest.fail("Cannot establish the selected stock Wine layout", pytrace=False)
+    finally:
+        remove_owned_probe(docker, selection_name)
+    return stock
+
+
 @pytest.fixture
 def windows_sdl_probe() -> ProbeRun:
     """Run the supplied executable with only disposable Wine state and no devices."""
@@ -108,6 +151,7 @@ def windows_sdl_probe() -> ProbeRun:
         docker = docker_command(os.environ)
     except ValueError:
         pytest.fail("Invalid Docker command selection", pytrace=False)
+    stock = selected_probe_stock(docker, image)
 
     def run(arguments: list[str]) -> tuple[int, list[dict[str, object]]]:
         """Capture JSON privately and remove only this invocation's container."""
@@ -133,7 +177,8 @@ def windows_sdl_probe() -> ProbeRun:
             "--env=WINEPREFIX=/home/retro/prefix",
             "--env=WINEARCH=win64",
             "--env=LD_LIBRARY_PATH=/usr/lib:/lib32:/usr/wine/wine-proton/lib/wine",
-            "--entrypoint=/usr/wine/wine-proton/bin/wine64",
+            "--env=SDL_DIRECTINPUT_ENABLED=0",
+            "--entrypoint=" + stock.wine,
             "--mount",
             f"type=bind,source={probe},target=/probe.exe,readonly",
             image,
@@ -164,6 +209,16 @@ def windows_sdl_probe() -> ProbeRun:
         assert runtime["platform"] == "Windows"
         assert runtime["sdl_version"] == {"major": 2, "minor": 32, "patch": 2}
         assert isinstance(runtime["backend_hints"], dict)
+        # Public SDL source commit, not a credential.
+        assert runtime["source_revision"] == (
+            "e11183ea6caa3ae4895f4bc54cad2bbb0e365417"  # pragma: allowlist secret
+        )
+        assert runtime["windows_message_pump"] == "PeekMessage-DispatchMessage"
+        hints = runtime["backend_hints"]
+        assert isinstance(hints, dict)
+        assert hints["SDL_DIRECTINPUT_ENABLED"] == "0"
+        assert "SDL_JOYSTICK_DIRECTINPUT" not in hints
+        assert "SDL_JOYSTICK_THREAD" in hints
         return result.returncode, records
 
     return run

@@ -10,10 +10,36 @@ from pathlib import Path
 
 import pytest
 
+from batocera_gow.runtime.selection import profile_selection
+from batocera_gow.runtime.stock_contract import StockContract
 from batocera_gow.runtime.xenia_wrapper import ReadinessError, WinebusReadiness
 from tests.integration.local.xenia_executable_fixtures.wine64 import initialize
 
 FIXTURES = Path(__file__).with_name("xenia_executable_fixtures")
+
+
+@pytest.mark.parametrize(
+    ("profile", "wine", "launcher"),
+    [
+        (
+            "batocera-v43.1-generic",
+            "/usr/wine/wine-proton/bin/wine64",
+            "/usr/bin/emulatorlauncher",
+        ),
+        (
+            "batocera-v44-v3",
+            "/usr/wine/wine-proton/bin/wine",
+            "/usr/bin/batocera-launch",
+        ),
+    ],
+)
+def test_selected_stock_wine_and_launcher_contract(
+    profile: str, wine: str, launcher: str
+) -> None:
+    """Keep the inspected Wine layout tied to release, not executable guessing."""
+    stock = StockContract(profile_selection(profile))
+    assert stock.wine == wine
+    assert stock.launcher == launcher
 
 
 @pytest.fixture
@@ -283,6 +309,32 @@ def test_main_blocks_stock_launcher_when_existing_prefix_is_not_ready(
     result = invoke_launcher(prefix, wine, environment)
     assert result.returncode == 1
     assert not (prefix.parent / "launched").exists()
+
+
+def test_ready_main_execs_stock_with_original_arguments_and_environment(
+    tmp_path: Path,
+    wine: Path,
+    environment: dict[str, str],
+) -> None:
+    """The private Wine-query policy must not escape into stock generation."""
+    prefix = tmp_path / "xbox360"
+    initialize(prefix, "")
+    result = invoke_launcher(prefix, wine, environment)
+    assert result.returncode == 0
+    observed = json.loads((prefix.parent / "launched").read_text(encoding="utf-8"))
+    assert observed == {
+        "arguments": [
+            "-system",
+            "xbox360",
+            "-rom",
+            "private game with spaces.iso",
+            "-p1index",
+            "0",
+        ],
+        "preload": environment.get("LD_PRELOAD"),
+        "libraries": "/fixture/graphics:/fixture/wine",
+        "dll_policy": "dxgi=n,b",
+    }
 
 
 def test_concurrent_first_launches_initialize_one_prefix_only_once(

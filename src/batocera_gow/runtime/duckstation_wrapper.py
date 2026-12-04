@@ -89,7 +89,12 @@ def launch(
         ValueError: If the generated renderer or discovery result is invalid.
     """
     forwarded = list(arguments)
-    if renderer(settings) == "OpenGL":
+    # Stock44 explicitly chooses native Wayland after generation. X11 visuals
+    # cannot describe that surface. Legacy stock still selects xcb.
+    if (
+        renderer(settings) == "OpenGL"
+        and os.environ.get("QT_QPA_PLATFORM") != "wayland"
+    ):
         try:
             visual = discover()
         except OSError as error:

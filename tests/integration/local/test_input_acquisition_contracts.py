@@ -9,22 +9,23 @@ import base64
 import ctypes
 import errno
 import fcntl
-import hashlib
 import json
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from batocera_gow.runtime import input_transport as broker
-from batocera_gow.runtime import udev_input
+from batocera_gow.runtime import legacy_input as supervision
+from batocera_gow.runtime.native_transport_diagnostic import TransportDiagnostic
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
 
@@ -91,9 +92,8 @@ class AcquisitionEnvironment:
         self.cmdline.write_bytes(
             b"/usr/bin/python3\0/opt/gow-full-x86/emulator_probe.py\0"
         )
-        self.classifier: Path = root / "udevadm"
-        self.classifier.write_bytes(b"independent-classifier-fixture\n")
         self.records: Path = root / "udev-data"
+        self.keyboard_codes: tuple[int, ...] = ()
         self.records.mkdir(mode=0o700)
         self.label: bytes = b"ordinary controller"
         self.identity: tuple[int, ...] = (3, 4, 5, 6)
@@ -132,10 +132,6 @@ class AcquisitionEnvironment:
             return ProbeExecutable(sys.executable)
         return path
 
-    def classifier_path(self, value: str | os.PathLike[str]) -> Path:
-        """Supply classifier bytes for the real publisher's digest checks."""
-        return self.classifier if str(value) == "/usr/bin/udevadm" else Path(value)
-
     def open(
         self,
         path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
@@ -169,6 +165,13 @@ class AcquisitionEnvironment:
         os.fstat(descriptor)
         if self.ioctl_error is not None:
             raise OSError(self.ioctl_error, "kernel ioctl refused")
+        if request == 0x80204521:
+            assert isinstance(data, bytearray)
+            data[:] = bytes(32)
+            for code in self.keyboard_codes:
+                if 0 <= code < 256:
+                    data[code // 8] |= 1 << (code % 8)
+            return 0
         if isinstance(data, array.array):
             data[:] = array.array("H", self.identity)
         else:
@@ -218,10 +221,17 @@ class AcquisitionEnvironment:
             command, int(failed), b"", b"fixture notification failed" if failed else b""
         )
 
-    def source(self, *, suite: bool = False) -> broker.Source:
+    def source(
+        self, *, suite: bool = False, publish_shortcuts: bool = False
+    ) -> broker.Source:
         """Transfer a freshly duplicated creator to production acquisition."""
         return broker.Source(
-            self.process, (19, os.dup(self.creator)), "input7", os.getgid(), suite=suite
+            self.process,
+            (19, os.dup(self.creator)),
+            "input7",
+            os.getgid(),
+            suite=suite,
+            publish_shortcuts=publish_shortcuts,
         )
 
     def close(self) -> None:
@@ -242,7 +252,6 @@ def acquisition(
         monkeypatch.setattr(broker, "EventNode", environment.node)
         monkeypatch.setattr(broker.LIBC, "syscall", environment.syscall)
         monkeypatch.setattr(fcntl, "ioctl", environment.ioctl)
-        monkeypatch.setattr(udev_input, "Path", environment.classifier_path)
         monkeypatch.setattr(os, "open", environment.open)
         monkeypatch.setattr(subprocess, "run", environment.run)
         yield environment
@@ -259,7 +268,7 @@ def assert_closed(descriptors: list[int]) -> None:
 
 
 @pytest.mark.parametrize("owned_node", [False, True])
-def test_semantic_acquisition_retains_reader_and_keeps_private_pins_out_of_summary(
+def test_shortcut_acquisition_retains_reader_and_keeps_private_pins_out_of_summary(
     acquisition: AcquisitionEnvironment, *, owned_node: bool
 ) -> None:
     """Ordinary devices retain readable data but receive no invented classification."""
@@ -275,7 +284,7 @@ def test_semantic_acquisition_retains_reader_and_keeps_private_pins_out_of_summa
             "name": "ordinary controller",
             "node": str(acquisition.root / "dev/input/event9"),
             "source_pid": os.getpid(),
-            "role": "semantic",
+            "role": "shortcut",
         }
         assert list(acquisition.records.iterdir()) == []
         assert acquisition.notifications == []
@@ -290,23 +299,392 @@ def test_semantic_acquisition_retains_reader_and_keeps_private_pins_out_of_summa
     assert acquisition.process.valid()
 
 
+def test_legacy_broker_publishes_owned_shortcut_and_revokes_before_closing(
+    acquisition: AcquisitionEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy discovery advertises a real acquired keyboard through owned teardown."""
+    acquisition.keyboard_codes = (139,)
+
+    def application(process: broker.OwnedProcess, uid: int, gid: int) -> None:
+        """Model only the appliance credential boundary absent on this test host."""
+        assert process.valid()
+        assert uid == os.getuid()
+        assert gid == os.getgid()
+
+    monkeypatch.setattr(supervision, "verify_application", application)
+    owner = supervision.Broker(
+        ["fixture-legacy-session"],
+        (os.getuid(), os.getgid()),
+        broker.start_process,
+        lambda: 0.0,
+        lambda _seconds: None,
+    )
+    source: broker.Source | None = None
+    try:
+        owner.acquire_source(
+            acquisition.process,
+            Path(f"/proc/{os.getpid()}/fd/{acquisition.creator}"),
+            Path(os.devnull).stat().st_rdev,
+        )
+        source = owner.sources["input7"]
+        assert source.reader is not None
+        assert source.creator is not None
+        transferred = [source.reader, source.creator]
+        record = acquisition.records / "c13:73"
+        assert record.read_bytes() == b"E:ID_INPUT=1\nE:ID_INPUT_KEY=1\n"
+        assert [event["ACTION"] for event in acquisition.notifications] == ["add"]
+        assert source.summary()["role"] == "shortcut"
+        assert source.summary()["udev_properties"] == {
+            "ID_INPUT": "1",
+            "ID_INPUT_KEY": "1",
+        }
+        boundaries: list[tuple[bool, bool]] = []
+
+        def withdrawing(action: str) -> None:
+            assert action == "remove"
+            for descriptor in transferred:
+                os.fstat(descriptor)
+            boundaries.append((acquisition.nodes[0].path.exists(), record.exists()))
+
+        acquisition.on_notification = withdrawing
+        owner.revoke("input7")
+        assert boundaries == [(True, False)]
+        assert not owner.sources
+        assert not record.exists()
+        assert not acquisition.nodes[0].path.exists()
+        assert_closed(transferred)
+        assert acquisition.process.valid()
+    finally:
+        owner.close_sources()
+
+
+def test_legacy_loop_withdraws_publication_after_original_creator_exit(
+    acquisition: AcquisitionEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real creator exit drives production revoke before borrowed pins close."""
+    acquisition.keyboard_codes = (139,)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    application = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    acquisition.process.close()
+    acquisition.process = broker.OwnedProcess(child.pid)
+    owner = supervision.Broker(
+        ["fixture-legacy-session"],
+        (os.getuid(), os.getgid()),
+        broker.start_process,
+        lambda: 0.0,
+        lambda _seconds: setattr(owner, "stopping", True),
+    )
+    tree = broker.ProcessTree(application)
+    owner.tree = tree
+    owner.closing_deadline = 1.0
+    monkeypatch.setattr(broker, "STATUS", acquisition.root / "transport-status.json")
+    try:
+        source = acquisition.source(publish_shortcuts=True)
+        owner.sources[source.sysname] = source
+        assert (acquisition.records / "c13:73").is_file()
+        assert child.stdin is not None
+        child.stdin.close()
+        assert child.wait(timeout=3) == 0
+        assert not source.valid()
+        parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with parent, peer:
+            assert owner.supervise_loop(application, application, parent) == (
+                128 + signal.SIGTERM
+            )
+        assert not owner.sources
+        assert not list(acquisition.records.iterdir())
+        assert not acquisition.nodes[0].path.exists()
+        assert [event["ACTION"] for event in acquisition.notifications] == [
+            "add",
+            "remove",
+        ]
+        assert not broker.live(acquisition.process.fd)
+    finally:
+        owner.close_sources()
+        tree.close()
+        for process in (child, application):
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=3)
+
+
+@contextmanager
+def legacy_fault_children(
+    acquisition: AcquisitionEnvironment,
+) -> Iterator[tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]]:
+    """Own real creator/application children and pin the creator independently."""
+    with ExitStack() as cleanup:
+        creator = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        cleanup.callback(creator.wait, timeout=3)
+        cleanup.callback(creator.terminate)
+        assert creator.stdin is not None
+        cleanup.callback(creator.stdin.close)
+        application = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        cleanup.callback(application.wait, timeout=3)
+        cleanup.callback(application.terminate)
+        acquisition.process.close()
+        acquisition.process = broker.OwnedProcess(creator.pid)
+        yield creator, application
+
+
+@contextmanager
+def acknowledged_final(
+    owner: supervision.Broker,
+    source: broker.Source,
+    acquisition: AcquisitionEnvironment,
+) -> Iterator[tuple[socket.socket, socket.socket]]:
+    """Keep a real transferred reader live across acknowledged source withdrawal."""
+    with ExitStack() as cleanup:
+        parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        cleanup.enter_context(parent)
+        cleanup.enter_context(peer)
+        owner.sources[source.sysname] = source
+        owner.connection = parent
+        cleanup.callback(owner.close_sources)
+        assert source.final
+        broker.send_message(peer, {"op": "ready"})
+        owner.receive_worker_messages(parent)
+        owner.handoff_sources(parent)
+        received = array.array("i")
+        data, ancillary, _flags, _address = peer.recvmsg(
+            8192, socket.CMSG_SPACE(received.itemsize)
+        )
+        for level, kind, payload in ancillary:
+            assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+            received.frombytes(payload)
+        for descriptor in received:
+            cleanup.callback(os.close, descriptor)
+        assert len(received) == 1
+        assert json.loads(data) == {"op": "add", "source": source.sysname}
+        broker.send_message(peer, {"op": "source_ready", "source": source.sysname})
+        owner.receive_worker_messages(parent)
+        owner.publish()
+        assert json.loads(broker.STATUS.read_text())["ready"] is True
+        transferred = [source.creator, source.reader]
+        yield parent, peer
+        assert json.loads(peer.recv(8192)) == {
+            "op": "remove",
+            "source": source.sysname,
+        }
+        for transferred_descriptor in transferred:
+            assert transferred_descriptor is not None
+            assert_closed([transferred_descriptor])
+        os.fstat(received[0])
+        assert json.loads(broker.STATUS.read_text())["ready"] is False
+        assert not owner.sources
+        assert not list(acquisition.records.iterdir())
+        assert not acquisition.nodes[0].path.exists()
+        assert [event["ACTION"] for event in acquisition.notifications] == [
+            "add",
+            "remove",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("phase_status", "terminal", "expected_error"),
+    [
+        pytest.param("terminal-fault", True, None, id="legacy-fault"),
+        pytest.param("running", True, None, id="running-terminal"),
+        pytest.param("passed", True, None, id="passed-terminal"),
+        pytest.param(
+            "terminal-fault",
+            False,
+            "input transport readiness timed out",
+            id="nonterminal-fault",
+        ),
+        pytest.param(
+            "failed", True, "input transport readiness timed out", id="failed-terminal"
+        ),
+        pytest.param(
+            "aborted",
+            True,
+            "input transport readiness timed out",
+            id="aborted-terminal",
+        ),
+        pytest.param(
+            "passed",
+            False,
+            "input transport readiness timed out",
+            id="nonterminal-passed",
+        ),
+        pytest.param(
+            "terminal-fault",
+            True,
+            "input worker closed while application remained running",
+            id="worker-closing-bound",
+        ),
+    ],
+)
+def test_legacy_diagnostic_withdrawal_preserves_lifecycle_deadlines(
+    acquisition: AcquisitionEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+    phase_status: str,
+    expected_error: str | None,
+    *,
+    terminal: bool,
+) -> None:
+    """A real final-creator exit must not restart startup after successful handoff."""
+    acquisition.label = b"batocera hotkeys"
+    with legacy_fault_children(acquisition) as (creator, application):
+        elapsed = 0.0
+        phase_calls = 0
+        closing_failure = expected_error == (
+            "input worker closed while application remained running"
+        )
+
+        def sleep(seconds: float) -> None:
+            nonlocal elapsed
+            elapsed += seconds
+            if phase_calls == 2 and not closing_failure:
+                application.terminate()
+                application.wait(timeout=3)
+
+        owner = supervision.Broker(
+            ["fixture-legacy-session"],
+            (os.getuid(), os.getgid()),
+            broker.start_process,
+            lambda: elapsed,
+            sleep,
+        )
+        tree = broker.ProcessTree(application)
+        owner.tree = tree
+        monkeypatch.setattr(
+            broker, "STATUS", acquisition.root / "transport-status.json"
+        )
+        monkeypatch.setattr(owner, "discover", lambda: None)
+        try:
+            source = acquisition.source(publish_shortcuts=True)
+            with acknowledged_final(owner, source, acquisition) as (parent, peer):
+                diagnostic = TransportDiagnostic.__new__(TransportDiagnostic)
+                diagnostic.status, diagnostic.terminal = "running", False
+                owner.transport = diagnostic
+
+                def complete_phase() -> None:
+                    """Supply the diagnostic result, retaining real revoke/poll/IPC."""
+                    nonlocal elapsed, phase_calls
+                    phase_calls += 1
+                    if phase_calls == 1:
+                        elapsed = 31.0
+                        creator.kill()
+                        assert creator.wait(timeout=3) == -signal.SIGKILL
+                        assert not source.valid()
+                        diagnostic.status, diagnostic.terminal = phase_status, terminal
+                        if closing_failure:
+                            peer.shutdown(socket.SHUT_WR)
+                    elif closing_failure and phase_calls == 3:
+                        closing_deadline = owner.closing_deadline
+                        assert closing_deadline is not None
+                        assert closing_deadline == pytest.approx(35.05)
+                        elapsed = closing_deadline
+
+                monkeypatch.setattr(owner, "tick_diagnostic", complete_phase)
+                # Both real poll targets remain live through the post-revoke
+                # deadline check; neither exit shortcut can hide a false timeout.
+                if expected_error is None:
+                    assert owner.supervise_loop(application, application, parent) == (
+                        -signal.SIGTERM
+                    )
+                else:
+                    with pytest.raises(RuntimeError, match=expected_error):
+                        owner.supervise_loop(application, application, parent)
+                    assert application.poll() is None
+        finally:
+            tree.close()
+
+
+@pytest.mark.parametrize(
+    ("publish_shortcuts", "keys", "published"),
+    [
+        (False, (139,), False),
+        (True, (), False),
+        (True, (0,), False),
+        (True, (1,), True),
+        (True, (139,), True),
+        (True, (255,), True),
+        (True, (256,), False),
+        (True, (316,), False),
+    ],
+)
+def test_shortcut_publication_requires_legacy_policy_and_real_keyboard_keys(
+    acquisition: AcquisitionEnvironment,
+    *,
+    publish_shortcuts: bool,
+    keys: tuple[int, ...],
+    published: bool,
+) -> None:
+    """Metadata capability dispatch neither consumes events nor classifies buttons."""
+    acquisition.keyboard_codes = keys
+    source = acquisition.source(publish_shortcuts=publish_shortcuts)
+    record = acquisition.records / "c13:73"
+    try:
+        assert source.reader is not None
+        assert os.read(source.reader, 64) == b"unconsumed-event-data"
+        assert record.exists() is published
+        assert source.summary().get("udev_properties") == (
+            {"ID_INPUT": "1", "ID_INPUT_KEY": "1"} if published else None
+        )
+        assert [event["ACTION"] for event in acquisition.notifications] == (
+            ["add"] if published else []
+        )
+    finally:
+        source.close()
+    assert not record.exists()
+    assert not acquisition.nodes[0].path.exists()
+    assert [event["ACTION"] for event in acquisition.notifications] == (
+        ["add", "remove"] if published else []
+    )
+
+
+@pytest.mark.parametrize("failure", ["wrong-class", "borrowed-node"])
+def test_legacy_keyboard_publication_refuses_unproved_class_or_node(
+    acquisition: AcquisitionEnvironment, failure: str
+) -> None:
+    """A legacy opt-in cannot fabricate classification or adopt an existing node."""
+    acquisition.keyboard_codes = (139,)
+    if failure == "wrong-class":
+        acquisition.classification = "ID_INPUT=1\nID_INPUT_JOYSTICK=1\n"
+    else:
+        acquisition.created = False
+    with pytest.raises(RuntimeError):
+        acquisition.source(publish_shortcuts=True)
+    assert not list(acquisition.records.iterdir())
+    assert not acquisition.notifications
+    assert acquisition.nodes[0].path.exists() is (failure == "borrowed-node")
+    assert_closed([*acquisition.nodes[0].opened, *acquisition.duplicates])
+
+
 @pytest.mark.parametrize("suite", [False, True])
 def test_owned_final_device_publishes_required_key_class_and_withdraws_it(
     acquisition: AcquisitionEnvironment, *, suite: bool
 ) -> None:
     """A final hotkey device publishes classifier-derived keys, not joystick flags."""
     acquisition.label = b"batocera hotkeys"
-    source = acquisition.source(suite=suite)
+    source = acquisition.source(suite=suite, publish_shortcuts=True)
     record = acquisition.records / "c13:73"
     try:
         assert record.read_bytes() == b"E:ID_INPUT=1\nE:ID_INPUT_KEY=1\n"
         summary = source.summary()
         assert summary["role"] == "final"
         assert summary["udev_properties"] == {"ID_INPUT": "1", "ID_INPUT_KEY": "1"}
-        assert (
-            summary["udev_classifier_sha256"]
-            == hashlib.sha256(b"independent-classifier-fixture\n").hexdigest()
-        )
+        assert summary["udev_classifier_path"] == "/usr/bin/udevadm"
         assert set(summary) == {
             "sysname",
             "name",
@@ -314,7 +692,7 @@ def test_owned_final_device_publishes_required_key_class_and_withdraws_it(
             "source_pid",
             "role",
             "udev_properties",
-            "udev_classifier_sha256",
+            "udev_classifier_path",
         }
         assert acquisition.notifications[0]["ACTION"] == "add"
         assert acquisition.notifications[0]["DEVNAME"] == str(acquisition.nodes[0].path)
@@ -329,13 +707,14 @@ def test_owned_final_device_publishes_required_key_class_and_withdraws_it(
 def test_suite_gamepad_requires_full_identity_and_stock_joystick_class(
     acquisition: AcquisitionEnvironment,
 ) -> None:
-    """The configured probe pad remains semantic but gains actual parsed metadata."""
+    """The configured probe pad remains shortcut but gains actual parsed metadata."""
     acquisition.label = b"suite controller"
     acquisition.classification = "ID_INPUT=1\nID_INPUT_JOYSTICK=1\n"
-    source = acquisition.source(suite=True)
+    acquisition.keyboard_codes = (139,)
+    source = acquisition.source(suite=True, publish_shortcuts=True)
     try:
         assert source.valid()
-        assert source.summary()["role"] == "semantic"
+        assert source.summary()["role"] == "shortcut"
         assert source.summary()["udev_properties"] == {
             "ID_INPUT": "1",
             "ID_INPUT_JOYSTICK": "1",
@@ -356,18 +735,20 @@ def test_invalid_utf8_device_label_is_public_metadata_not_a_decode_failure(
     source = acquisition.source()
     try:
         assert source.summary()["name"] == "controller-\ufffd"
-        assert source.summary()["role"] == "semantic"
+        assert source.summary()["role"] == "shortcut"
         assert acquisition.notifications == []
     finally:
         source.close()
 
 
+@pytest.mark.parametrize("shortcut", [False, True])
 @pytest.mark.parametrize("failure", ["revoked", "notification"])
 def test_publication_failure_rolls_back_node_reader_creator_and_metadata(
-    acquisition: AcquisitionEnvironment, failure: str
+    acquisition: AcquisitionEnvironment, failure: str, *, shortcut: bool
 ) -> None:
     """No consumer-visible record survives a failed live check or advertisement."""
-    acquisition.label = b"batocera hotkeys"
+    acquisition.label = b"ordinary keyboard" if shortcut else b"batocera hotkeys"
+    acquisition.keyboard_codes = (139,)
     expected: type[Exception] = RuntimeError
     if failure == "revoked":
 
@@ -380,18 +761,26 @@ def test_publication_failure_rolls_back_node_reader_creator_and_metadata(
         acquisition.failed_notification = "add"
     creator = os.dup(acquisition.creator)
     with pytest.raises(expected, match=r"ownership lost|fake-udev add failed"):
-        broker.Source(acquisition.process, (19, creator), "input7", 42)
+        broker.Source(
+            acquisition.process,
+            (19, creator),
+            "input7",
+            42,
+            publish_shortcuts=shortcut,
+        )
     assert not acquisition.nodes[0].path.exists()
     assert list(acquisition.records.iterdir()) == []
     assert_closed([creator, *acquisition.nodes[0].opened, *acquisition.duplicates])
 
 
+@pytest.mark.parametrize("shortcut", [False, True])
 def test_failed_withdrawal_still_revokes_source_and_closes_all_owned_resources(
-    acquisition: AcquisitionEnvironment,
+    acquisition: AcquisitionEnvironment, *, shortcut: bool
 ) -> None:
     """Metadata withdrawal precedes node deletion even when notification fails."""
-    acquisition.label = b"batocera hotkeys"
-    source = acquisition.source()
+    acquisition.label = b"ordinary keyboard" if shortcut else b"batocera hotkeys"
+    acquisition.keyboard_codes = (139,)
+    source = acquisition.source(publish_shortcuts=shortcut)
     assert source.creator is not None
     assert source.reader is not None
     transferred = [source.creator, source.reader]
@@ -429,7 +818,9 @@ def test_missing_kernel_identity_closes_creator_before_any_node_allocation(
     (acquisition.event / "dev").unlink()
     creator = os.dup(acquisition.creator)
     with pytest.raises(FileNotFoundError, match="dev"):
-        broker.Source(acquisition.process, (19, creator), "input7", 42)
+        broker.Source(
+            acquisition.process, (19, creator), "input7", 42, publish_shortcuts=False
+        )
     assert_closed([creator])
     assert acquisition.nodes == []
     assert acquisition.notifications == []
@@ -466,7 +857,14 @@ def test_metadata_is_refused_for_borrowed_nodes_without_deleting_them(
     acquisition.created = False
     creator = os.dup(acquisition.creator)
     with pytest.raises(RuntimeError, match="preexisting input node"):
-        broker.Source(acquisition.process, (19, creator), "input7", 42, suite=True)
+        broker.Source(
+            acquisition.process,
+            (19, creator),
+            "input7",
+            42,
+            suite=True,
+            publish_shortcuts=False,
+        )
     node = acquisition.nodes[0]
     assert node.path.read_bytes() == b"unconsumed-event-data"
     assert_closed([creator, *node.opened])
@@ -485,7 +883,14 @@ def test_wrong_stock_class_refuses_publication_and_closes_acquired_resources(
     )
     creator = os.dup(acquisition.creator)
     with pytest.raises(RuntimeError, match="lacks required stock input classification"):
-        broker.Source(acquisition.process, (19, creator), "input7", 42, suite=suite)
+        broker.Source(
+            acquisition.process,
+            (19, creator),
+            "input7",
+            42,
+            suite=suite,
+            publish_shortcuts=False,
+        )
     assert_closed([creator, *acquisition.nodes[0].opened, *acquisition.duplicates])
     assert not acquisition.nodes[0].path.exists()
     assert list(acquisition.records.iterdir()) == []
@@ -519,7 +924,9 @@ def test_acquisition_rechecks_ownership_before_reading_or_advertising_events(
         expected = OSError
     creator = os.dup(acquisition.creator)
     with pytest.raises(expected):
-        broker.Source(acquisition.process, (19, creator), "input7", 42)
+        broker.Source(
+            acquisition.process, (19, creator), "input7", 42, publish_shortcuts=False
+        )
     assert_closed([creator, *acquisition.nodes[0].opened])
     assert not acquisition.nodes[0].path.exists()
     assert acquisition.notifications == []
@@ -667,7 +1074,7 @@ def test_reacquiring_a_closed_source_refuses_without_allocating_an_event_node(
     source = acquisition.source()
     source.close()
     with pytest.raises(RuntimeError, match="creator was already closed"):
-        source.acquire(42, suite=False)
+        source.acquire(42, suite=False, publish_shortcuts=False)
     assert len(acquisition.nodes) == 1
     assert not acquisition.nodes[0].path.exists()
 

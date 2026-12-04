@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Inspect the selected Docker argv and consume mounted stock bytes."""
 
-import hashlib
 import json
 import os
 import sys
@@ -27,13 +26,12 @@ def main() -> None:
         next(src for src, dst in mounts.items() if dst == "/inputs/stock_root")
     )
     output = Path(next(src for src, dst in mounts.items() if dst == "/work"))
-    digest = hashlib.sha256(stock.read_bytes()).hexdigest()
-    (output / "consumed-stock.sha256").write_text(digest, encoding="utf-8")
+    (output / "consumed-stock").write_bytes(stock.read_bytes())
     exit_code = int(os.environ["BUILD_FIXTURE_DOCKER_EXIT"])
     if exit_code:
         raise SystemExit(exit_code)
     (output / "package-manifest.json").write_text(
-        json.dumps({"consumed_stock_sha256": digest}), encoding="utf-8"
+        json.dumps({"verified_stock_paths": 1}), encoding="utf-8"
     )
 
 

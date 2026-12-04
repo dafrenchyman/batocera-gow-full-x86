@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import TypedDict
 
-from batocera_gow.runtime.emulator_probe import (
+from batocera_gow.runtime.diagnostics.emulator_probe import (
     SDLGamepadDiscovery,
     gamepad_device_observation,
 )

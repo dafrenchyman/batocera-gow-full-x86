@@ -64,7 +64,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = HostSettings.resolve(env_file=args.env_file, overrides=overrides)
         if args.operation == "catalog":
             catalog = load_catalog(
-                args.project_root / "tests/assets/media/stock-es_systems.cfg"
+                args.project_root / "tests/assets/media/stock-es_systems-v43.1.cfg"
             )
             if args.system:
                 system = catalog.system(args.system)
@@ -74,14 +74,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "directory": system.directory,
                         "extensions": system.extensions,
                         "backends": system.backends,
-                        "stock_sha256": catalog.sha256,
+                        "catalog_id": catalog.catalog_id,
                     }
                 )
             else:
                 _write_json(
                     {
                         "counts": catalog.counts(),
-                        "stock_sha256": catalog.sha256,
+                        "catalog_id": catalog.catalog_id,
                         "native_qualified": 0,
                     }
                 )
@@ -89,7 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_json(ContentRoots.from_environment(settings.values).wolf_mounts())
         elif args.operation == "select":
             catalog = load_catalog(
-                args.project_root / "tests/assets/media/stock-es_systems.cfg"
+                args.project_root / "tests/assets/media/stock-es_systems-v43.1.cfg"
             )
             eligible = inspect_media(catalog.system(args.system), args.roms_view)
             if not eligible.candidates:
@@ -108,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.record,
                 args.roms_view,
                 catalog_path=args.project_root
-                / "tests/assets/media/stock-es_systems.cfg",
+                / "tests/assets/media/stock-es_systems-v43.1.cfg",
             )
             _write_json(
                 {"status": "private identity reproduced", "native_executed": False}

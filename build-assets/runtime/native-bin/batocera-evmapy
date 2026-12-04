@@ -1,0 +1,3 @@
+#!/bin/sh
+# Only native session PATH selects this additive adapter; stock bytes stay intact.
+exec /usr/bin/python3 -E -s -B /opt/gow-full-x86/stock_shortcut_service.py "$@"

@@ -1,6 +1,7 @@
 """Leave a real damaged contribution for the consumer's combine operation."""
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from coverage import Coverage, CoverageData
@@ -12,11 +13,14 @@ def test_contribution() -> None:
     assert measurement is not None
     measurement.json_report(outfile="coverage.json")
     data = CoverageData(".coverage.contribution")
-    data.add_arcs({"src/batocera_gow/application.py": []})
-    data.write()
+    try:
+        data.add_arcs({"src/batocera_gow/application.py": []})
+        data.write()
+    finally:
+        data.close(force=True)
     fragment = Path("fragment-kind").read_text(encoding="utf-8")
     if fragment == "missing-schema":
-        with sqlite3.connect(data.data_filename()) as connection:
+        with closing(sqlite3.connect(data.data_filename())) as connection, connection:
             connection.execute("DELETE FROM coverage_schema")
     elif fragment == "empty":
         Path(data.data_filename()).write_bytes(b"")

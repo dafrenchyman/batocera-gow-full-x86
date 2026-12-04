@@ -1,16 +1,22 @@
 """Case declarations and qualification transitions, not a native runner."""
 
 import json
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal
 
 from batocera_gow.runtime.media_catalog import (
     CatalogError,
     array,
+    emulator_cases,
     load_catalog,
     object_record,
     text,
+)
+from batocera_gow.runtime.selection import (
+    LEGACY_SELECTION,
+    ImageSelection,
+    profile_selection,
 )
 
 DEFAULT_CASES = Path("tests/assets/media/cases.json")
@@ -32,11 +38,12 @@ class CaseIdentity:
     variant: str
     catalog: str
     image: str
-    source: str
     media: str
     profile: str
     assertions: str
     firmware: str
+    image_profile: str = field(kw_only=True)
+    build_id: str = field(kw_only=True)
 
     def __post_init__(self) -> None:
         """Reject incomplete exact-input identities before evaluating any claim."""
@@ -47,6 +54,7 @@ class CaseIdentity:
         ):
             msg = "Qualification requires complete input identity"
             raise QualificationError(msg)
+        profile_selection(self.image_profile)
 
 
 @dataclass(frozen=True)
@@ -122,7 +130,7 @@ def evaluate_qualification(  # noqa: PLR0913 - independent use/distribution perm
     """Bind native results to inputs without promoting research or rights alone.
 
     Args:
-        identity: Actual image, source, media, backend and assertion identities.
+        identity: Actual build, image, media, backend and assertion identities.
         previous: Existing claim, which is invalidated when inputs change.
         observations: Validated native evidence, or None for no execution.
         use_authorized: Operator permission for this media's actual use.
@@ -175,7 +183,8 @@ def evaluate_qualification(  # noqa: PLR0913 - independent use/distribution perm
 def load_cases(
     path: Path = DEFAULT_CASES,
     *,
-    catalog_path: Path = Path("tests/assets/media/stock-es_systems.cfg"),
+    catalog_path: Path = Path("tests/assets/media/stock-es_systems-v43.1.cfg"),
+    selection: ImageSelection = LEGACY_SELECTION,
 ) -> tuple[ExecutableCase, ...]:
     """Load maintained unqualified declarations and verify stock backend/format ties.
 
@@ -186,13 +195,21 @@ def load_cases(
         CatalogError: If IDs, formats, mappings or initial dispositions disagree.
     """
     document = object_record(json.loads(path.read_text(encoding="utf-8")))
-    catalog = load_catalog(catalog_path)
-    if document.get("stock_catalog_sha256") != catalog.sha256:
+    catalog = load_catalog(catalog_path, selection=selection)
+    if (
+        object_record(document.get("stock_catalogs")).get(selection.profile)
+        != catalog.catalog_id
+    ):
         msg = "Case catalog provenance mismatch"
         raise CatalogError(msg)
     cases: list[ExecutableCase] = []
     for value in array(document.get("cases")):
         record = object_record(value)
+        profiles = record.get("image_profiles")
+        if profiles is not None and selection.profile not in [
+            text(value) for value in array(profiles)
+        ]:
+            continue
         system = catalog.system(text(record.get("system")))
         backend, core = text(record.get("backend")), text(record.get("core"))
         formats = tuple(text(value) for value in array(record.get("formats")))
@@ -233,14 +250,9 @@ def load_cases(
         (case.system, case.backend, case.core) for case in cases if case.required
     }
     if required != {
-        ("nes", "libretro", "fceumm"),
-        ("snes", "libretro", "snes9x"),
-        ("megadrive", "libretro", "genesisplusgx"),
-        ("atari2600", "libretro", "stella"),
-        ("psx", "duckstation", "duckstation"),
-        ("xbox", "xemu", "xemu"),
+        (case.system, case.backend, case.core) for case in emulator_cases(selection)
     }:
-        msg = "Required six-backend matrix changed"
+        msg = "Required selected-release backend matrix changed"
         raise CatalogError(msg)
     duckstation_variants = {
         (case.identifier, case.variant)

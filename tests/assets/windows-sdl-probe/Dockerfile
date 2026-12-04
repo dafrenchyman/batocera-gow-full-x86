@@ -8,15 +8,15 @@ ADD --checksum=sha256:72088c22cd7f73c403b3806fb21a18bed354e1defd0237413793b7b6c2
     https://codeload.github.com/libsdl-org/SDL/tar.gz/${SDL_REVISION} /tmp/sdl.tar.gz
 RUN mkdir -p /src/SDL && tar -xzf /tmp/sdl.tar.gz -C /src/SDL --strip-components=1 \
     && rm /tmp/sdl.tar.gz
-COPY CMakeLists.txt probe.c /src/probe/
+COPY CMakeLists.txt probe.c xenia-first-use.c /src/probe/
 RUN cmake -S /src/probe -B /build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows \
     -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
     -DSDL_SOURCE_DIR=/src/SDL -DSDL_SOURCE_REVISION=${SDL_REVISION} \
     && cmake --build /build --parallel 4 \
-    && mkdir /out && cp /build/windows-sdl-probe.exe /out/ \
+    && mkdir /out && cp /build/windows-sdl-probe.exe /build/xenia-first-use.exe /out/ \
     && cp /src/SDL/LICENSE.txt /out/SDL-LICENSE.txt \
-    && cp /src/probe/probe.c /src/probe/CMakeLists.txt /out/ \
+    && cp /src/probe/probe.c /src/probe/xenia-first-use.c /src/probe/CMakeLists.txt /out/ \
     && printf 'SDL source: %s\nSDL archive SHA256: %s\n' \
     # pragma: allowlist nextline secret -- Public SDL archive checksum verified above.
         "${SDL_REVISION}" '72088c22cd7f73c403b3806fb21a18bed354e1defd0237413793b7b6c21c5cca' > /out/BUILD-INFO.txt \

@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from batocera_gow.runtime import runtime, transport_probe
+from batocera_gow.runtime import runtime, session_environment
+from batocera_gow.runtime.diagnostics import transport_probe
 
 pytestmark = pytest.mark.runtime
 FIXTURES = Path(__file__).with_name("executable_fixtures")
@@ -27,7 +28,7 @@ def stock_container() -> None:
         pytest.skip("requires a disposable stock experiment container")
 
 
-def test_stock_context_aliases_keep_semantics_and_owned_restoration() -> None:
+def test_stock_context_aliases_keep_shortcuts_and_owned_restoration() -> None:
     """Pin the real stock command's aliases, then restore its absent context.
 
     This uses no input device or hotkey daemon. The stock CLI signals this
@@ -292,14 +293,15 @@ class TestStockLibraryDiscovery:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             root.chmod(0o755)
-            _, env = runtime.nvidia_environments(
-                dict(
+            _, env = session_environment.nvidia_environments(
+                env=dict(
                     os.environ,
                     GOW_BRIDGE_LIBRARY_PATH=os.environ.get(
                         "GOW_BRIDGE_LIBRARY_PATH", "/usr/lib"
                     ),
                 ),
-                root,
+                runtime=root,
+                role="legacy-x11",
             )
             runtime.chown_tree(root, 1234, 1234)
             env["LD_LIBRARY_PATH"] = "/usr/lib:/lib32:/usr/wine/wine-proton/lib/wine"

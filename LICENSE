@@ -3,6 +3,14 @@ Full x86 Batocera GoW
 Original contributions to this project are licensed under the GNU Lesser
 General Public License, version 3 only (SPDX-License-Identifier: LGPL-3.0-only).
 
+The sole new-library exception is build-assets/native-parent-input/parent-pointer.c
+and its build.sh, licensed under LGPL-2.1-or-later by the owner's express grant.
+This in-process input-compatibility library is installed with its source, build
+instructions and complete license texts at /opt/gow-full-x86/native-parent-input.
+Its complete unmodified upstream wlroots public headers retain MIT and their
+original notice. See that directory's NOTICE. No existing project contribution
+is relicensed by this exception.
+
 Third-party code, assets and bundled components retain their own copyrights,
 licenses and notices. This license does not relicense Batocera or its bundled
 components.

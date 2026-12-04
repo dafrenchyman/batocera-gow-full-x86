@@ -1,6 +1,5 @@
 """Exercise the independent line gate with real Coverage.py consumer reports."""
 
-import hashlib
 import json
 import os
 import shutil
@@ -105,20 +104,14 @@ def test_sufficient_lines_pass_independently_of_uncovered_branch(
     evidence = [
         tmp_path / name for name in (".coverage", "coverage.json", "coverage-run.json")
     ]
-    original = {
-        path: hashlib.sha256(path.read_bytes()).hexdigest() for path in evidence
-    }
+    original = {path: path.read_bytes() for path in evidence}
     result = gate(tmp_path)
     assert result.returncode == 0, result.stderr
     assert "80.00%" in result.stdout
-    assert {
-        path: hashlib.sha256(path.read_bytes()).hexdigest() for path in evidence
-    } == original
+    assert {path: path.read_bytes() for path in evidence} == original
     repeated = gate(tmp_path)
     assert repeated.returncode == 0, repeated.stderr
-    assert {
-        path: hashlib.sha256(path.read_bytes()).hexdigest() for path in evidence
-    } == original
+    assert {path: path.read_bytes() for path in evidence} == original
 
 
 def test_missing_measurement_is_invalid_not_below_floor(tmp_path: Path) -> None:
@@ -127,12 +120,64 @@ def test_missing_measurement_is_invalid_not_below_floor(tmp_path: Path) -> None:
     assert result.returncode == 2
 
 
-def reseal(tmp_path: Path, receipt: dict[str, object]) -> None:
-    """Keep fixture provenance valid while independently corrupting report fields."""
-    report = tmp_path / "coverage.json"
-    receipt["report_sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
+def update_receipt(tmp_path: Path, receipt: dict[str, object]) -> None:
+    """Keep report edits within the run interval while testing invalid evidence."""
     receipt["finished_ns"] = time.time_ns()
     (tmp_path / "coverage-run.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+
+def test_report_from_another_successful_run_is_refused(tmp_path: Path) -> None:
+    """Identical percentages cannot substitute a report from another invocation."""
+    report, first = measure(tmp_path)
+    earlier_report = report.read_bytes()
+    result = run_consumer(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads((tmp_path / "coverage-run.json").read_text(encoding="utf-8"))
+    assert receipt["run_id"] != first["run_id"]
+    report.write_bytes(earlier_report)
+    update_receipt(tmp_path, receipt)
+    refused = gate(tmp_path)
+    assert refused.returncode == 2, refused.stderr
+    assert "does not match the contributing run" in refused.stderr
+
+
+@pytest.mark.parametrize("corruption", ["missing", "lines", "arcs", "contexts"])
+def test_recorded_measurement_must_match_actual_data(
+    tmp_path: Path, corruption: str
+) -> None:
+    """A successful run ID cannot replace its actual file and measurement records."""
+    _, receipt = measure(tmp_path)
+    measurement = receipt["measurement"]
+    assert isinstance(measurement, dict)
+    if corruption == "missing":
+        del receipt["measurement"]
+    elif corruption == "contexts":
+        measurement["contexts"] = ["not-a-contributing-context"]
+    else:
+        files = measurement["files"]
+        assert isinstance(files, dict)
+        application = next(name for name in files if name.endswith("application.py"))
+        files[application][corruption] = []
+    update_receipt(tmp_path, receipt)
+    assert gate(tmp_path).returncode == 2
+
+
+def test_self_consistent_unexecuted_line_claim_is_refused(tmp_path: Path) -> None:
+    """A report cannot turn an actual missed statement into a measured execution."""
+    report, receipt = measure(tmp_path)
+    document = json.loads(report.read_text(encoding="utf-8"))
+    application = next(
+        name for name in document["files"] if name.endswith("application.py")
+    )
+    entry = document["files"][application]
+    entry["executed_lines"] = [1, 2, 3, 5, 6]
+    entry["missing_lines"] = []
+    for summary in (entry["summary"], document["totals"]):
+        summary["covered_lines"] = 5
+        summary["missing_lines"] = 0
+    report.write_text(json.dumps(document), encoding="utf-8")
+    update_receipt(tmp_path, receipt)
+    assert gate(tmp_path).returncode == 2
 
 
 def test_failed_floor_is_distinct_from_invalid_measurement(tmp_path: Path) -> None:
@@ -143,10 +188,7 @@ def test_failed_floor_is_distinct_from_invalid_measurement(tmp_path: Path) -> No
     document = json.loads(report.read_text(encoding="utf-8"))
     document["totals"]["percent_covered"] = 100
     report.write_text(json.dumps(document), encoding="utf-8")
-    inputs = receipt["inputs"]
-    assert isinstance(inputs, dict)
-    inputs["pyproject.toml"] = hashlib.sha256(config.read_bytes()).hexdigest()
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     result = gate(tmp_path)
     assert result.returncode == 1, result.stderr
     assert "80.00%" in result.stdout
@@ -168,12 +210,12 @@ def test_impossible_counts_are_invalid_not_floor_failures(
     field: str,
     value: float,
 ) -> None:
-    """Reject malformed or inconsistent counts even with a valid receipt hash."""
+    """Reject malformed or inconsistent counts even with the same run identity."""
     report, receipt = measure(tmp_path)
     document = json.loads(report.read_text(encoding="utf-8"))
     document["totals"][field] = value
     report.write_text(json.dumps(document), encoding="utf-8")
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
@@ -194,7 +236,7 @@ def test_invalid_complete_measurement_is_not_a_floor_failure(
     tmp_path: Path,
     corruption: str,
 ) -> None:
-    """Reject semantic corruption even when report hashes match the run receipt."""
+    """Reject report corruption independently of the numerical floor."""
     report, receipt = measure(tmp_path)
     document = json.loads(report.read_text(encoding="utf-8"))
     application = next(
@@ -221,7 +263,7 @@ def test_invalid_complete_measurement_is_not_a_floor_failure(
         case "branches-disabled":
             document["meta"]["branch_coverage"] = False
     report.write_text(json.dumps(document), encoding="utf-8")
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
@@ -236,30 +278,9 @@ def test_invalid_floor_cannot_pass(tmp_path: Path, minimum: str) -> None:
     assert gate(tmp_path).returncode == 2
 
 
-@pytest.mark.parametrize(
-    "changed", ["source", "configuration", "report", "data", "receipt"]
-)
-def test_changed_evidence_or_inputs_is_stale(tmp_path: Path, changed: str) -> None:
-    """A previously passing report cannot endorse changed source or evidence."""
-    measure(tmp_path)
-    paths = {
-        "source": tmp_path / "src" / "batocera_gow" / "application.py",
-        "configuration": tmp_path / "pyproject.toml",
-        "report": tmp_path / "coverage.json",
-        "data": tmp_path / ".coverage",
-        "receipt": tmp_path / "coverage-run.json",
-    }
-    path = paths[changed]
-    if changed == "receipt":
-        path.unlink()
-    else:
-        path.write_bytes(path.read_bytes() + b"\n")
-    assert gate(tmp_path).returncode == 2
-
-
 @pytest.mark.parametrize("filename", ["coverage.json", ".coverage"])
 def test_preexisting_measurement_is_not_fresh(tmp_path: Path, filename: str) -> None:
-    """Matching content hashes do not make data from before the run current."""
+    """Reports and data from before the recorded invocation are not same-run."""
     _, receipt = measure(tmp_path)
     started = receipt["started_ns"]
     assert isinstance(started, int)
@@ -278,37 +299,25 @@ def test_failed_or_empty_contributor_is_not_evidence(
     """A report left by failed tests or collection cannot establish acceptance."""
     _, receipt = measure(tmp_path)
     receipt[field] = value
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
 def test_new_unexecuted_module_invalidates_previous_denominator(tmp_path: Path) -> None:
     """Adding source cannot preserve a passing import-selected report."""
-    _, receipt = measure(tmp_path)
+    measure(tmp_path)
     path = tmp_path / "src" / "batocera_gow" / "unexecuted.py"
     shutil.copyfile(FIXTURES / "unexecuted.py", path)
-    inputs = receipt["inputs"]
-    assert isinstance(inputs, dict)
-    inputs["src/batocera_gow/unexecuted.py"] = hashlib.sha256(
-        path.read_bytes()
-    ).hexdigest()
-    reseal(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
 def test_empty_application_cannot_inherit_template_not_applicable(
     tmp_path: Path,
 ) -> None:
-    """Even a receipt matching an empty tree cannot waive the application."""
-    _, receipt = measure(tmp_path)
+    """An empty source tree cannot waive the application's measured denominator."""
+    measure(tmp_path)
     for path in (tmp_path / "src").rglob("*.py"):
         path.unlink()
-    inputs = receipt["inputs"]
-    assert isinstance(inputs, dict)
-    receipt["inputs"] = {
-        name: value for name, value in inputs.items() if not name.startswith("src/")
-    }
-    reseal(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
@@ -317,7 +326,7 @@ def test_malformed_json_report_is_invalid(tmp_path: Path, contents: str) -> None
     """Malformed JSON and wrong root shapes are invalid evidence, not a crash."""
     report, receipt = measure(tmp_path)
     report.write_text(contents, encoding="utf-8")
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
@@ -364,7 +373,7 @@ def test_nonfinite_or_impossible_report_percentage_is_invalid(
     document = json.loads(report.read_text(encoding="utf-8"))
     document["totals"][field] = value
     report.write_text(json.dumps(document), encoding="utf-8")
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
@@ -391,7 +400,7 @@ def test_oversized_integer_is_invalid_evidence_not_floor_failure(
             summary = document["files"][application]["summary"]
         summary["percent_covered"] = oversized
         report.write_text(json.dumps(document), encoding="utf-8")
-        reseal(tmp_path, receipt)
+        update_receipt(tmp_path, receipt)
     result = gate(tmp_path)
     assert result.returncode == 2, result.stderr
     assert "Traceback" not in result.stderr
@@ -519,7 +528,7 @@ def test_incomplete_or_legacy_combination_receipt_is_invalid(
         combination["completed"] = 0
     else:
         receipt["version"] = 1
-    reseal(tmp_path, receipt)
+    update_receipt(tmp_path, receipt)
     assert gate(tmp_path).returncode == 2
 
 
@@ -672,3 +681,72 @@ def test_instrumented_child_after_receipt_invalidates_selected_measurement(
     assert {name: (evidence / name).read_bytes() for name in artifacts} == artifacts
     refused = gate(project, *arguments) if private else gate(project)
     assert refused.returncode == 2, refused.stdout + refused.stderr
+
+
+@pytest.mark.parametrize("contribution", [True, False])
+def test_privileged_uid_drop_contributes_to_private_audited_measurement(
+    tmp_path: Path, *, contribution: bool
+) -> None:
+    """A real post-drop return is measured without exposing the receipt directory."""
+    consumer_project(tmp_path)
+    shutil.copyfile(
+        FIXTURES.parent / "privileged_coverage.py", tmp_path / "privileged_coverage.py"
+    )
+    shutil.copyfile(FIXTURES / "privileged_child.py", tmp_path / "privileged_child.py")
+    shutil.copyfile(
+        FIXTURES / "privileged_application.py",
+        tmp_path / "src/batocera_gow/application.py",
+    )
+    shutil.copyfile(
+        FIXTURES / "privileged_consumer.py", tmp_path / "tests/test_consumer.py"
+    )
+    if not contribution:
+        (tmp_path / "omit-child-site").touch()
+    evidence = tmp_path / "private-evidence"
+    evidence.mkdir(mode=0o700)
+    result = run_consumer(
+        tmp_path,
+        f"--coverage-evidence-dir={evidence}",
+        f"--cov-report=json:{evidence / 'coverage.json'}",
+    )
+    if not contribution:
+        assert result.returncode != 0
+        assert "produced no coverage contribution" in result.stdout
+        assert not (evidence / "coverage-run.json").exists()
+        assert (
+            gate(
+                tmp_path,
+                "--report",
+                str(evidence / "coverage.json"),
+                "--receipt",
+                str(evidence / "coverage-run.json"),
+                "--data",
+                str(evidence / ".coverage"),
+            ).returncode
+            == 2
+        )
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads((evidence / "coverage.json").read_text(encoding="utf-8"))
+    application = report["files"]["src/batocera_gow/application.py"]
+    assert application["missing_lines"] == []
+    receipt = json.loads((evidence / "coverage-run.json").read_text(encoding="utf-8"))
+    assert receipt["combination"]["complete"] is True
+    assert receipt["combination"]["calls"] == receipt["combination"]["completed"] == 1
+    assert receipt["combination"]["fragments"] == receipt["combination"]["validated"]
+    assert receipt["combination"]["fragments"] >= 2
+    for name in (".coverage", "coverage.json", "coverage-run.json"):
+        info = (evidence / name).stat()
+        assert info.st_uid == os.getuid()
+        assert info.st_mode & 0o777 == 0o600
+    assert evidence.stat().st_mode & 0o777 == 0o700
+    accepted = gate(
+        tmp_path,
+        "--report",
+        str(evidence / "coverage.json"),
+        "--receipt",
+        str(evidence / "coverage-run.json"),
+        "--data",
+        str(evidence / ".coverage"),
+    )
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr

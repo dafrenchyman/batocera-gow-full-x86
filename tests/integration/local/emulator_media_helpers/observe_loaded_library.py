@@ -1,12 +1,11 @@
 """Bind a loaded libc function to its actual mapped library file."""
 
 import ctypes
-import hashlib
 import json
 import sys
 from pathlib import Path
 
-from batocera_gow.runtime.emulator_probe import loaded_object_observation
+from batocera_gow.runtime.diagnostics.emulator_probe import loaded_object_observation
 
 
 def main() -> None:
@@ -23,7 +22,7 @@ def main() -> None:
         json.dumps(
             {
                 "observation": loaded_object_observation(libc.getpid, candidate),
-                "actual_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "actual_path": str(path),
             }
         )
         + "\n"

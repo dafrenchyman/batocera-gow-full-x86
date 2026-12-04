@@ -1,6 +1,5 @@
 """Local-only mounted-library selection. This module never connects to Wolf."""
 
-import hashlib
 import json
 import os
 import re
@@ -9,14 +8,18 @@ import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 from batocera_gow.runtime.media_catalog import (
+    MRBOOM_CONTENT,
+    MRBOOM_ENTRY,
     CatalogError,
     SystemRecord,
     load_catalog,
     object_record,
     text,
 )
+from batocera_gow.runtime.selection import LEGACY_SELECTION, ImageSelection
 
 ROMS_DESTINATION = "/home/retro/userdata/roms"
 BIOS_DESTINATION = "/home/retro/userdata/bios"
@@ -231,18 +234,18 @@ class MediaMember:
     """Private member identity. Never include this record in public reports."""
 
     relative_path: str
-    sha256: str
+    identity: tuple[int, int, int, int]
     size: int
 
 
 @dataclass(frozen=True)
 class MediaSelection:
-    """Private reproducible selection, not evidence of working emulation."""
+    """Private reproducible members with an opaque shareable selection reference."""
 
     system: str
     entry: str
     members: tuple[MediaMember, ...]
-    digest: str
+    identity: str
 
 
 class _IncompleteMediaError(ValueError):
@@ -303,15 +306,10 @@ def _read_member(
         if descriptor and before.st_size > 1024 * 1024:
             msg = "Descriptor exceeds one MiB"
             raise _IncompleteMediaError(msg)
-        digest = hashlib.sha256()
-        chunks: list[bytes] = []
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-            if descriptor:
-                chunks.append(chunk)
-                if sum(map(len, chunks)) > 1024 * 1024:
-                    msg = "Descriptor exceeds one MiB"
-                    raise _IncompleteMediaError(msg)
+        content = stream.read(1024 * 1024 + 1) if descriptor else b""
+        if len(content) > 1024 * 1024:
+            message = "Descriptor exceeds one MiB"
+            raise _IncompleteMediaError(message)
         after = os.fstat(stream.fileno())
         if (
             before.st_dev,
@@ -328,7 +326,11 @@ def _read_member(
         ):
             msg = "Media changed during discovery"
             raise MediaError(msg)
-    return MediaMember(relative, digest.hexdigest(), before.st_size), b"".join(chunks)
+    return MediaMember(
+        relative,
+        (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns),
+        before.st_size,
+    ), content
 
 
 def _walk_files(root: Path, relative: str) -> tuple[str, ...]:
@@ -628,7 +630,7 @@ def inspect_media(system: SystemRecord, roms_view: Path) -> Eligibility:
 def select_media(
     eligible: Eligibility, choose_index: Callable[[int], int]
 ) -> MediaSelection:
-    """Choose exactly once and hash all members; failures never trigger rerolls.
+    """Choose exactly once and pin all member metadata; failures never trigger rerolls.
 
     Args:
         eligible: A successful read-only discovery result.
@@ -664,17 +666,53 @@ def select_media(
     except (OSError, _IncompleteMediaError) as error:
         msg = "Selected media changed or cannot be read"
         raise MediaError(msg) from error
-    identity = {
-        "system": eligible.system,
-        "entry": candidate.relative_path,
-        "members": [
-            [member.relative_path, member.sha256, member.size] for member in members
-        ],
-    }
-    digest = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return MediaSelection(eligible.system, candidate.relative_path, members, digest)
+    return MediaSelection(
+        eligible.system, candidate.relative_path, members, uuid4().hex
+    )
+
+
+def select_stock_mrboom(
+    roms_view: Path, *, stock_root: Path = Path("/")
+) -> MediaSelection:
+    """Select only the shipped marker and require initialized bytes to match.
+
+    Neither discovery nor random selection touches a private media library.
+    Missing, redirected or changed stock/initialized content is an error, never
+    a no-media skip. The normal selection record retains each member metadata identity.
+    """
+    try:
+        stock_member, _ = _read_member(stock_root, MRBOOM_CONTENT.lstrip("/"))
+        member, _ = _read_member(roms_view, MRBOOM_ENTRY)
+    except OSError as error:
+        msg = "Shipped MrBoom content is unavailable"
+        raise MediaError(msg) from error
+    with (
+        os.fdopen(
+            _open_member(stock_root, MRBOOM_CONTENT.lstrip("/")), "rb"
+        ) as original,
+        os.fdopen(_open_member(roms_view, MRBOOM_ENTRY), "rb") as initialized,
+    ):
+        same = member.size == stock_member.size
+        while same:
+            chunk = original.read(1024 * 1024)
+            if initialized.read(len(chunk) if chunk else 1) != chunk:
+                same = False
+            if not chunk:
+                break
+        if not same:
+            message = "Initialized MrBoom content differs from stock datainit"
+            raise MediaError(message)
+        for stream, record in ((original, stock_member), (initialized, member)):
+            current = os.fstat(stream.fileno())
+            if (
+                current.st_dev,
+                current.st_ino,
+                current.st_mtime_ns,
+                current.st_ctime_ns,
+            ) != record.identity:
+                message = "MrBoom content changed during comparison"
+                raise MediaError(message)
+    return MediaSelection("mrboom", MRBOOM_ENTRY, (member,), uuid4().hex)
 
 
 def write_selection(path: Path, selection: MediaSelection) -> None:
@@ -688,9 +726,9 @@ def write_selection(path: Path, selection: MediaSelection) -> None:
             "schema": 1,
             "system": selection.system,
             "entry": selection.entry,
-            "digest": selection.digest,
+            "identity": selection.identity,
             "members": [
-                [member.relative_path, member.sha256, member.size]
+                [member.relative_path, list(member.identity), member.size]
                 for member in selection.members
             ],
         }
@@ -731,7 +769,11 @@ def write_selection(path: Path, selection: MediaSelection) -> None:
 
 
 def read_selection(
-    path: Path, roms_view: Path, *, catalog_path: Path | None = None
+    path: Path,
+    roms_view: Path,
+    *,
+    catalog_path: Path | None = None,
+    image_selection: ImageSelection = LEGACY_SELECTION,
 ) -> MediaSelection:
     """Reproduce the recorded entry only, failing on changed identity or members."""
     try:
@@ -750,7 +792,11 @@ def read_selection(
                 msg = "Selection record is too large"
                 raise MediaError(msg)
             record = object_record(json.load(stream))
-        catalog = load_catalog() if catalog_path is None else load_catalog(catalog_path)
+        catalog = (
+            load_catalog(selection=image_selection)
+            if catalog_path is None
+            else load_catalog(catalog_path, selection=image_selection)
+        )
         system = catalog.system(text(record.get("system")))
         entry = text(record.get("entry"))
         directory = system.rom_relative_directory
@@ -772,12 +818,13 @@ def read_selection(
             Eligibility(system, roms_view, (candidate,), 0), lambda _count: 0
         )
         members = [
-            [member.relative_path, member.sha256, member.size]
+            [member.relative_path, list(member.identity), member.size]
             for member in selection.members
         ]
+        identity = text(record.get("identity"))
         if (
             record.get("schema") != 1
-            or selection.digest != record.get("digest")
+            or re.fullmatch(r"[0-9a-f]{32}", identity) is None
             or members != record.get("members")
         ):
             msg = "Recorded media identity changed"
@@ -792,4 +839,6 @@ def read_selection(
         msg = "Private selection record cannot be reproduced"
         raise MediaError(msg) from error
     else:
-        return selection
+        return MediaSelection(
+            selection.system, selection.entry, selection.members, identity
+        )

@@ -236,7 +236,7 @@ For existing prefixes, readable registry/driver files and current numeric Wine u
 
 ### Device-free implementation verification
 
-Canonical runtime staging was copied into a disposable verification image on the fixed stock base `b332ca10adecf`. This was not a normal release build or a new whole-image preservation qualification. The successful verification image was `ced9ffda5f16`; full identities, staged input hashes and results remain private.
+Canonical runtime staging was copied into a disposable verification image on the fixed stock stability base. This was not a normal release build or new whole-image preservation qualification. The checks below apply to that staged runtime only.
 
 The networkless smoke used disposable userdata and no input devices, display or media. It performed normal root loader-cache setup, dropped to app UID/GID1000, and exercised:
 
@@ -253,7 +253,7 @@ The maintained process fixture now defers registry-file persistence until server
 
 Final host acceptance passed all 2,169 tests with 11 skips under Python3.12.12. The stable run retained its successful-pytest coverage receipt, and the independent coverage checker accepted 80.98% application line coverage (10,147/12,530; required 80%). All configured pre-commit hooks passed, including strict typing and secret detection; the new files were checked explicitly as well. An earlier passing suite withheld its receipt because the testing guide changed during measurement; that run is not the coverage acceptance.
 
-Owned smoke containers, temporary verification images, staging trees and throwaway programs were removed after evidence capture. The original protected base image remains available. Private logs, image/resource hashes, canonical staging inputs, cleanup results and final acceptance remain under the diagnostic directory identified above.
+Owned smoke containers, temporary verification images, staging trees and throwaway programs were removed after evidence capture. The original protected base image remained available. Cleanup and acceptance findings above apply only to these disposable checks, not a normal release build.
 
 No Xenia game or physical input was exercised on the new guard route. The earlier operator-confirmed beta game used the separately repaired prefix and published stability image, not this implementation. The original failure, other games and reconnect behavior remain unqualified. A normal current-source build, publication and beta deployment remain separate actions.
 
@@ -269,10 +269,8 @@ The current beta game path has operator-confirmed input recovery, while the conc
 
 This file is the public, commit-ready account. It deliberately omits SSH destinations/key locations, profile home identities, private media names/paths, raw environments, full registry dumps and input reports. Update this record as experiments resolve questions rather than publishing raw logs or relying on chat history.
 
-Generated evidence remains ignored under `output/diagnostics/`. The three-phase comparison's local evidence directory is `wine-lifetime-43ae292312974b75a8d29e0144553960`, containing private result, provenance, existing-prefix read-only comparison and post-experiment state. Raw logs are mode 0600 within a mode-0700 directory and are not required to read this summary. Successful and failed experiments remain distinguishable; missing or truncated observations are not retroactively accepted.
+The three-phase comparison retained private results, an existing-prefix read-only comparison and post-experiment state. Raw logs used mode 0600 within a mode-0700 directory. The methods, findings and limits above stand without those generated files. Successful and failed experiments remain distinct; missing or truncated observations were not retroactively accepted.
 
-The isolated-copy evidence directory is `wine-prefix-copy-9dcce6981f2144a2baa2f5e6a00638b3`. It retains the failed setup and verified cleanup, initial copy/control comparison, repeated comparison with the copy-only initialization update, source/probe/isolation provenance and unchanged-original/post-cleanup checks. Raw logs and copied registry hashes remain private; copied userdata and disposable orchestration code were removed.
+The copied-prefix comparison preserved the original registry bytes and removed copied userdata and disposable orchestration code. The authorized actual-prefix repair retained a verified complete root-private server backup for rollback; restoration was not exercised. Its normal-launch operator report and discovery-only observer result remain separate findings above.
 
-The authorized actual-prefix repair evidence is `xenia-prefix-repair-d754e68c3a7641c69f26043ba547a942`, containing the verified backup locator/digest, initialization and two cold-observer results, preservation checks, source/probe provenance and independent postchecks. It also retains the normal-launch observer capture and the operator's separate guest-input report. Raw records remain private. Disposable orchestration code was removed; the complete pre-repair prefix archive remains root-private on the server for rollback.
-
-The implementation evidence directory is `xenia-readiness-b605a5f35f6b4390b2fef539e1bfd76c`. It retains failed and successful stock-Wine smoke results, layout/timestamp observations, staging provenance and local verification evidence. Its Wine prefixes and loader-cache changes belonged only to disposable local containers. No operator profile, Wolf configuration or registry tag changed.
+Implementation checks used only disposable local Wine prefixes and loader-cache changes. They changed no operator profile, Wolf configuration or registry tag. This public record preserves failed and successful smoke results and their limits without depending on private logs, hash inventories or report locators.

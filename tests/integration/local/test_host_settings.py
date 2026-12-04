@@ -172,12 +172,20 @@ def test_local_remote_dry_run_needs_no_ssh_or_media(
     (output / "build-manifest.json").write_text(
         json.dumps(
             {
+                "schema": 2,
+                "build_id": "c" * 32,
+                "source_kind": "git",
                 "status": "success",
                 "inventory_verified": True,
                 "release": "43.1",
+                "cpu_variant": "generic",
+                "display_backend": "xwayland-openbox",
                 "adapter_revision": "a" * 40,
                 "image_id": "sha256:" + "b" * 64,
-                "local_image": "batocera-gow-full-experiment:sha-" + "a" * 40,
+                "local_image": (
+                    "batocera-gow-full-experiment:batocera-v43.1-generic-build-"
+                    + "c" * 32
+                ),
             }
         ),
         encoding="utf-8",

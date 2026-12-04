@@ -101,5 +101,5 @@ Nothing in these sources establishes why maintainers were uninterested in the or
 
 - **L1:** [Maintained testing guide](../../../../../tests/README.md), especially tiers, current verification, baseline interpretation and evidence limits.
 - **L2:** [EmulatorLifecycle.run](../../../../../src/batocera_gow/runtime/emulator_lifecycle.py), live output/chord/pinned-exit transition.
-- **L3:** [emulator_probe.rendered_content](../../../../../src/batocera_gow/runtime/emulator_probe.py), nonblank-output predicate.
+- **L3:** [emulator_probe.rendered_content](../../../../../src/batocera_gow/runtime/diagnostics/emulator_probe.py), nonblank-output predicate.
 - **L4:** [Current application state](../../../../current/app.md), Wolf runtime/input transport, pinned stock behavior and recorded qualifications. The maintained guide is more current for the combined baseline and replay status.

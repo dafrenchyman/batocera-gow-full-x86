@@ -1,0 +1,52 @@
+Rebuilding parent-pointer
+========================
+
+This directory is the complete maintained source and public-header input for the
+new in-process input-compatibility library. include/wlr contains the 16 required
+complete, unmodified official wlroots 0.20.2 headers, selected from the actual
+compiler's transitive dependency list, plus their upstream MIT notice. Compiler
+SDK headers remain external prerequisites. No generated wlroots header, private
+struct declaration, ABI offset or stock source modification is used.
+
+Requirements: a Linux x86_64 C compiler with a glibc ABI supported by the target,
+pkg-config, Wayland server development headers and pixman development headers.
+The normal builder installs gcc, libc6-dev, pkg-config, libwayland-dev and
+libpixman-1-dev before networkless packaging. It compiles the native44 selection
+only, from this directory after copying it into /opt/gow-full-x86. The retained
+43.1 selection does not install or load the library. No compiler or Wayland/pixman
+development packages are added to the final application image; the required
+wlroots header source closure is retained here intentionally.
+
+Build with the same command used in networkless packaging:
+
+    /bin/sh ./build.sh ./parent-pointer.so
+
+CC may select a compatible C compiler. build-info.txt records the actual compiler,
+target and Wayland/pixman SDK versions observed at compilation. These are builder
+SDK identities, not claims that they supplied stock LabWC's headers or identify
+its unknown binary build commit. The library resolves the required public
+wlroots/Wayland functions from the already loaded stock compositor, not a second
+wlroots implementation. It allocates cursor bookkeeping only at cursor creation;
+there is no per-event allocation or time-window deduplication.
+
+The production launcher requires LabWC --version to report LabWC 0.20.2 and
+wlroots-0.20.2 before preparing the loader. The library then refuses missing
+preparation or required public exports. These minimal compatibility checks are
+not a behavioral self-test or a binary-provenance assertion. Future versions
+require source/API review and actual input regression qualification.
+
+The launcher inserts LD_PRELOAD only after privilege helpers. The constructor
+restores exactly the original LD_PRELOAD value or its absence and removes its
+private preparation state before LabWC can exec Xwayland or application children.
+It prevents duplicate parent-Wayland pointer displacement and synthesized relative
+notifications while preserving real raw relative events, stock locks and
+non-Wayland final-device movements.
+
+You may modify and rebuild the library under LGPL-2.1-or-later. To use an
+interface-compatible replacement, replace only
+/opt/gow-full-x86/native-parent-input/parent-pointer.so in a derived image, or bind
+your replacement read-only at that path when starting your own container. Keep
+its source and required notices available. The loader uses this ordinary shared
+library path, without project hashes or a signature gate restricting a modified
+replacement. Existing application privileges and device/ownership guards still
+apply. Do not preload it globally or into a privilege helper.

@@ -25,6 +25,8 @@ from batocera_gow.host.remote_payload.json_data import (
     text,
 )
 from batocera_gow.host.remote_payload.privacy import sanitize
+from batocera_gow.host.remote_payload.publication import validate_receipt
+from batocera_gow.runtime.selection import ImageSelection
 
 HOME = Path(NATIVE_HOME)
 CONFIG = Path("/etc/wolf/cfg/config.toml")
@@ -181,7 +183,9 @@ class Deployment:
         canonical(self.root)
         atomic_record(self.root / "deployment.json", value)
 
-    def check_home(self, value: dict[str, Json] | None) -> None:
+    def check_home(
+        self, value: dict[str, Json] | None, selection: ImageSelection
+    ) -> None:
         """Validate native state ownership and release without creating userdata."""
         canonical(self.home)
         protected = PROTECTED.resolve()
@@ -203,13 +207,15 @@ class Deployment:
             if (
                 marker.exists()
                 and record(decode(marker.read_text(encoding="utf-8"))).get("release")
-                != "43.1"
+                != selection.release
             ):
                 fail("native home belongs to another release")
 
     def dispatch(self, request: dict[str, Json]) -> dict[str, Json]:
         """Execute one recognized JSON operation against validated owned paths."""
         action = text(request.get("action"))
+        if request.get("local") is not True:
+            _publication_request(request)
         value = self.ownership()
         if action == "prepare":
             return self.prepare(request, value)
@@ -218,7 +224,7 @@ class Deployment:
         image = image_reference(request)
         if value.get("prepared_image") != image:
             fail("prepare the published image first")
-        self.check_home(value)
+        self.check_home(value, ImageSelection.from_record(request))
         if action == "read-registration":
             canonical(self.config)
             return {
@@ -256,7 +262,8 @@ class Deployment:
         self, request: dict[str, Json], value: dict[str, Json] | None
     ) -> dict[str, Json]:
         """Verify selected image and prerequisites before recording prepared state."""
-        self.check_home(value)
+        selection = ImageSelection.from_record(request)
+        self.check_home(value, selection)
         image = image_reference(request)
         revision = ui_revision()
         if not self.root.exists():
@@ -287,6 +294,7 @@ class Deployment:
             image,
         )
         value.update(prepared_image=image, image_id=actual["Id"], ui_revision=revision)
+        value.update(selection.record())
         self.write_ownership(value)
         return {
             "prepared": True,
@@ -313,7 +321,7 @@ class Deployment:
 
         changed = activate_config(
             self.config,
-            text(request.get("expected_hash")),
+            text(request.get("expected_config")),
             text(request.get("config")),
             idle,
             lambda: docker("restart", "wolf-wolf-1"),
@@ -405,7 +413,9 @@ class Deployment:
         }
         identifier = text(container["Id"])
         if state.get("Running"):
-            info.update(_runtime_diagnostics(identifier, env))
+            info.update(
+                _runtime_diagnostics(identifier, env, ImageSelection.from_record(value))
+            )
         if logs:
             output = capture(
                 ["sudo", "-n", "docker", "logs", "--tail", "2000", identifier]
@@ -414,29 +424,71 @@ class Deployment:
         return record(sanitize(info))
 
 
+def _publication_request(request: dict[str, Json]) -> dict[str, Json]:
+    """Validate the shipped receipt and its agreement with actual request fields."""
+    try:
+        receipt = validate_receipt(request.get("publication"), committed_only=True)
+        selection = ImageSelection.from_record(receipt)
+        expected: dict[str, Json] = {
+            **selection.record(),
+            "adapter_revision": receipt["adapter_revision"],
+            "build_id": receipt["build_id"],
+            "image": REPOSITORY + "@" + text(receipt["digest"]),
+        }
+        if request.get("action") == "prepare":
+            expected["image_id"] = receipt["image_id"]
+    except (KeyError, TypeError, ValueError) as error:
+        message = "invalid or mismatched publication evidence"
+        raise RemoteError(message) from error
+    if any(request.get(key) != value for key, value in expected.items()):
+        message = "invalid or mismatched publication evidence"
+        raise RemoteError(message)
+    return receipt
+
+
 def _pull_publication(request: dict[str, Json], image: str) -> None:
-    """Pull only verified immutable/latest references and require digest agreement."""
-    for field in ("sha_reference", "latest_reference"):
-        reference = text(request.get(field))
-        if not re.fullmatch(
-            re.escape(REPOSITORY) + r":(latest|sha-[0-9a-f]{40})", reference
-        ):
-            fail("invalid publication reference")
-        docker("pull", reference)
-        inspected = record(sequence(decode(docker("image", "inspect", reference)))[0])
-        if image not in sequence(inspected.get("RepoDigests", [])):
-            fail("remote pull digest differs from verified publication")
+    """Pin immutable digest/config evidence without consulting today's aliases."""
+    receipt = _publication_request(request)
+    reference = text(receipt["immutable_reference"])
+    docker("pull", reference)
+    inspected = record(sequence(decode(docker("image", "inspect", reference)))[0])
+    if (
+        image not in sequence(inspected.get("RepoDigests", []))
+        or inspected.get("Id") != receipt["image_id"]
+    ):
+        fail("remote pull digest differs from verified publication")
     docker("pull", image)
 
 
 def _validate_prepared_image(actual: dict[str, Json], request: dict[str, Json]) -> None:
     """Require exact image identity and local adapter ownership/revision labels."""
+    selection = ImageSelection.from_record(request)
+    labels = record(record(actual.get("Config", {})).get("Labels") or {})
+    if (
+        labels.get("org.opencontainers.image.version") != selection.release
+        or labels.get("io.gow.full-x86.cpu-variant") != selection.cpu_variant
+        or labels.get("io.gow.full-x86.display-backend") != selection.display_backend
+    ):
+        fail("loaded image selection differs from verified profile")
     if request.get("local") is True:
         labels = record(record(actual.get("Config", {})).get("Labels") or {})
         if labels.get("io.gow.full-x86.experimental") != "true" or labels.get(
             "org.opencontainers.image.revision"
         ) != request.get("adapter_revision"):
             fail("loaded image is not the verified experimental adapter")
+        if labels.get("io.gow.full-x86.build-id") != request.get("build_id"):
+            fail("loaded image is not the verified experimental adapter")
+    else:
+        receipt = _publication_request(request)
+        expected = {
+            "org.opencontainers.image.revision": receipt["adapter_revision"],
+            "io.gow.full-x86.source.kind": receipt["source_kind"],
+            "io.gow.full-x86.input.sha256": receipt["input_sha256"],
+            "io.gow.full-x86.input.md5": receipt["input_md5"],
+            "io.gow.full-x86.build-id": receipt["build_id"],
+        }
+        if any(labels.get(key) != value for key, value in expected.items()):
+            fail("loaded image publication provenance disagrees")
 
 
 def _check_content_mounts(
@@ -523,7 +575,9 @@ def _graphics_diagnostics(
     }
 
 
-def _runtime_diagnostics(identifier: str, env: dict[str, str]) -> dict[str, Json]:
+def _runtime_diagnostics(
+    identifier: str, env: dict[str, str], selection: ImageSelection
+) -> dict[str, Json]:
     """Verify runtime/persistent identities before inspecting session processes."""
     contract = record(
         decode(docker("exec", identifier, "/bin/cat", "/run/gow-full-x86-session.json"))
@@ -546,7 +600,7 @@ def _runtime_diagnostics(identifier: str, env: dict[str, str]) -> dict[str, Json
         )
     )
     if (
-        marker != {"release": "43.1", "puid": int(uid), "pgid": int(gid)}
+        marker != {"release": selection.release, "puid": int(uid), "pgid": int(gid)}
         or env.get("PUID", "1000") != uid
         or env.get("PGID", "1000") != gid
     ):

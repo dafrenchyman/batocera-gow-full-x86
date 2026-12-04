@@ -65,3 +65,5 @@ repos:
       - id: detect-secrets
         language: system
         args: [--baseline, .secrets.baseline]
+        # Concurrent batches overwrite each other's updates to the same baseline.
+        require_serial: true

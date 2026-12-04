@@ -35,9 +35,7 @@ def main() -> None:  # noqa: C901, PLR0912
             raise SystemExit(2)
         sys.stdout.write("PID PPID UID COMMAND" + "\n")
         sys.stdout.write(
-            "4100 4000 0 python3 /opt/gow-full-x86/input_transport.py -- "
-            + secret
-            + "\n"
+            "4100 4000 0 python3 /opt/gow-full-x86/startup.py -- " + secret + "\n"
         )
         sys.stdout.write(
             "4107 4100 1000 python3 /opt/gow-full-x86/input_worker.py " + secret + "\n"

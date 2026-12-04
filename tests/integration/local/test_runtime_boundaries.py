@@ -5,6 +5,7 @@ import grp
 import json
 import os
 import pwd
+import shlex
 import shutil
 import signal
 import socket
@@ -12,12 +13,24 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
 import pytest
 
-from batocera_gow.runtime import runtime
+from batocera_gow.runtime import (
+    labwc_session,
+    runtime,
+    session_environment,
+    session_process,
+)
+from batocera_gow.runtime.resolution_adapter import (
+    ProducerMode,
+    ResolutionAdapter,
+    load_producer_mode,
+)
+from batocera_gow.runtime.selection import ImageSelection, profile_selection
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 
@@ -49,6 +62,7 @@ def appliance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RootedPaths:
     """Confine runtime pathname access without replacing its filesystem decisions."""
     paths = RootedPaths(tmp_path)
     monkeypatch.setattr(runtime, "Path", paths)
+    monkeypatch.setattr(session_environment, "Path", paths)
     return paths
 
 
@@ -98,7 +112,9 @@ def test_nvidia_selectors_separate_loaders_and_preserve_vendor_inputs(
         "GOW_MESA_DRIVERS": "/bridge/dri",
         "GOW_FIXTURE_LABEL": "fixture-session",
     }
-    bridge, application = runtime.nvidia_environments(env, directory)
+    bridge, application = session_environment.nvidia_environments(
+        env=env, runtime=directory, role="legacy-x11"
+    )
     assert env["LD_LIBRARY_PATH"] == "/stock/application"
     assert bridge["LD_LIBRARY_PATH"] == (
         f"{paths('/usr/nvidia/lib')}:{paths('/usr/nvidia/lib32')}:/bridge/lib"
@@ -136,6 +152,51 @@ def test_nvidia_selectors_separate_loaders_and_preserve_vendor_inputs(
     assert {path: path.read_bytes() for path in inputs} == inputs
 
 
+def test_native_gpu_environment_keeps_cuda_without_global_glx_interposition(
+    nvidia_payload: RootedPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native GLES keeps real vendor selection without shadowing GLVND symbols."""
+    paths = nvidia_payload
+    directory = paths.root / "native-session"
+    directory.mkdir()
+    root_runtime = paths.root / "native-control"
+    root_runtime.mkdir()
+    for module in ("pcm", "ctl"):
+        paths.file(f"/usr/lib/alsa-lib/libasound_module_{module}_pulse.so")
+
+    def gpu_pair(*, requested: str | None) -> tuple[Path, Path]:
+        assert requested == "/dev/dri/renderD128"
+        return Path("/dev/dri/card1"), Path("/dev/dri/renderD128")
+
+    monkeypatch.setattr(labwc_session, "select_gpu", gpu_pair)
+    original = {
+        "LD_PRELOAD": "/operator/interposer.so",
+        "LD_LIBRARY_PATH": "/stock/application",
+        "WLR_RENDER_DRM_DEVICE": "/dev/dri/renderD128",
+        "PULSE_SERVER": "/owned/pulse-socket",
+        "PULSE_SINK": "owned-sink",
+        "PULSE_SOURCE": "owned-source",
+    }
+    application = labwc_session.prepare_native_environment(
+        env=original,
+        runtime=directory,
+        root_runtime=root_runtime,
+        uid=os.getuid(),
+        gid=os.getgid(),
+    )
+    assert application["LD_PRELOAD"] == (
+        f"{directory}/injected-cuda/$LIB/libcuda.so.1:/operator/interposer.so"
+    )
+    assert application["__GLX_VENDOR_LIBRARY_NAME"] == "nvidia"
+    assert application["LD_LIBRARY_PATH"].endswith(":/stock/application")
+    assert application["WLR_RENDER_DRM_DEVICE"] == "/dev/dri/renderD128"
+    assert original["LD_PRELOAD"] == "/operator/interposer.so"
+    assert json.loads((root_runtime / "gpu.json").read_text()) == {
+        "primary": "/dev/dri/card1",
+        "render": "/dev/dri/renderD128",
+    }
+
+
 @pytest.mark.parametrize(
     ("damage", "reason"),
     [
@@ -162,7 +223,9 @@ def test_nvidia_startup_refuses_incomplete_injection(
         }
         paths(names[damage]).unlink()
     with pytest.raises(RuntimeError, match=reason):
-        runtime.nvidia_environments({}, directory)
+        session_environment.nvidia_environments(
+            env={}, runtime=directory, role="legacy-x11"
+        )
 
 
 def prepared_state(paths: RootedPaths) -> runtime.StateInitializer:
@@ -175,7 +238,12 @@ def prepared_state(paths: RootedPaths) -> runtime.StateInitializer:
         An initializer using the test process's existing UID and GID.
     """
     home = paths.root / "home/retro"
-    state = runtime.StateInitializer(os.getuid(), os.getgid(), home)
+    state = runtime.StateInitializer(
+        os.getuid(),
+        os.getgid(),
+        home,
+        selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+    )
     for name in ("roms", "bios", "system"):
         (state.final / name).mkdir(parents=True, exist_ok=True)
     for name, text in (
@@ -331,7 +399,7 @@ class FrontendProcesses:
         assert env is not None
         self.calls.append((list(command), dict(env)))
         flag = self.stop_flag if len(self.calls) == 1 else ""
-        return runtime.launch_process(
+        return session_process.launch_process(
             [
                 sys.executable,
                 str(EXECUTABLE_FIXTURES / "frontend_flag.py"),
@@ -395,11 +463,13 @@ def test_frontend_flags_control_restarts_and_restore_caller_resources(
 class SessionProcesses:
     """Supply real local children for display, bus, daemon and frontend roles."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, configuration: Path) -> None:
         """Borrow the private session directory used for readiness effects."""
         self.directory: Path = directory
         self.children: list[subprocess.Popen[bytes]] = []
         self.environments: list[dict[str, str]] = []
+        self.configuration: Path = configuration
+        self.timing_at_frontend: bytes | None = None
 
     def __call__(
         self,
@@ -417,12 +487,13 @@ class SessionProcesses:
             program = EXECUTABLE_FIXTURES / "session_bus.py"
             arguments = [str(self.directory / "bus")]
         elif command[0] == "fixture-frontend":
+            self.timing_at_frontend = self.configuration.read_bytes()
             program = EXECUTABLE_FIXTURES / "session_frontend.py"
             arguments = [str(self.directory / "frontend.json")]
         else:
             program = EXECUTABLE_FIXTURES / "session_daemon.py"
             arguments = []
-        child = runtime.launch_process(
+        child = session_process.launch_process(
             [sys.executable, str(program), *arguments],
             env=env,
             stdout=stdout,
@@ -439,14 +510,24 @@ def fixture_executable(path: Path) -> None:
     path.chmod(0o700)
 
 
+@pytest.mark.parametrize(
+    "existing",
+    [b"# initialized private profile\n", b"global.retroarch.video_refresh_rate=75\n"],
+)
 def test_session_startup_authenticates_before_frontend_and_revokes_resources(
-    nvidia_payload: RootedPaths, monkeypatch: pytest.MonkeyPatch
+    nvidia_payload: RootedPaths, monkeypatch: pytest.MonkeyPatch, existing: bytes
 ) -> None:
     """Exercise normal startup ordering and cleanup with no native display claims."""
     paths = nvidia_payload
     directory = paths.root / "session"
     directory.mkdir()
     tools = paths.root / "tools"
+    home = paths.root / "profile"
+    system = home / "userdata/system"
+    system.mkdir(parents=True)
+    configuration = system / "batocera.conf"
+    configuration.write_bytes(existing)
+    monkeypatch.setattr(runtime, "HOME", home)
     tools.mkdir()
     for name in ("xauth", "xset", "batocera-resolution", "hotkeygen"):
         fixture_executable(tools / name)
@@ -476,10 +557,18 @@ def test_session_startup_authenticates_before_frontend_and_revokes_resources(
         "PULSE_SOURCE": "fixture-sink.monitor",
         "GAMESCOPE_WIDTH": "1280",
         "GAMESCOPE_HEIGHT": "720",
+        "GAMESCOPE_REFRESH": "120",
     }
-    processes = SessionProcesses(directory)
-    session = runtime.Session(processes, time.monotonic, time.sleep)
+    processes = SessionProcesses(directory, configuration)
+    session = runtime.LegacySession(processes, time.monotonic, time.sleep)
     assert session.run(["fixture-frontend"], env) == 17
+    expected = (
+        existing
+        if b"global.retroarch.video_refresh_rate" in existing
+        else existing + b"global.retroarch.video_refresh_rate=120\n"
+    )
+    assert processes.timing_at_frontend == expected
+    assert configuration.read_bytes() == expected
     app_env = json.loads((directory / "frontend.json").read_text(encoding="utf-8"))
     assert app_env["DISPLAY"] == ":0"
     assert app_env["HOME"] == "/userdata/system"
@@ -505,3 +594,315 @@ def test_session_startup_authenticates_before_frontend_and_revokes_resources(
     with pytest.raises(OSError, match=r"\[Errno 9\]") as error:
         os.fstat(descriptor)
     assert error.value.errno == errno.EBADF
+
+
+@pytest.fixture
+def native_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+) -> dict[str, str]:
+    """Model only input confinement and root ownership, not backend or child I/O."""
+    (tmp_path / "home/userdata/system").mkdir(parents=True)
+    (tmp_path / "home/userdata/system/batocera.conf").write_text(
+        "# initialized private profile\n", encoding="utf-8"
+    )
+    modes: list[dict[str, object]] = [
+        {"width": 1280, "height": 720, "refresh": 0, "current": True}
+    ]
+    output: dict[str, object] = {
+        "name": "inner-discovered",
+        "enabled": True,
+        "modes": modes,
+        "adaptive_sync": True,
+        "transform": "normal",
+        "scale": 1,
+        "position": {"x": 0, "y": 0},
+    }
+    (tmp_path / "state.json").write_text(json.dumps([output]), encoding="utf-8")
+    modes[0].update(width=1920, height=1080)
+    (tmp_path / "next-state.json").write_text(json.dumps([output]), encoding="utf-8")
+    producer = tmp_path / "producer.json"
+    producer.write_text('{"width":1920,"height":1080,"refresh":120}', encoding="utf-8")
+    producer.chmod(0o600)
+    backend = tmp_path / "wlr-randr"
+    fixture = pytestconfig.rootpath / "tests/unit/runtime/resolution_backend_fixture.py"
+    backend.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
+        f'{shlex.quote(str(fixture))} "$@"\n',
+        encoding="utf-8",
+    )
+    backend.chmod(0o700)
+    real_load = load_producer_mode
+    real_stat = os.fstat
+
+    def load_owned_mode(path: Path) -> ProducerMode:
+        def root_stat(descriptor: int) -> os.stat_result:
+            info = list(real_stat(descriptor))
+            info[4] = 0
+            return os.stat_result(info)
+
+        with monkeypatch.context() as ownership:
+            ownership.setattr(os, "fstat", root_stat)
+            return real_load(path)
+
+    original_open = os.open
+
+    def no_startup_capability_exercise(
+        path: str | bytes | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if os.fspath(path) in ("/dev/uinput", b"/dev/uinput"):
+            message = "Ordinary native startup attempted a raw-input capability test"
+            raise AssertionError(message)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", no_startup_capability_exercise)
+    monkeypatch.setattr(runtime, "load_producer_mode", load_owned_mode)
+    monkeypatch.setattr(runtime, "HOME", tmp_path / "home")
+    monkeypatch.setattr(
+        runtime, "ResolutionAdapter", partial(ResolutionAdapter, backend=backend)
+    )
+    environment = dict(
+        os.environ,
+        WAYLAND_DISPLAY="owned-inner",
+        TEST_RESOLUTION_BACKEND=str(tmp_path),
+        GOW_SESSION_MODE_FILE=str(producer),
+        GOW_RESOLUTION_RECEIPT_DIR=str(tmp_path / "receipts"),
+        GAMESCOPE_WIDTH="640",
+        GAMESCOPE_HEIGHT="480",
+        GAMESCOPE_REFRESH="30",
+    )
+    environment.pop("WAYLAND_SOCKET", None)
+    return environment
+
+
+def test_native_client_synchronizes_before_timing_and_stock_exec(
+    native_client: dict[str, str], tmp_path: Path
+) -> None:
+    """A real child sees producer pixels and nominal120, not inherited requests."""
+    selection = profile_selection("batocera-v44-v3")
+    command = [sys.executable, str(EXECUTABLE_FIXTURES / "native_output_consumer.py")]
+    # Exercise the native startup boundary without entering the privileged launcher.
+    assert runtime._native_client(command, native_client, selection) == 0  # noqa: SLF001
+    observed = json.loads((tmp_path / "consumer.json").read_text(encoding="utf-8"))
+    current = observed["outputs"][0]["modes"][0]
+    assert (current["width"], current["height"], current["refresh"]) == (1920, 1080, 0)
+    assert "global.retroarch.video_refresh_rate=120" in observed["timing"]
+
+
+@pytest.mark.parametrize(("stdin_state", "status"), [("closed", 0), ("cloexec", 23)])
+def test_native_client_supplies_eof_without_changing_parent_stdin(
+    native_client: dict[str, str], tmp_path: Path, stdin_state: str, status: int
+) -> None:
+    """Both exec generations get /dev/null; an owned CLOEXEC dirfd stays usable."""
+    result = subprocess.run(  # noqa: S603 - fixed isolated driver, no shell.
+        [
+            sys.executable,
+            str(EXECUTABLE_FIXTURES / "native_stdin_driver.py"),
+            stdin_state,
+            str(tmp_path),
+            str(status),
+        ],
+        env=native_client,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == status, result.stderr.decode()
+    for role in ("application", "descendant"):
+        observed = json.loads((tmp_path / f"{role}.json").read_text(encoding="utf-8"))
+        assert "stat_errno" not in observed, observed
+        assert observed["stat"][0] & 0o170000 == 0o020000, observed
+        assert observed["stat"][-1] == observed["null_rdev"], observed
+        assert observed["flags"] == 0, observed
+        assert observed["read"] == "", observed
+        if role == "application":
+            assert observed["descendant_status"] == 0
+    driver = json.loads((tmp_path / "driver.json").read_text(encoding="utf-8"))
+    assert driver["status"] == status
+    if stdin_state == "closed":
+        assert driver["before"] == driver["after"] == {"errno": 9}
+    else:
+        assert driver["after"].pop("usable_directory") is True
+        assert driver["before"] == driver["after"]
+        assert driver["before"]["flags"] == 1
+
+
+def test_default_process_factory_still_inherits_stdin(
+    tmp_path: Path,
+) -> None:
+    """The unchanged supervisor composition passes an inherited pipe sentinel."""
+    result = subprocess.run(  # noqa: S603 - fixed isolated driver, no shell.
+        [
+            sys.executable,
+            str(EXECUTABLE_FIXTURES / "native_stdin_driver.py"),
+            "inherited",
+            str(tmp_path),
+            "0",
+        ],
+        input=b"legacy stdin sentinel",
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    application = json.loads(
+        (tmp_path / "application.json").read_text(encoding="utf-8")
+    )
+    assert application["read"] == b"legacy stdin sentinel".hex()
+    assert application["stat"][0] & 0o170000 == 0o010000
+    assert application["descendant_status"] == 0
+    descendant = json.loads((tmp_path / "descendant.json").read_text(encoding="utf-8"))
+    assert descendant["stat"][0] & 0o170000 == 0o010000
+    assert descendant["read"] == ""
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "malformed-initial",
+        "ambiguous-output",
+        "ambiguous-current",
+        "unsupported-refresh",
+        "unsupported-scale",
+        "unsupported-transform",
+        "unsupported-adaptive-sync",
+        "unsupported-position",
+        "invalid-dimensions",
+        "failed-apply",
+        "failed-initial-query",
+        "failed-readback",
+        "malformed-readback",
+        "wrong-readback",
+        "changed-metadata",
+    ],
+)
+def test_native_client_refuses_bad_output_before_timing_or_child(
+    native_client: dict[str, str], tmp_path: Path, failure: str
+) -> None:
+    """A zero apply status alone never admits a consumer or timing mutation."""
+    state_path = tmp_path / "state.json"
+    next_path = tmp_path / "next-state.json"
+    initial = json.loads(state_path.read_text(encoding="utf-8"))
+    after = json.loads(next_path.read_text(encoding="utf-8"))
+    config = tmp_path / "home/userdata/system/batocera.conf"
+    before_config = config.read_bytes()
+    if failure == "malformed-initial":
+        state_path.write_text("not-json", encoding="utf-8")
+    elif failure == "ambiguous-output":
+        state_path.write_text(json.dumps(initial * 2), encoding="utf-8")
+    elif failure == "ambiguous-current":
+        initial[0]["modes"] *= 2
+        state_path.write_text(json.dumps(initial), encoding="utf-8")
+    elif failure == "invalid-dimensions":
+        initial[0]["modes"][0]["width"] = True
+        state_path.write_text(json.dumps(initial), encoding="utf-8")
+    elif failure.startswith("unsupported-"):
+        key = failure.removeprefix("unsupported-").replace("-", "_")
+        if key == "refresh":
+            initial[0]["modes"][0]["refresh"] = 60
+        else:
+            initial[0][key] = {
+                "scale": 2,
+                "transform": "90",
+                "adaptive_sync": False,
+                "position": {"x": "0", "y": 0},
+            }[key]
+        state_path.write_text(json.dumps(initial), encoding="utf-8")
+    elif failure.startswith("failed-"):
+        key = {
+            "failed-apply": "TEST_APPLY_EXIT",
+            "failed-initial-query": "TEST_QUERY_EXIT",
+            "failed-readback": "TEST_AFTER_QUERY_EXIT",
+        }[failure]
+        native_client[key] = "73"
+    elif failure == "malformed-readback":
+        next_path.write_text("{broken", encoding="utf-8")
+    elif failure == "wrong-readback":
+        after[0]["modes"][0]["height"] = 720
+        next_path.write_text(json.dumps(after), encoding="utf-8")
+    else:
+        after[0]["position"]["x"] = 9
+        next_path.write_text(json.dumps(after), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        runtime._native_client(  # noqa: SLF001 - native startup refusal is the boundary under test.
+            command=[
+                sys.executable,
+                str(EXECUTABLE_FIXTURES / "native_output_consumer.py"),
+            ],
+            env=native_client,
+            selection=profile_selection("batocera-v44-v3"),
+        )
+    assert not (tmp_path / "consumer.json").exists()
+    assert config.read_bytes() == before_config
+    outcomes = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (tmp_path / "receipts").glob("*.json")
+    ]
+    assert len(outcomes) == 1
+    assert outcomes[0]["verified"] is False
+    commands = [
+        json.loads(line)
+        for line in (tmp_path / "commands.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    applies = [args for args in commands if args != ["--json"]]
+    assert len(applies) == (
+        1
+        if failure
+        in {
+            "failed-apply",
+            "failed-readback",
+            "malformed-readback",
+            "wrong-readback",
+            "changed-metadata",
+        }
+        else 0
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing-inner",
+        "outer-socket",
+        "missing-mode",
+        "bad-mode",
+        "legacy",
+    ],
+)
+def test_native_client_admission_failure_never_queries_or_launches(
+    native_client: dict[str, str],
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    """Existing connection, immutable mode and backend prerequisite gates remain."""
+    selection = profile_selection("batocera-v44-v3")
+    if failure == "missing-inner":
+        native_client.pop("WAYLAND_DISPLAY")
+    elif failure == "outer-socket":
+        native_client["WAYLAND_SOCKET"] = "3"
+    elif failure == "missing-mode":
+        native_client.pop("GOW_SESSION_MODE_FILE")
+    elif failure == "bad-mode":
+        (tmp_path / "producer.json").write_text("{}", encoding="utf-8")
+    else:
+        selection = profile_selection("batocera-v43.1-generic")
+    config = tmp_path / "home/userdata/system/batocera.conf"
+    before = config.read_bytes()
+    with pytest.raises((RuntimeError, ValueError)):
+        runtime._native_client(  # noqa: SLF001 - native admission is the boundary under test.
+            command=[
+                sys.executable,
+                str(EXECUTABLE_FIXTURES / "native_output_consumer.py"),
+            ],
+            env=native_client,
+            selection=selection,
+        )
+    assert not (tmp_path / "consumer.json").exists()
+    assert not (tmp_path / "commands.jsonl").exists()
+    assert config.read_bytes() == before

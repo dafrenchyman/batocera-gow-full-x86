@@ -1,16 +1,17 @@
-"""Exercise safe scans, archive headers and complete installed-input cache identity."""
+"""Exercise safe scans, archive headers and isolated fresh assembly attempts."""
 
+import hashlib
 import json
 import os
 import struct
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
 
 from batocera_gow.builder import assemble
-from batocera_gow.builder.inventory import digest_file
 
 
 def test_scan_never_follows_absolute_stock_symlinks(tmp_path: Path) -> None:
@@ -55,80 +56,171 @@ def declared_project(tmp_path: Path) -> Path:
     return root
 
 
-def test_assembly_cache_requires_matching_provenance_and_artifacts(
-    tmp_path: Path, declared_project: Path
-) -> None:
-    """Valid reuse retains bytes; input changes and corruption refuse reuse."""
-    output = tmp_path / "assembly"
-    output.mkdir()
-    manifest: dict[str, object] = {
-        "input_sha256": "verified-input",
-        "closure_bytes": 17,
-        "assembly_source_sha256": assemble.source_fingerprint(declared_project),
-    }
-    for name, key in (
-        ("stock-root.tar", "stock_root_sha256"),
-        ("stock-share.tar", "stock_share_sha256"),
-        ("stock-manifest.json", "stock_manifest_sha256"),
-        ("share-manifest.json", "share_manifest_sha256"),
-    ):
-        (output / name).write_bytes(name.encode())
-        manifest[key] = digest_file(output / name)
+def _write_assembly_evidence(output: Path, image: Path, project: Path) -> None:
+    """Publish tiny complete archive products at the external builder seam."""
+    del project
+    manifest: dict[str, object] = {"schema": 2, "closure_bytes": 17}
+    for name in ("stock-root.tar", "stock-share.tar"):
+        with tarfile.open(output / name, "w") as archive:
+            archive.add(image, arcname="fixture-stock")
+    for name in ("stock-manifest.json", "share-manifest.json"):
+        (output / name).write_text("{}", encoding="utf-8")
     (output / "assembly-manifest.json").write_text(
         json.dumps(manifest), encoding="utf-8"
     )
-    assert (
-        assemble.cached_assembly(
-            output, "verified-input", 17, project_root=declared_project
-        )
-        == manifest
+
+
+@pytest.fixture
+def historical_assembly(declared_project: Path) -> tuple[Path, Path, list[str]]:
+    """Provide official-input verification and an independently executed builder."""
+    image = declared_project / "release.gz"
+    image.write_bytes(b"verified fixture compressed image")
+    (declared_project / "build-assets/release.json").write_text(
+        json.dumps(
+            {
+                "compressed_md5": hashlib.md5(
+                    image.read_bytes(), usedforsecurity=False
+                ).hexdigest()
+            }
+        ),
+        encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="fresh --output"):
-        assemble.cached_assembly(
-            output, "other-input", 17, project_root=declared_project
-        )
-    (output / "stock-root.tar").write_bytes(b"corrupted")
-    with pytest.raises(ValueError, match="fresh --output"):
-        assemble.cached_assembly(
-            output, "verified-input", 17, project_root=declared_project
-        )
+    output = declared_project / "output/assembly-historical"
+    output.mkdir(parents=True)
+    _write_assembly_evidence(output, image, declared_project)
+    docker = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        str(declared_project),
+        str(image),
+    ]
+    return image, output, docker
 
 
 @pytest.mark.parametrize(
-    "name",
+    "retired",
     [
-        "src/batocera_gow/builder/assemble.py",
-        "build-assets/runtime/alsa.conf",
-        "tests/assets/cases.json",
-        "uv.lock",
-        ".python-version",
-        "pyproject.toml",
-        ".dockerignore",
+        ("stock-root.tar",),
+        ("stock-share.tar",),
+        ("stock-root.tar", "stock-share.tar"),
     ],
 )
-def test_consumed_input_mutation_invalidates_fingerprint(
-    declared_project: Path, name: str
+def test_retired_assembly_reconstructs_in_fresh_sibling_without_mutating_history(
+    historical_assembly: tuple[Path, Path, list[str]],
+    declared_project: Path,
+    retired: tuple[str, ...],
 ) -> None:
-    """Transitive code, assets and dependency/interpreter inputs affect caches."""
-    before = assemble.source_fingerprint(declared_project)
-    (declared_project / name).write_text("changed input\n", encoding="utf-8")
-    assert assemble.source_fingerprint(declared_project) != before
+    """Retired archives are not caches, and rebuilding preserves compact history."""
+    image, output, docker = historical_assembly
+    assert (output / "stock-root.tar").is_file()
+    assert (output / "stock-share.tar").is_file()
+    for name in retired:
+        (output / name).unlink()
+    (output / "operator-sentinel").write_bytes(b"retain unknown data")
+    (output / "operator-link").symlink_to(image)
+    before = {
+        path.name: path.read_bytes()
+        for path in output.iterdir()
+        if not path.is_symlink()
+    }
+    assert all(not (output / name).exists() for name in retired)
+    actual = output.with_name(output.name + "-fresh")
+    result = assemble.assemble_in_builder(
+        image,
+        actual,
+        "fixture-builder",
+        17,
+        project_root=declared_project,
+        docker=docker,
+    )
+    assert actual != output
+    assert actual.parent == output.parent
+    assert actual.name.startswith(output.name + "-")
+    assert (actual / "stock-root.tar").is_file()
+    assert (actual / "stock-share.tar").is_file()
+    assert result["builder"] == "fixture-builder"
+    with pytest.raises(ValueError, match="fresh empty directory"):
+        assemble.assemble_in_builder(
+            image,
+            actual,
+            "fixture-builder",
+            17,
+            project_root=declared_project,
+            docker=["must-not-execute"],
+        )
+    assert {
+        path.name: path.read_bytes()
+        for path in output.iterdir()
+        if not path.is_symlink()
+    } == before
+    assert (output / "operator-link").readlink() == image
+    assert all(not (output / name).exists() for name in retired)
+    assert len(list(output.parent.iterdir())) == 2
 
 
-def test_mode_addition_and_bytecode_cache_identity(declared_project: Path) -> None:
-    """Modes and new helpers invalidate identity while bytecode stays ignored."""
-    path = declared_project / "src/batocera_gow/builder/assemble.py"
-    before = assemble.source_fingerprint(declared_project)
-    path.chmod(path.stat().st_mode ^ 0o100)
-    assert assemble.source_fingerprint(declared_project) != before
-    before = assemble.source_fingerprint(declared_project)
-    (path.parent / "new_helper.py").write_text("helper\n", encoding="utf-8")
-    assert assemble.source_fingerprint(declared_project) != before
-    before = assemble.source_fingerprint(declared_project)
-    cache = path.parent / "__pycache__"
-    cache.mkdir()
-    (cache / "helper.pyc").write_bytes(b"ignored")
-    assert assemble.source_fingerprint(declared_project) == before
+def test_retired_assembly_is_not_reused_as_a_cache(
+    historical_assembly: tuple[Path, Path, list[str]], declared_project: Path
+) -> None:
+    """Calling an old generation directly still refuses incomplete cache reuse."""
+    image, output, docker = historical_assembly
+    (output / "stock-root.tar").unlink()
+    with pytest.raises(ValueError, match="fresh empty directory"):
+        assemble.assemble_in_builder(
+            image,
+            output,
+            "fixture-builder",
+            17,
+            project_root=declared_project,
+            docker=docker,
+        )
+    assert list(output.parent.iterdir()) == [output]
+
+
+@pytest.mark.parametrize("retire_share", [False, True])
+def test_present_corrupt_archive_never_reconstructs(
+    historical_assembly: tuple[Path, Path, list[str]],
+    declared_project: Path,
+    *,
+    retire_share: bool,
+) -> None:
+    """Present corrupt archives refuse reuse without invoking a replacement build."""
+    image, output, docker = historical_assembly
+    (output / "stock-root.tar").write_bytes(b"corrupt present archive")
+    if retire_share:
+        (output / "stock-share.tar").unlink()
+    with pytest.raises(ValueError, match="fresh empty directory"):
+        assemble.assemble_in_builder(
+            image,
+            output,
+            "fixture-builder",
+            17,
+            project_root=declared_project,
+            docker=docker,
+        )
+    assert list(output.parent.iterdir()) == [output]
+    assert (output / "stock-root.tar").read_bytes() == b"corrupt present archive"
+
+
+def test_retired_reconstruction_refuses_changed_official_input_before_allocation(
+    historical_assembly: tuple[Path, Path, list[str]], declared_project: Path
+) -> None:
+    """Historical evidence cannot bypass the original compressed-image checksum."""
+    image, output, docker = historical_assembly
+    (output / "stock-root.tar").unlink()
+    before = (output / "assembly-manifest.json").read_bytes()
+    image.write_bytes(b"changed official input")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        assemble.assemble_in_builder(
+            image,
+            output.with_name(output.name + "-fresh"),
+            "fixture-builder",
+            17,
+            project_root=declared_project,
+            docker=docker,
+        )
+    assert list(output.parent.iterdir()) == [output]
+    assert (output / "assembly-manifest.json").read_bytes() == before
+    assert not (output / "stock-root.tar").exists()
 
 
 def test_failed_assembly_cleanup_retains_unknown_and_successful_output(
@@ -167,79 +259,130 @@ def test_failed_assembly_cleanup_never_follows_symlinks(tmp_path: Path) -> None:
         assemble.clean_failed_assembly(root_link)
 
 
-def test_package_cache_checks_transitive_inputs_and_archive_integrity(
+def test_packaging_refuses_previous_output_without_touching_it(
     declared_project: Path,
 ) -> None:
-    """An intact cached package is reused; changed assets or tar bytes refuse."""
+    """A completed or partial prior attempt never authorizes package-cache reuse."""
     inputs = declared_project / "output/inputs"
     inputs.mkdir(parents=True)
-    paths = [
-        inputs / name
-        for name in ("stock.tar", "reference.json", "bridge.tar", "seed.tar")
-    ]
-    for path in paths:
-        path.write_bytes(path.name.encode())
-    stock, reference, bridge, seed = paths
-    runtime = inputs / "runtime"
-    runtime.mkdir()
-    executable = runtime / "launcher.sh"
-    executable.write_text("true\n", encoding="utf-8")
-    expected = assemble.package_inputs(
-        stock, reference, bridge, runtime, seed, project_root=declared_project
-    )
-    os.utime(executable, ns=(42, 42))
-    assert (
-        assemble.package_inputs(
-            stock, reference, bridge, runtime, seed, project_root=declared_project
-        )
-        == expected
-    )
-    executable.chmod(executable.stat().st_mode ^ 0o100)
-    assert (
-        assemble.package_inputs(
-            stock, reference, bridge, runtime, seed, project_root=declared_project
-        )
-        != expected
-    )
     output = declared_project / "output/package"
     output.mkdir()
     archive = output / "final-root.tar"
-    archive.write_bytes(b"complete exact layer")
-    manifest: dict[str, object] = {
-        "inputs": assemble.package_inputs(
-            stock, reference, bridge, runtime, seed, project_root=declared_project
-        ),
-        "final_root_sha256": digest_file(archive),
-    }
-    (output / "package-manifest.json").write_text(
-        json.dumps(manifest), encoding="utf-8"
-    )
-    argv = ["--builder", "unused-cache-builder", "--output", str(output)]
-    for name, path in zip(
-        ("stock-root", "reference", "bridge", "runtime", "seed"),
-        (stock, reference, bridge, runtime, seed),
-        strict=True,
-    ):
+    archive.write_bytes(b"previous successful layer")
+    argv = ["--builder", "unused-builder", "--output", str(output)]
+    for name in ("stock-root", "reference", "bridge", "runtime", "seed"):
+        path = inputs / name
+        path.write_bytes(b"input")
         argv.extend(["--" + name, str(path)])
-    assert (
+    with pytest.raises(ValueError, match="packaging output must be fresh"):
         assemble.package_command(
-            argv, project_root=declared_project, docker=["unused-docker"]
+            argv, project_root=declared_project, docker=["must-not-execute"]
         )
-        == manifest
+    assert archive.read_bytes() == b"previous successful layer"
+
+
+def _retire_product(output: Path, name: str) -> subprocess.CompletedProcess[str]:
+    """Run the installed retirement CLI with explicit shell-free argument data."""
+    # The current interpreter and fixed module are trusted; names and paths
+    # remain separate argv data, including the deliberately unsafe test names.
+    return subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "batocera_gow.builder.assemble",
+            "retire",
+            "--inside",
+            "--output",
+            str(output),
+            "--name",
+            name,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    archive.write_bytes(b"corrupt")
-    with pytest.raises(ValueError, match="fresh --output"):
-        assemble.package_command(
-            argv, project_root=declared_project, docker=["unused-docker"]
-        )
-    archive.write_bytes(b"complete exact layer")
-    (declared_project / "build-assets/runtime/alsa.conf").write_text(
-        "changed\n", encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="fresh --output"):
-        assemble.package_command(
-            argv, project_root=declared_project, docker=["unused-docker"]
-        )
+
+
+@pytest.mark.parametrize("name", ["stock-root.tar", "root"])
+def test_retire_cli_removes_only_requested_generated_payload(
+    tmp_path: Path, name: str
+) -> None:
+    """A named payload can be retired while compact and operator evidence stays."""
+    output = tmp_path / "generation"
+    output.mkdir()
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "content").write_bytes(b"protected")
+    payload = output / name
+    if name == "root":
+        payload.mkdir()
+        (payload / "stock").write_bytes(b"stock bytes")
+        (payload / "foreign-link").symlink_to(foreign, target_is_directory=True)
+    else:
+        payload.write_bytes(b"archive bytes")
+    for sibling in ("assembly-manifest.json", "operator-sentinel", "stock-share.tar"):
+        (output / sibling).write_bytes(b"preserved")
+    result = _retire_product(output, name)
+    assert result.returncode == 0, result.stderr
+    assert not payload.exists()
+    remaining = {path.name: path.read_bytes() for path in output.iterdir()}
+    assert remaining == {
+        "assembly-manifest.json": b"preserved",
+        "operator-sentinel": b"preserved",
+        "stock-share.tar": b"preserved",
+    }
+    assert (foreign / "content").read_bytes() == b"protected"
+    result = _retire_product(output, name)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "name", ["operator-sentinel", "../stock-root.tar", "root/../stock-root.tar"]
+)
+def test_retire_cli_refuses_unknown_or_nondirect_payloads(
+    tmp_path: Path, name: str
+) -> None:
+    """Unknown and traversal names never authorize even a generated basename."""
+    output = tmp_path / "generation"
+    output.mkdir()
+    for payload in ("operator-sentinel", "stock-root.tar"):
+        (output / payload).write_bytes(b"protected")
+    result = _retire_product(output, name)
+    assert result.returncode != 0
+    assert "unrecognized payload" in result.stderr
+    assert all(path.read_bytes() == b"protected" for path in output.iterdir())
+
+
+@pytest.mark.parametrize("symlink_root", [False, True])
+def test_retire_cli_refuses_symlink_roots_and_payloads(
+    tmp_path: Path, *, symlink_root: bool
+) -> None:
+    """A recognized name cannot authorize deletion through a foreign symlink."""
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "stock-root.tar").write_bytes(b"protected")
+    output = tmp_path / "generation"
+    if symlink_root:
+        output.symlink_to(foreign, target_is_directory=True)
+    else:
+        output.mkdir()
+        (output / "stock-root.tar").symlink_to(foreign / "stock-root.tar")
+    result = _retire_product(output, "stock-root.tar")
+    assert result.returncode != 0
+    assert (foreign / "stock-root.tar").read_bytes() == b"protected"
+    assert (output if symlink_root else output / "stock-root.tar").is_symlink()
+
+
+def test_retire_cli_refuses_nonregular_payload(tmp_path: Path) -> None:
+    """A recognized filename does not authorize removing a special device."""
+    output = tmp_path / "generation"
+    output.mkdir()
+    payload = output / "stock-root.tar"
+    os.mkfifo(payload)
+    result = _retire_product(output, payload.name)
+    assert result.returncode != 0
+    assert "nonregular payload" in result.stderr
+    assert payload.exists()
 
 
 def test_installed_builder_command_runs_outside_checkout(tmp_path: Path) -> None:
@@ -253,3 +396,17 @@ def test_installed_builder_command_runs_outside_checkout(tmp_path: Path) -> None
     )
     assert "--project-root" in completed.stdout
     assert "--image" in completed.stdout
+
+
+if __name__ == "__main__":
+    # Run this maintained fixture as the injected Docker executable.
+    arguments = sys.argv[3:]
+    assert arguments[:4] == ["run", "--rm", "--network", "none"]
+    work_mount = next(
+        arg
+        for arg in arguments
+        if arg.startswith("type=bind,src=") and arg.endswith(",dst=/work")
+    )
+    work = Path(work_mount.removeprefix("type=bind,src=").removesuffix(",dst=/work"))
+    assert not any(work.iterdir())
+    _write_assembly_evidence(work, Path(sys.argv[2]), Path(sys.argv[1]))

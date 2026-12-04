@@ -1,6 +1,10 @@
 # Skill mechanics
 
-The skill-specific branch of [`writing-for-agents`](SKILL.md): what changes when the document is a skill (frontmatter, the invocation choice, and router skills). Everything else about writing it is the universal reference in `SKILL.md`.
+The skill-specific branch of [`writing-for-agents`](SKILL.md). The general writing guidance lives in `SKILL.md`.
+
+## Reference boundaries
+
+Keep a skill's links and supporting references inside `.agents/skills/`. Make examples self-contained instead of pointing to live tickets, run reports, or other project files. A skill may tell the agent how to find the current task's inputs, but it must not hard-code a reference to a particular input.
 
 ## Invocation
 
@@ -11,7 +15,7 @@ Two choices, trading the two loads:
 
 Pick model-invocation only when the agent must reach the skill on its own, or another skill must. If it only ever fires by hand, make it user-invoked and pay no context load.
 
-Shared reference that two user-invoked skills both need can live in neither: with no descriptions, neither can fire the other. Push it to a plain file outside the skill system: external reference any skill can point at.
+If two user-invoked skills need the same reference, put it in a shared plain file under `.agents/skills/` and link to it from both skills.
 
 ## Splitting by invocation
 

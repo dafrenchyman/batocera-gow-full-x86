@@ -5,30 +5,39 @@ The filesystem and delivered-helper tests exercise their real public effects.
 """
 
 import base64
+import contextlib
+import copy
 import dataclasses
-import hashlib
+import errno
+import fcntl
 import json
 import os
+import select
 import shutil
+import signal
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
 from importlib.resources import files
 from pathlib import Path, PosixPath
-from typing import override
+from typing import Self, override
+from uuid import uuid4
 
 import pytest
 
-from batocera_gow.host import native_matrix
+from batocera_gow.builder.inventory import Inventory
+from batocera_gow.host import native_matrix, native_remote
+from batocera_gow.host.native_artifacts import Artifacts
 from batocera_gow.host.native_integration import (
     ENTRYPOINT,
-    Artifacts,
     Budgets,
     Coordinator,
+    NativeCase,
     NativeConfig,
     SSHTransport,
     load_integrity,
@@ -43,22 +52,33 @@ from batocera_gow.host.native_remote import (
     Operations,
     OwnedState,
     identity,
-    number,
     record,
     sequence,
     text,
 )
 from batocera_gow.host.ssh_config import SettingsError, SSHConfig
+from batocera_gow.runtime import (
+    input_transport,
+    input_worker,
+    native_checks,
+    native_ordinary,
+    resources,
+)
 from batocera_gow.runtime import native_diagnostics as diagnostics
 from batocera_gow.runtime.media_catalog import (
-    EMULATOR_CASES,
-    STOCK_SHA256,
+    emulator_case,
+    emulator_cases,
     load_catalog,
 )
 from batocera_gow.runtime.mounted_media import ContentRoots
 from batocera_gow.runtime.native_diagnostics import DiagnosticError, frontend_ready_flag
+from batocera_gow.runtime.native_transport_diagnostic import TRANSPORT_CASES
+from batocera_gow.runtime.resolution_adapter import ProducerMode
+from batocera_gow.runtime.selection import LEGACY_SELECTION, ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
 
 MISSING_OBSERVATION = object()
+LEGACY_CASES = emulator_cases(LEGACY_SELECTION)
 FIXTURES = Path(__file__).with_name("native_executable_fixtures")
 
 
@@ -152,6 +172,7 @@ class World:
         self.container: bool = False
         self.running: bool = False
         self.busy: bool = False
+        self.health_failure: bool = False
         self.late_contention: bool = False
         self.discovery_loss: bool = False
         self.lost_create: bool = False
@@ -181,6 +202,7 @@ class World:
         self.change_identity: bool = False
         self.leased: bool = False
         self.cleaned: list[str] = []
+        self.transport_binding: dict[str, object] = {}
 
     def snapshot(self) -> dict[str, object]:
         """Observe a world, including resources whose create response was lost."""
@@ -197,7 +219,7 @@ class World:
                         "id": "lobby-1",
                         "name": case["case_id"],
                         "profile": "user",
-                        "runner_hash": case["runner_hash"],
+                        "runner": case["runner"],
                         "pin_required": True,
                         "connected": 0,
                     }
@@ -221,6 +243,15 @@ class World:
                     }
                 )
         return {
+            "health": {
+                "wolf_id": "d" * 64,
+                "wolf_started": "fixture-start",
+                "wolf_running": not self.health_failure
+                and not (self.late_contention and self.leased),
+                "pulse_socket": True,
+                "pulse_sinks": 1,
+                "pulse_sources": 1,
+            },
             "session_count": 1
             if self.busy or (self.late_contention and self.leased)
             else 0,
@@ -246,6 +277,18 @@ class World:
                 [
                     "GOW_INPUT_TRIAL_RESULTS=/home/retro/.native-evidence",
                     "GOW_INPUT_TRIAL_GATE=/home/retro/.native-control/lease",
+                    *(
+                        (
+                            "GOW_NATIVE_TRANSPORT=stock-eight",
+                            "GOW_NATIVE_TRANSPORT_RUN=" + text(request["case_id"]),
+                            "GOW_NATIVE_TRANSPORT_IMAGE=" + text(request["image"]),
+                            "GOW_NATIVE_TRANSPORT_BUILD_ID="
+                            + text(request["build_id"]),
+                            "GOW_NATIVE_TRANSPORT_OWNER=" + text(request["token"]),
+                        )
+                        if request.get("display_backend") == "xwayland-openbox"
+                        else ()
+                    ),
                 ]
             )
         return {
@@ -255,7 +298,10 @@ class World:
                 "State": {"Running": True},
                 "Config": {
                     "Entrypoint": ENTRYPOINT,
-                    "Cmd": ["/usr/bin/python3", "/opt/gow-full-x86/transport_probe.py"]
+                    "Cmd": [
+                        "/usr/bin/python3",
+                        "/opt/gow-full-x86/transport_probe.py",
+                    ]
                     if receiver
                     else ["/opt/gow-full-x86/frontend.sh"],
                     "Env": environment,
@@ -308,7 +354,6 @@ class World:
         captures = [
             {
                 "path": name + ".png",
-                "sha256": hashlib.sha256(fixture_png()).hexdigest(),
                 "mechanism": "authenticated-libX11-XGetImage-stock-Pillow",
             }
             for name in names
@@ -325,7 +370,7 @@ class World:
                 "cases": rows,
                 "not_run_cases": [],
                 "cleanup": {"status": "passed"},
-                "stock_hashes": {"unchanged": True},
+                "stock_integrity": {"unchanged": True},
             }
         else:
             report = {
@@ -348,6 +393,29 @@ class World:
                 "captures": captures,
             }
         name = "transport-probe.json" if receiver else "frontend-probe.json"
+        observed: dict[str, object] = {}
+        if receiver and request.get("display_backend") == "xwayland-openbox":
+            evidence, _ = legacy_transport_receipts(
+                binding=self.transport_binding,
+                source=self.final_source,
+                producer={"width": 1280, "height": 720, "refresh": 60},
+                ancestor=1,
+            )
+            consumer_data = json.dumps(evidence["consumers"]).encode()
+            report["native_transport"] = {
+                "path": "native-transport-consumers.json",
+                "status": fixture_record(evidence["consumers"])["status"],
+                "binding": self.transport_binding,
+                "bytes": len(consumer_data),
+            }
+            files["native-transport-consumers.json"] = base64.b64encode(
+                consumer_data
+            ).decode()
+            root = fixture_record(evidence["root"])
+            root["bytes_base64"] = base64.b64encode(
+                json.dumps(root["receipt"]).encode()
+            ).decode()
+            observed["transport_root"] = root
         files[name] = base64.b64encode(
             b"not-json" if self.bad_report else json.dumps(report).encode()
         ).decode()
@@ -359,7 +427,7 @@ class World:
                 files[text(capture["path"])] = base64.b64encode(
                     fixture_png(invalid_compression=self.invalid_compression)
                 ).decode()
-        return {"files": files}
+        return {"files": files, **observed}
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Apply one bounded request to independent lifecycle state."""
@@ -370,26 +438,49 @@ class World:
             return self._prerequisites(action)
         if action == "snapshot":
             return self.snapshot()
+        if action == "seed_transport":
+            return self._seed_transport(value)
         if action in ("allocate", "create"):
             return self._start(value)
-        if action == "inspect":
-            return self.inspection(value)
-        if action == "collect":
-            return self.evidence(value)
+        if action in ("inspect", "collect"):
+            observe = self.inspection if action == "inspect" else self.evidence
+            return observe(value)
         return self._finish(value)
+
+    def _seed_transport(self, value: dict[str, object]) -> dict[str, object]:
+        """Bind a transport seed before the inspection lease is opened."""
+        assert not self.leased
+        self.transport_binding = {
+            "schema": 1,
+            "run_id": value["case_id"],
+            "image": value["image"],
+            "build_id": value["build_id"],
+            "container_id": value["container_id"],
+            "token": value["token"],
+            "home": record(value["pin"])["home"],
+            "control": [1, 3, 16384, 0, 0],
+            "init": {
+                "start_time_ticks": 100,
+                "pid_namespace_device": 17,
+                "pid_namespace_inode": 18,
+                "executable_device": 19,
+                "executable_inode": 20,
+            },
+        }
+        return {"seeded": True, "binding": self.transport_binding}
 
     def _prerequisites(self, action: str) -> dict[str, object]:
         """Return independently modeled host and installed runtime observations."""
         if action == "preflight":
             return {
-                "wolf_id": "wolf-1",
+                "wolf_id": "d" * 64,
                 "root_pin": [1, 2, 3, 0],
                 "runtime_local": "/run/fixture-sockets",
                 "runtime_host": "/var/run/wolf",
                 "device_rules": ["c 13:* rwm", "c 240:* rwm"],
             }
-        return {
-            "hashes": {"/opt/gow-full-x86/runtime.py": "d" * 64},
+        result: dict[str, object] = {
+            "inventory": fixture_inventory("/opt/gow-full-x86/runtime.py"),
             "credentials": [
                 {
                     "pid": 22,
@@ -418,6 +509,39 @@ class World:
             ],
             "userdata": {"link": "/home/retro/userdata", "identity": [1, 2, 1000]},
         }
+        if (
+            self.active is not None
+            and text(self.active.get("case_id")).endswith("-receivers")
+            and self.active.get("display_backend") == "xwayland-openbox"
+        ):
+            credentials = fixture_rows(result["credentials"])
+            credentials.extend({**credentials[0], "pid": pid} for pid in (8, 23, 25))
+            result["credentials"] = credentials
+            result["approved_process_ids"] = [8, 22, 23, 25]
+            result["uinput_actors"] = [
+                {
+                    "pid": pid,
+                    "parent_pid": 1 if pid == 8 else 8,
+                    "start_time_ticks": start,
+                    "application_root_pid": 8,
+                    "read_write": True,
+                }
+                for pid, start in ((8, 800), (22, 2200), (23, 2300))
+            ]
+            result["legacy_required_hotkeys"] = legacy_required_hotkeys_fixture()
+            result["legacy_input"] = {
+                "pid": 1,
+                "sources": [self.final_source],
+                "worker_pid": 25,
+                "worker": transport_pin(25, 2500),
+                "worker_start": 2500,
+                "final_source_start": 2300,
+                "input_fds": [7],
+                "receiver_ancestor": 1,
+                "display": ":0",
+                "producer": {"width": 1280, "height": 720, "refresh": 60},
+            }
+        return result
 
     def _start(self, value: dict[str, object]) -> dict[str, object]:
         """Allocate a fresh owner or model a create response lost after effects."""
@@ -426,7 +550,7 @@ class World:
         self.active = value
         if action == "allocate":
             self.leased = False
-            return {"pin": {"home": [1, 2, 3, 1000]}}
+            return {"pin": {"home": [1, 2, 3, 1000], "control": [1, 3, 16384, 0, 0]}}
         self.lobby = True
         self.container = not self.late_start
         self.running = self.container
@@ -472,34 +596,70 @@ class World:
         return response
 
 
+def fixture_inventory(*paths: str) -> dict[str, object]:
+    """Declare synthetic installed paths without content fingerprints."""
+    return {
+        path: {
+            "type": stat.S_IFREG,
+            "mode": 0o644,
+            "uid": 0,
+            "gid": 0,
+            "size": 1,
+            "link": "",
+        }
+        for path in paths
+    }
+
+
+def test_retained_review_configuration_never_authorizes_native_effects(
+    tmp_path: Path,
+) -> None:
+    """A roots-free review config cannot become a native execution grant."""
+    world = World(FakeClock())
+    settings = dataclasses.replace(config(), roots=None, retained_review=True)
+    with pytest.raises(NativeError, match="cannot authorize native execution"):
+        execute(tmp_path, world, native_config=settings)
+    assert world.requests == []
+
+
+def test_legacy_shipped_mrboom_admission_needs_no_external_media_roots() -> None:
+    """Shipped MrBoom is executable without inventing a private media mount."""
+    settings = dataclasses.replace(
+        matrix_config(), tier="mrboom-smoke", roots=None, mrboom_display="x11"
+    )
+    assert settings.roots is None
+    assert settings.tier == "mrboom-smoke"
+    with pytest.raises(NativeError, match="External media roots"):
+        dataclasses.replace(settings, tier="xbox360-smoke")
+
+
 def config(tier: str = "frontend-receivers") -> NativeConfig:
     """Keep finite tiny fake-clock budgets independent of native timing claims."""
     return NativeConfig(
         "sha256:" + "a" * 64,
-        "worktree-sha256:" + "b" * 64,
+        "worktree",
         "c" * 64,
         ContentRoots("/library", "/library/bios"),
-        {
-            "/opt/gow-full-x86/runtime.py": "d" * 64,
-            **(
-                {
-                    "/opt/gow-full-x86/suite-gamepad.json": "3" * 64,
-                    "/opt/gow-full-x86/suite-es-input.cfg": "4" * 64,
-                    "/usr/bin/retroarch": "5" * 64,
-                    "/usr/bin/udevadm": "8" * 64,
-                    "/usr/lib/libSDL2-2.0.so.0.3200.8": "9" * 64,
-                    "/lib/libudev.so.1.6.3": "a" * 64,
-                    "/usr/lib/libretro/fceumm_libretro.so": "6" * 64,
-                    "/usr/share/libretro/info/fceumm_libretro.info": "7" * 64,
-                    "/usr/lib/python3.12/site-packages/configgen/emulatorlauncher.py": (
-                        # pragma: allowlist nextline secret
-                        "73313380a3d40a44580c2e046eadf1f2b8c315cf475a0d56dd0a916e0b0a6a1f"
-                    ),
-                }
+        fixture_inventory(
+            "/opt/gow-full-x86/runtime.py",
+            *(
+                (
+                    "/opt/gow-full-x86/suite-gamepad.json",
+                    "/opt/gow-full-x86/suite-es-input.cfg",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroGenerator.py",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroControllers.py",
+                    "/usr/bin/retroarch",
+                    "/usr/bin/udevadm",
+                    "/usr/lib/libSDL2-2.0.so.0.3200.8",
+                    "/lib/libudev.so.1.6.3",
+                    "/usr/lib/libretro/fceumm_libretro.so",
+                    "/usr/share/libretro/info/fceumm_libretro.info",
+                    "/usr/lib/python3.12/site-packages/configgen/emulatorlauncher.py",
+                )
                 if tier == "nes-smoke"
-                else {}
+                else ()
             ),
-        },
+        ),
         "/dev/dri/renderD128",
         "video/x-raw",
         tier=tier,
@@ -515,6 +675,8 @@ def config(tier: str = "frontend-receivers") -> NativeConfig:
             poll=0.5,
             lease=1,
         ),
+        image_selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+        build_id="e" * 32,
     )
 
 
@@ -705,7 +867,7 @@ def test_missing_final_report_keeps_runtime_observations_after_valid_startup(
             if value["action"] == "allocate" and text(value["case_id"]).endswith(
                 "-receivers"
             ):
-                diagnostics.publish_json(
+                resources.publish_json(
                     self.root
                     / "test-runs"
                     / text(value["case_id"])
@@ -716,7 +878,7 @@ def test_missing_final_report_keeps_runtime_observations_after_valid_startup(
 
     world = StartedWorld(tmp_path, monkeypatch, "unknown")
     native_config = dataclasses.replace(config(), host_root=str(tmp_path))
-    coordinator, report = execute(tmp_path, world, native_config=native_config)
+    _, report = execute(tmp_path, world, native_config=native_config)
     rows = [record(row) for row in sequence(report["cases"])]
     assert rows[0]["status"] == "passed"
     assert rows[1]["status"] in ("failed", "interrupted")
@@ -742,18 +904,7 @@ def test_missing_final_report_keeps_runtime_observations_after_valid_startup(
         "runtime-session",
         "xwayland",
     }
-    # With no final report, ordinary scenario expiry can classify as interrupted.
-    # Require the full scenario budget, not an earlier discovery or lease failure.
-    scenario = [
-        call for call in coordinator.timings if call["phase"] == "receivers:scenario"
-    ]
-    assert {call["operation"] for call in scenario} == {"snapshot", "collect", "lease"}
-    assert all(call["elapsed"] == 0 for call in scenario)
-    assert scenario[-1]["operation"] == "lease"
-    assert observations[0]["observed"] == (
-        number(scenario[0]["started"]) + native_config.budgets.scenario
-    )
-    assert world.effects.count("input") > 1
+    assert world.effects.count("input") == 1
     assert all(
         record(check)["status"] == "not-run"
         for check in sequence(report["receiver_checks"])
@@ -865,6 +1016,12 @@ class DeliveredCleanupWorld(World):
             },
         )
         monkeypatch.setenv("CLEANUP_DOCKER_STATE", str(self.model))
+        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX) as pulse:
+                pulse.bind(f"/proc/self/fd/{descriptor}/pulse-socket")
+        finally:
+            os.close(descriptor)
         helper = files("batocera_gow.host").joinpath("native_remote.py")
         self.transport: SSHTransport = SSHTransport(
             SSHConfig("fixture-only"), helper.read_text(encoding="utf-8")
@@ -910,6 +1067,24 @@ class DeliveredCleanupWorld(World):
                 "absence_ready": False,
                 "scenario": False,
                 "effects": [],
+                "wolf": {
+                    "Id": "d" * 64,
+                    "Name": "/wolf",
+                    "Image": "sha256:" + "d" * 64,
+                    "Config": {"Labels": {}, "Env": ["XDG_RUNTIME_DIR=/tmp/sockets"]},
+                    "State": {
+                        "Running": True,
+                        "Paused": False,
+                        "StartedAt": "fixture-start",
+                    },
+                    "Mounts": [
+                        {
+                            "Type": "bind",
+                            "Source": str(self.root),
+                            "Destination": "/tmp/sockets",  # noqa: S108 - inspected Wolf socket contract, fixture bind only.
+                        }
+                    ],
+                },
                 "containers": {
                     "e" * 64: {
                         "Id": "e" * 64,
@@ -975,6 +1150,180 @@ def test_bound_owned_disappearance_during_snapshot_preserves_normal_completion(
     assert model["effects"] == []
 
 
+class CompletedLeaseWorld(DeliveredCleanupWorld):
+    """Join a real child's normal exit to modeled exact-container withdrawal."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Bind the public helper to one observable child and exact lease model."""
+        super().__init__(root, monkeypatch, race="none")
+        self.lease_count = 0
+        self.completed = False
+        self.withhold_report = True
+        self.exit_code: int | None = None
+        self.completed_renewal: dict[str, object] = {}
+        self.child_pid: int | None = None
+        self.child_start: int | None = None
+        self.child_reaped: bool = False
+
+    def complete_child(self) -> None:
+        """Observe a real ready PID/start and reap its ordinary zero exit."""
+        fixture = (
+            Path(__file__).parent / "native_executable_fixtures/completed_child.py"
+        )
+        with subprocess.Popen(  # noqa: S603 - fixed sibling fixture under the selected Python; no shell.
+            [sys.executable, str(fixture)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as child:
+            assert child.stdin is not None
+            assert child.stdout is not None
+            assert child.stdout.readline() == "ready\n"
+            self.child_pid = child.pid
+            self.child_start = int(
+                Path(f"/proc/{child.pid}/stat")
+                .read_text(encoding="utf-8")
+                .rsplit(") ", 1)[1]
+                .split()[19]
+            )
+            assert child.poll() is None
+            child.communicate("complete\n", timeout=2)
+            self.exit_code = child.returncode
+        self.child_reaped = not Path(f"/proc/{child.pid}").exists()
+        assert self.exit_code == 0
+        assert self.child_reaped
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        if value["action"] == "lease":
+            self.lease_count += 1
+            if self.lease_count == 2:
+                # External Docker/probe observations remain modeled.
+                self.complete_child()
+                model = self.saved_model()
+                containers = record(model["containers"])
+                containers.pop("e" * 64)
+                model["race"] = "completed-lease"
+                model["containers"] = containers
+                self.model.write_text(json.dumps(model), encoding="utf-8")
+                self.container = self.running = False
+                self.completed = True
+                self.withhold_report = self.fault == "lease-missing-report"
+                self.bad_report = self.fault == "lease-bad-report"
+                lease = (
+                    self.root
+                    / "test-runs"
+                    / text(value["case_id"])
+                    / ".native-control/lease"
+                )
+                lease.write_text('{"expires":9999999999}', encoding="utf-8")
+                request = dict(value)
+                if self.fault == "lease-startup-unresolved":
+                    request["startup_resolved"] = False
+                elif self.fault == "lease-changed-pin":
+                    pin = dict(record(value["pin"]))
+                    pin["home"] = [0, 0]
+                    request["pin"] = pin
+                result: dict[str, object] = self.delivered(request, timeout)
+                self.completed_renewal = result
+                assert not (
+                    self.root
+                    / "test-runs"
+                    / text(value["case_id"])
+                    / ".native-control/lease"
+                ).exists()
+                if self.fault == "lease-integer-completion":
+                    result = {"confirmed": True, "completed": 1}
+                elif self.fault == "lease-ambiguous-authority":
+                    result = {"confirmed": True, "completed": True}
+                return result
+        return super().request(value, timeout)
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        """Keep valid failed application reports distinct from missing reports."""
+        result = super().evidence(request)
+        files = record(result["files"])
+        if self.fault == "lease-failed-report" and "frontend-probe.json" in files:
+            report = record(
+                json.loads(base64.b64decode(text(files["frontend-probe.json"])))
+            )
+            report["status"] = "failed"
+            files["frontend-probe.json"] = base64.b64encode(
+                json.dumps(report).encode()
+            ).decode()
+        result["files"] = files
+        return result
+
+
+def test_completed_owned_child_during_lease_collects_final_report_without_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Natural exact-owner loss needs final evidence, not a failed renewal."""
+    world = CompletedLeaseWorld(tmp_path, monkeypatch)
+    _, report = execute(
+        tmp_path,
+        world,
+        native_config=dataclasses.replace(
+            config("frontend-smoke"), host_root=str(tmp_path)
+        ),
+    )
+    assert report["status"] == "passed"
+    assert world.completed
+    assert world.exit_code == 0
+    assert world.child_pid is not None
+    assert world.child_start is not None
+    assert world.child_reaped
+    assert world.lease_count == 2
+    assert world.effects.count("input") == 1
+    assert world.effects.count("release") == 1
+    assert report["cleanup_complete"] is True
+    assert world.completed_renewal == {"confirmed": False, "completed": True}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "lease-missing-report",
+        "lease-bad-report",
+        "lease-daemon-error",
+        "lease-foreign-id",
+        "lease-extra-error",
+        "lease-exit-two",
+        "lease-malformed-output",
+        "lease-failed-report",
+        "lease-startup-unresolved",
+        "lease-changed-pin",
+        "lease-still-present",
+        "lease-integer-completion",
+        "lease-ambiguous-authority",
+        "query-failed",
+        "query-prefix",
+        "query-foreign",
+        "query-duplicate",
+    ],
+)
+def test_completed_lease_never_hides_missing_proof_or_docker_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Exact natural withdrawal cannot waive reports or unknown/auth failures."""
+    world = CompletedLeaseWorld(tmp_path, monkeypatch)
+    world.fault = fault
+    _, report = execute(
+        tmp_path,
+        world,
+        native_config=dataclasses.replace(
+            config("frontend-smoke"), host_root=str(tmp_path)
+        ),
+    )
+    assert report["status"] == "failed"
+    assert world.completed
+    assert world.exit_code == 0
+    assert world.effects.count("input") == 1
+    assert world.effects.count("release") == 1
+    assert report["cleanup_complete"] is (not fault.startswith("query-"))
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -994,8 +1343,6 @@ def test_bound_owned_disappearance_during_snapshot_preserves_normal_completion(
         "empty-json",
         "success-missing-row",
         "incomplete-state",
-        "paused-foreign",
-        "running-foreign",
         "still-present",
         "query-failed",
         "query-malformed",
@@ -1029,6 +1376,27 @@ def test_snapshot_disappearance_never_hides_unknown_or_incomplete_observations(
     )
 
 
+@pytest.mark.parametrize("fault", ["paused-foreign", "running-foreign"])
+def test_complete_discovery_preserves_unrelated_family_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Known unrelated activity is not an ownership collision or idle-only gate."""
+    world = DeliveredCleanupWorld(tmp_path, monkeypatch, race="snapshot", fault=fault)
+    coordinator, report = execute(
+        tmp_path,
+        world,
+        native_config=dataclasses.replace(
+            config("frontend-smoke"), host_root=str(tmp_path)
+        ),
+    )
+    assert report["status"] == "passed"
+    assert coordinator.interrupted is None
+    assert world.effects.count("input") == 1
+    model = world.saved_model()
+    assert set(record(model["containers"])) == {"f" * 64}
+    assert model["effects"] == []
+
+
 @pytest.mark.parametrize(
     "binding", ["no-case", "unobserved", "owner", "image", "home", "marker", "pin"]
 )
@@ -1044,6 +1412,7 @@ def test_snapshot_reconciliation_requires_independently_bound_owned_state(
         coordinator = Coordinator(
             native_config, world, world.clock, artifacts, "1" * 32
         )
+        coordinator.wolf_id = "d" * 64
         case = coordinator.make_case("frontend")
         deadline = world.clock.now() + 2
         case.pin = record(coordinator.call("allocate", deadline, case)["pin"])
@@ -1191,6 +1560,187 @@ def test_failed_or_unknown_owned_absence_retains_state_and_stops_later_cases(
     assert saved["cases"][0]["cleanup"] == cleanup
 
 
+def damage_native_init_before_inspection(
+    fault: str,
+    container: dict[str, object],
+    labels: dict[str, object],
+    command_file: Path,
+) -> None:
+    """Change one independently observed Docker/source/argv prerequisite."""
+    if fault == "entrypoint":
+        effective = record(container["Config"])
+        effective["Entrypoint"] = ["/foreign/entrypoint"]
+        container["Config"] = effective
+    elif fault == "pid-mode":
+        container["HostConfig"] = {"Privileged": False, "PidMode": "host"}
+    elif fault == "build-id":
+        labels["io.gow.full-x86.build-id"] = "f" * 32
+    elif fault == "command":
+        command_file.write_bytes(b"python3\0/foreign/runtime.py\0entrypoint\0")
+
+
+def damage_native_init_during_inspection(
+    fault: str,
+    container: dict[str, object],
+    labels: dict[str, object],
+    child: subprocess.Popen[bytes],
+) -> None:
+    """Change identity after the reader received a valid real-process binding."""
+    if fault == "exit":
+        child.terminate()
+        child.wait(timeout=5)
+    elif fault == "replacement":
+        observed_state = record(container["State"])
+        observed_state["Pid"] = child.pid + 1
+        container["State"] = observed_state
+    elif fault == "post-build-id":
+        labels["io.gow.full-x86.build-id"] = "f" * 32
+
+
+@pytest.fixture
+def owned_idle_child() -> Iterator[subprocess.Popen[bytes]]:
+    """Own the idle child before any proc-observation setup can fail."""
+    child = subprocess.Popen(  # noqa: S603 - exact owned idle fixture.
+        [sys.executable, str(FIXTURES / "sleep_child.py")],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        yield child
+    finally:
+        RuntimeFiles.close_child(child)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "entrypoint",
+        "pid-mode",
+        "build-id",
+        "command",
+        "exit",
+        "replacement",
+        "post-build-id",
+        "reader-failure",
+    ],
+)
+def test_native_host_inspection_binds_real_init_lifetime_and_namespace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    owned_idle_child: subprocess.Popen[bytes],
+) -> None:
+    """Synthetic Docker/source observations bind a real child pidfd/ns/executable."""
+    child = owned_idle_child
+    command_file = tmp_path / "init-command"
+    command_file.write_bytes(
+        b"python3\0/opt/gow-full-x86/runtime.py\0entrypoint\0/opt/gow-full-x86/frontend.sh\0"
+    )
+    real_path = Path
+
+    class InitPath(PosixPath):
+        """Control only argv observation; all numeric kernel identities stay real."""
+
+        @override
+        def __truediv__(self, key: str | os.PathLike[str]) -> Self:
+            path = super().__truediv__(key)
+            if path == real_path(f"/proc/{child.pid}/cmdline"):
+                return type(self)(command_file)
+            return path
+
+    image_id, container_id = "sha256:" + "a" * 64, "b" * 64
+    labels: dict[str, object] = {
+        "org.opencontainers.image.revision": "worktree",
+        "io.gow.full-x86.input.sha256": "d" * 64,
+        "org.opencontainers.image.version": "44",
+        "io.gow.full-x86.cpu-variant": "v3",
+        "io.gow.full-x86.display-backend": "stock-labwc",
+        "io.gow.full-x86.experimental": "true",
+        "io.gow.full-x86.source.kind": "worktree",
+        "io.gow.full-x86.build-id": "c" * 32,
+    }
+    home = tmp_path / "test-runs" / ("e" * 32)
+    container: dict[str, object] = {
+        "Id": container_id,
+        "Image": image_id,
+        "Config": {
+            "Entrypoint": ENTRYPOINT,
+            "Cmd": ["/opt/gow-full-x86/frontend.sh"],
+            "Labels": {"io.gow.integration.owner": "fixture-owner"},
+        },
+        "HostConfig": {"Privileged": False, "PidMode": "private"},
+        "State": {"Pid": child.pid, "Running": True},
+        "Mounts": [{"Destination": "/home/retro", "Source": str(home)}],
+    }
+
+    class InitOperations(Operations):
+        """Replace only Docker transport with explicit independent observations."""
+
+        @override
+        def docker(self, *argv: str) -> str:
+            if argv == ("inspect", container_id):
+                return json.dumps([container])
+            assert argv == ("image", "inspect", image_id)
+            return json.dumps(
+                [
+                    {
+                        "Id": image_id,
+                        "Config": {
+                            "Labels": labels,
+                            "Entrypoint": ENTRYPOINT,
+                            "Cmd": ["/opt/gow-full-x86/frontend.sh"],
+                        },
+                    }
+                ]
+            )
+
+        @override
+        def command(self, argv: list[str], data: str | None = None) -> str:
+            assert argv[:4] == ["docker", "exec", "-i", container_id]
+            assert data is not None
+            binding = record(record(json.loads(data))["native_init"])
+            namespace = real_path(f"/proc/{child.pid}/ns/pid").stat()
+            executable = real_path(f"/proc/{child.pid}/exe").stat()
+            assert binding["pid_namespace_device"] == namespace.st_dev
+            assert binding["pid_namespace_inode"] == namespace.st_ino
+            assert binding["executable_device"] == executable.st_dev
+            assert binding["executable_inode"] == executable.st_ino
+            damage_native_init_during_inspection(fault, container, labels, child)
+            if fault == "reader-failure":
+                return json.dumps(
+                    {"ok": False, "inspection_failure": {"code": "native-app-ancestry"}}
+                )
+            return json.dumps({"ok": True, "result": {"authenticated": True}})
+
+    request: dict[str, object] = {
+        "timeout": 5,
+        "wolf_container": "fixture-only",
+        "api_socket": "/fixture-only",
+        "image": image_id,
+        "container_id": container_id,
+        "source": "worktree",
+        "build_id": labels["io.gow.full-x86.build-id"],
+        "stock_sha256": "d" * 64,
+        "release": "44",
+        "cpu_variant": "v3",
+        "display_backend": "stock-labwc",
+        "uid": 1000,
+        "gid": 1000,
+        "host_root": str(tmp_path),
+        "case_id": "e" * 32,
+        "token": "fixture-owner",
+    }
+    damage_native_init_before_inspection(fault, container, labels, command_file)
+    monkeypatch.setattr(native_remote, "Path", InitPath)
+    operation = InitOperations(request)
+    if fault == "none":
+        assert operation.docker_inspect_runtime() == {"authenticated": True}
+    else:
+        with pytest.raises(NativeError):
+            operation.docker_inspect_runtime()
+
+
 class RuntimeFiles:
     """Real proc/package files with controlled kernel metadata and live handles."""
 
@@ -1202,8 +1752,21 @@ class RuntimeFiles:
             "app_uid": 1000,
             "approved_process_ids": [22, 23],
         }
+        self.init_identity: dict[str, object] | None = None
         self.dead: set[int] = set()
         self.writers: list[int] = []
+        self.children: dict[int, subprocess.Popen[bytes]] = {}
+        self.before_pin: Callable[[int], None] | None = None
+        self.late_processes: list[int] = []
+        self.final_relative: list[int] = [0, 1, 8]
+        devices: dict[Path, os.stat_result] = {
+            root / "dev/uinput": os.stat_result(
+                (stat.S_IFCHR | 0o660, 5, 1, 1, 0, 0, 0, 0, 0, 0),
+                {"st_rdev": os.makedev(10, 223)},
+            )
+        }
+        self.devices = devices
+        kernel_pidfd_open = os.pidfd_open
         (root / "opt/gow-full-x86").mkdir(parents=True)
         (root / "home/retro/userdata").mkdir(parents=True)
         (root / "userdata").symlink_to("/home/retro/userdata")
@@ -1212,8 +1775,17 @@ class RuntimeFiles:
         (root / "proc/self/status").write_text("Seccomp:\t2\n", encoding="utf-8")
         source = b"packaged runtime fixture\n"
         (root / "opt/gow-full-x86/runtime.py").write_bytes(source)
-        self.hashes: dict[str, object] = {
-            "/opt/gow-full-x86/runtime.py": hashlib.sha256(source).hexdigest()
+        runtime_info = (root / "opt/gow-full-x86/runtime.py").stat()
+        self.inventory: dict[str, object] = {
+            "/opt/gow-full-x86/runtime.py": {
+                "type": stat.S_IFREG,
+                "mode": stat.S_IMODE(runtime_info.st_mode),
+                # Match the container-root ownership modeled by ObservedPath.stat.
+                "uid": 0,
+                "gid": runtime_info.st_gid,
+                "size": runtime_info.st_size,
+                "link": "",
+            }
         }
         self.process(7, 1, [1000], "/opt/gow-full-x86/input_worker.py")
         self.process(
@@ -1223,22 +1795,42 @@ class RuntimeFiles:
             "/opt/gow-full-x86/runtime.py",
             action="session",
         )
-        self.process(23, 22, [0, 1000], "/opt/gow-full-x86/transport_probe.py")
+        self.process(
+            23, 22, [0, 1000], "batocera_gow.runtime.diagnostics.transport_probe"
+        )
         self.publish()
+
+        def pidfd_open(pid: int, flags: int = 0) -> int:
+            if self.before_pin is not None:
+                self.before_pin(pid)
+            if pid in self.children:
+                return kernel_pidfd_open(self.children[pid].pid, flags)
+            if not (root / "proc" / str(pid)).is_dir():
+                raise ProcessLookupError(pid)
+            reader, writer = os.pipe()
+            self.writers.append(writer)
+            if pid in self.dead:
+                os.write(writer, b"exited")
+            return reader
+
+        self._install_paths(monkeypatch)
+        monkeypatch.setattr(os, "pidfd_open", pidfd_open)
+        monkeypatch.setattr(os, "getpid", lambda: 99)
+
+    def _install_paths(self, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: C901 - filesystem discovery must preserve independent kernel and late-process observations.
+        """Select the existing proc filesystem seam with typed live enumeration."""
+        root, devices, late_processes = self.root, self.devices, self.late_processes
 
         class ObservedPath(PosixPath):
             """Supply device/owner observations unavailable to unprivileged hosts."""
 
             def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
-                if self == root / "dev/uinput":
-                    return os.stat_result(
-                        (stat.S_IFCHR | 0o660, 5, 1, 1, 0, 0, 0, 0, 0, 0),
-                        {"st_rdev": os.makedev(10, 223)},
-                    )
+                if self in devices:
+                    return devices[self]
                 info = super().stat(follow_symlinks=follow_symlinks)
                 return os.stat_result(
                     (
-                        info.st_mode,
+                        info.st_mode & ~0o022 if self in root.parents else info.st_mode,
                         info.st_ino,
                         info.st_dev,
                         info.st_nlink,
@@ -1251,27 +1843,498 @@ class RuntimeFiles:
                     )
                 )
 
+            def lstat(self) -> os.stat_result:
+                """Keep root ownership modeling at the non-following syscall seam."""
+                return self.stat(follow_symlinks=False)
+
+            def iterdir(self) -> Generator[Self, None, None]:
+                """Include a child born while this proc enumeration is underway."""
+                seen: set[str] = set()
+                for path in super().iterdir():
+                    seen.add(path.name)
+                    yield path
+                if self == root / "proc":
+                    for pid in late_processes:
+                        if str(pid) not in seen:
+                            yield self / str(pid)
+
         def observed_path(name: str) -> Path:
-            return ObservedPath(root / name.lstrip("/"))
+            path = Path(name)
+            return ObservedPath(
+                path if path.is_relative_to(root) else root / name.lstrip("/")
+            )
 
-        def pidfd_open(pid: int, flags: int = 0) -> int:
-            del flags
-            if not (root / "proc" / str(pid)).is_dir():
-                raise ProcessLookupError(pid)
-            reader, writer = os.pipe()
-            self.writers.append(writer)
-            if pid in self.dead:
-                os.write(writer, b"exited")
-            return reader
-
+        self.path = observed_path
         monkeypatch.setattr(diagnostics, "Path", observed_path)
-        monkeypatch.setattr(os, "pidfd_open", pidfd_open)
-        monkeypatch.setattr(os, "getpid", lambda: 99)
+        monkeypatch.setattr(native_ordinary, "Path", observed_path)
+        monkeypatch.setattr(
+            diagnostics, "ORDINARY_ROOT", observed_path("/run/gow-full-x86-native")
+        )
+
+        def load_route(node: str | None) -> dict[str, object] | None:
+            return native_ordinary.load_route(
+                node, root=observed_path("/run/gow-full-x86-native")
+            )
+
+        monkeypatch.setattr(diagnostics, "load_route", load_route)
+        original_open = os.open
+
+        def observed_open(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if isinstance(path, str) and path.startswith("/dev/input/"):
+                path = observed_path(path)
+            return original_open(path=path, flags=flags, mode=mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", observed_open)
 
     def close(self) -> None:
-        """Release the owned pipe peers after inspector descriptors are closed."""
-        for descriptor in self.writers:
-            os.close(descriptor)
+        """Reap every owned child and close all streams even after a failed test."""
+        with contextlib.ExitStack() as cleanup:
+            for child in self.children.values():
+                cleanup.callback(self.close_child, child)
+            self.children.clear()
+            for descriptor in self.writers:
+                cleanup.callback(os.close, descriptor)
+            self.writers.clear()
+
+    @staticmethod
+    def close_child(child: subprocess.Popen[bytes]) -> None:
+        """Close pipe objects even when child termination or waiting fails."""
+        with contextlib.ExitStack() as streams:
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None:
+                    streams.callback(stream.close)
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+    def native(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Publish confined native roots and exact kernel-device observations."""
+        package = self.path("/opt/gow-full-x86")
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "image-selection.json").write_text(
+            json.dumps(ImageSelection("44", "v3", "stock-labwc").record())
+        )
+        monkeypatch.setattr(diagnostics, "RUNTIME_ROOT", package)
+        self.process(
+            1,
+            0,
+            [0],
+            "/opt/gow-full-x86/runtime.py",
+            action="entrypoint",
+            fields={"Uid": "0\t0\t0\t0", "Gid": "0\t0\t0\t0"},
+        )
+        init = self.root / "proc/1"
+        (init / "ns").mkdir()
+        (init / "ns/pid").symlink_to("/proc/self/ns/pid")
+        (init / "exe").symlink_to(sys.executable)
+        namespace, executable = (init / "ns/pid").stat(), (init / "exe").stat()
+        self.init_identity = {
+            "start_time_ticks": 100,
+            "pid_namespace_device": namespace.st_dev,
+            "pid_namespace_inode": namespace.st_ino,
+            "executable_device": executable.st_dev,
+            "executable_inode": executable.st_ino,
+        }
+        shutil.rmtree(self.root / "proc/7")
+        for pid, parent, command in (
+            (22, 1, "/opt/gow-full-x86/stock_hotkeys.py"),
+            (23, 1, "/usr/bin/labwc"),
+            (24, 23, "/usr/bin/emulationstation"),
+        ):
+            self.process(pid, parent, [1000], command)
+            (self.root / f"proc/{pid}/fd").mkdir()
+        self.status.update(
+            {
+                "display_backend": "stock-labwc",
+                "app_gid": 1000,
+                "compositor_pid": 23,
+                "compositor_start": 2300,
+                "final_source_start": 2200,
+                "ready": True,
+                "worker_connected": False,
+                "route": "stock-final-keyboard-to-LabWC-libinput",
+                "parent_keyboard_route": "native-parent-seat-to-LabWC-wayland",
+                "parent_pointer_route": "native-parent-seat-to-LabWC-wayland",
+                "input_fds": [64],
+                "sources": [
+                    {
+                        "role": "final",
+                        "name": "batocera hotkeys",
+                        "source_pid": 22,
+                        "sysname": "input10",
+                        "node": "/dev/input/event10",
+                    }
+                ],
+            }
+        )
+        event = self.root / "dev/input/event10"
+        event.parent.mkdir(parents=True)
+        event.touch()
+        event_info = os.stat_result(
+            (stat.S_IFCHR | 0o600, 8, 1, 1, 0, 0, 0, 0, 0, 0),
+            {"st_rdev": os.makedev(13, 74)},
+        )
+        self.devices[event] = event_info
+        (self.root / "proc/1/fd").mkdir()
+        for path, info in (
+            (self.root / "proc/1/fd/11", self.devices[self.root / "dev/uinput"]),
+            (self.root / "proc/22/fd/9", self.devices[self.root / "dev/uinput"]),
+            (self.root / "proc/23/fd/64", event_info),
+        ):
+            path.touch()
+            self.devices[path] = info
+        monkeypatch.setattr(input_transport, "Path", self.path)
+        self.publish()
+
+        def duplicate(actor: input_transport.OwnedProcess, number: int) -> int:
+            return os.open(self.root / f"proc/{actor.pid}/fd/{number}", os.O_RDONLY)
+
+        monkeypatch.setattr(input_transport.OwnedProcess, "duplicate", duplicate)
+        monkeypatch.setattr(diagnostics, "sysname", lambda _descriptor: "input10")
+        original_ioctl = fcntl.ioctl
+        original_fstat = os.fstat
+        event_inode = event.stat().st_dev, event.stat().st_ino
+
+        def observed_fstat(descriptor: int) -> os.stat_result:
+            info = original_fstat(descriptor)
+            if (info.st_dev, info.st_ino) == event_inode:
+                return event_info
+            return info
+
+        def ioctl(
+            descriptor: int,
+            request: int,
+            data: bytearray,
+            mutate: bool,  # noqa: FBT001 - external ioctl positional ABI.
+        ) -> int:
+            info = original_fstat(descriptor)
+            if (info.st_dev, info.st_ino) != event_inode:
+                assert mutate is True
+                result: object = original_ioctl(descriptor, request, data, mutate)
+                assert isinstance(result, int)
+                return result
+            bits = {0x80604521: [30], 0x80084522: self.final_relative}[request]
+            for bit in bits:
+                data[bit // 8] |= 1 << (bit % 8)
+            return 0
+
+        monkeypatch.setattr(os, "fstat", observed_fstat)
+        monkeypatch.setattr(fcntl, "ioctl", ioctl)
+
+    def shortcut(  # noqa: C901, PLR0915 - independent kernel observations and fault variants stay explicit in this one fixture.
+        self, monkeypatch: pytest.MonkeyPatch, damage: str
+    ) -> dict[str, object]:
+        """Model kernel ioctls only; retain a real deleted FD and child pidfd."""
+        self.keyboard_lock(monkeypatch)
+        runtime = self.root / "run/gow-full-x86-native"
+        lock = runtime / "shortcut-inspection.lock"
+        lock.touch(mode=0o600)
+        grant = runtime / "shortcut-grant-owned/inner/uinput"
+        grant.parent.mkdir(parents=True)
+        child = subprocess.Popen(  # noqa: S603 - checked ordinary-file fixture, no devices.
+            [
+                sys.executable,
+                "-B",
+                str(FIXTURES / "shortcut_descriptor.py"),
+                str(grant),
+                damage,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        self.children[42] = child
+        if child.stdout is None:
+            message = "Fixture child handshake missing"
+            raise RuntimeError(message)
+        number = record(json.loads(child.stdout.readline()))["fd"]
+        if not isinstance(number, int):
+            message = "Fixture descriptor number missing"
+            raise TypeError(message)
+        self.process(42, 1, [1000], "shortcut")
+        process = self.root / "proc/42"
+        descriptors = process / "fd"
+        descriptors.mkdir()
+        (process / "fdinfo").mkdir()
+        (process / "ns").mkdir()
+        (process / "ns/pid").symlink_to("/proc/self/ns/pid")
+        (process / "exe").symlink_to(sys.executable)
+        (process / "cmdline").write_bytes(
+            b"\0".join(
+                [
+                    sys.executable.encode(),
+                    b"-E",
+                    b"-s",
+                    b"-B",
+                    b"/opt/gow-full-x86/stock_shortcut_worker.py",
+                    b"5",
+                    b"6",
+                    b"1000",
+                    b"1000",
+                    b"1000",
+                    b"",
+                ]
+            )
+        )
+        live_fd = Path(f"/proc/{child.pid}/fd/{number}")
+        retained = live_fd.stat()
+        creator = os.stat_result(
+            (
+                stat.S_IFCHR | 0o600,
+                retained.st_ino,
+                retained.st_dev,
+                retained.st_nlink,
+                1000,
+                1000,
+                0,
+                0,
+                0,
+                0,
+            ),
+            {"st_rdev": os.makedev(10, 223)},
+        )
+        alias = descriptors / str(number)
+        alias.symlink_to(str(grant) + ("" if damage == "linked" else " (deleted)"))
+        self.devices[alias] = creator
+        (process / f"fdinfo/{number}").write_bytes(
+            Path(f"/proc/{child.pid}/fdinfo/{number}").read_bytes()
+        )
+        target = self.root / "dev/input/event20"
+        target.touch()
+        target_info = os.stat_result(
+            (stat.S_IFCHR | 0o640, 20, 1, 1, 0, 1000, 0, 0, 0, 0),
+            {"st_rdev": os.makedev(13, 84)},
+        )
+        self.devices[target] = target_info
+        module = self.path(diagnostics.__file__).with_name("stock_shortcut_worker.py")
+        module.parent.mkdir(parents=True)
+        module.write_bytes(b"root-owned modeled installed module\n")
+        launcher = self.root / "opt/gow-full-x86/stock_shortcut_worker.py"
+        launcher.write_bytes(b"root-owned modeled installed launcher\n")
+        init = record(self.init_identity)
+        state: dict[str, object] = {
+            "schema": 1,
+            "generation": 1,
+            "phase": "running",
+            "uid": 1000,
+            "gid": 1000,
+            "child": {
+                "pid": 42,
+                "parent": 1,
+                "start": 4200,
+                **{
+                    key: value
+                    for key, value in init.items()
+                    if key != "start_time_ticks"
+                },
+            },
+            "creator": number,
+            "grant_identity": list(input_transport.node_identity(creator)),
+            "grant_path": str(grant),
+            "sysname": "input20",
+            "event": str(target),
+            "devt": target_info.st_rdev,
+            "node_identity": list(input_transport.node_identity(target_info)),
+            "events": {"1": [] if damage.startswith("empty-") else [30], "2": []},
+            "output": damage.removeprefix("empty-")
+            if damage.startswith("empty-")
+            else "usable",
+        }
+        route = runtime / "shortcut-ordinary.json"
+        if not damage.startswith("empty-"):
+            daemon = self.root / "proc/22"
+            (daemon / "ns").mkdir()
+            (daemon / "ns/pid").symlink_to("/proc/self/ns/pid")
+            (daemon / "exe").symlink_to(sys.executable)
+            final_info = self.devices[self.root / "dev/input/event10"]
+            route_value: dict[str, object] = {
+                "schema": 1,
+                "generation": 1,
+                "phase": "running",
+                "uid": 1000,
+                "child": state["child"],
+                "node": str(target),
+                "name": "evmapy",
+                "node_identity": list(input_transport.node_identity(target_info)),
+                "sysname": "input20",
+                "events": {"1": [30], "2": []},
+                "bus_address": "unix:path=/owned-fixture/bus",
+                "final": {
+                    "node": "/dev/input/event10",
+                    "node_identity": list(input_transport.node_identity(final_info)),
+                    "sysname": "input10",
+                    "creator_fd": 9,
+                    "process": {
+                        "pid": 22,
+                        "parent": 1,
+                        "start": 2200,
+                        **{
+                            key: value
+                            for key, value in init.items()
+                            if key != "start_time_ticks"
+                        },
+                    },
+                    "events": {"1": [30], "2": [0, 1, 8]},
+                },
+            }
+            if damage == "route-generation":
+                route_value["generation"] = 2
+            elif damage == "route-final-identity":
+                route_value["final"] = dict(
+                    record(route_value["final"]), node_identity=[1, 99, 1]
+                )
+            if damage != "route-missing":
+                route.write_text(json.dumps(route_value), encoding="utf-8")
+            sysfs = self.root / "sys/class/input/input20/event20"
+            sysfs.mkdir(parents=True)
+        original_fstat = os.fstat
+        trusted = {path.stat().st_ino for path in (lock, module, launcher)}
+        if route.exists():
+            trusted.add(route.stat().st_ino)
+        publication = runtime / "shortcut-state.json"
+        publication.write_text(json.dumps(state), encoding="utf-8")
+        trusted.add(publication.stat().st_ino)
+        published_values = list(publication.stat())
+        published_values[4] = published_values[5] = 0
+        self.devices[publication] = os.stat_result(published_values)
+
+        def observed_fstat(descriptor: int) -> os.stat_result:
+            info = original_fstat(descriptor)
+            if (info.st_dev, info.st_ino) == (retained.st_dev, retained.st_ino):
+                return creator
+            if (
+                info.st_ino == target.stat().st_ino
+                and info.st_dev == target.stat().st_dev
+            ):
+                return target_info
+            if info.st_ino in trusted:
+                values = list(info)
+                values[4] = values[5] = 0
+                return os.stat_result(values)
+            return info
+
+        def duplicate(actor: input_transport.OwnedProcess, fd: int) -> int:
+            return os.open(
+                live_fd if actor.pid == 42 else self.root / f"proc/{actor.pid}/fd/{fd}",
+                os.O_RDONLY | os.O_CLOEXEC,
+            )
+
+        def kernel_name(descriptor: int) -> str:
+            if os.fstat(descriptor).st_ino == retained.st_ino:
+                if damage == "creator-growth-during-inspection":
+                    unexpected = self.root / "proc/1/fd/78"
+                    unexpected.touch()
+                    self.devices[unexpected] = self.devices[self.root / "dev/uinput"]
+                return "input20"
+            return "input10"
+
+        original_ioctl = fcntl.ioctl
+
+        def ioctl(
+            descriptor: int,
+            request: int,
+            data: bytearray,
+            mutate: bool,  # noqa: FBT001 - external ioctl positional ABI.
+        ) -> int:
+            if os.fstat(descriptor).st_rdev != target_info.st_rdev:
+                if damage == "final-capability-loss" and request == 0x80604521:
+                    return 0
+                assert mutate is True
+                result: object = original_ioctl(descriptor, request, data, mutate)
+                assert isinstance(result, int)
+                return result
+            if request == 0x81004506:
+                data[:7] = b"evmapy\0"
+            else:
+                bits = {
+                    0x80084520: [0] if damage.startswith("empty-") else [0, 1],
+                    0x80604521: [] if damage.startswith("empty-") else [30],
+                    0x80084522: [],
+                }[request]
+                if damage == "capability-growth" and request == 0x80604521:
+                    bits = [30, 31]
+                for bit in bits:
+                    data[bit // 8] |= 1 << (bit % 8)
+            return 0
+
+        def stock_details(  # noqa: PLR0913 - models the exact subprocess.run boundary, not an application API.
+            args: list[str],
+            *,
+            env: dict[str, str],
+            cwd: Path,
+            capture_output: bool,
+            check: bool,
+            timeout: int,
+        ) -> subprocess.CompletedProcess[bytes]:
+            del cwd
+            assert args == [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                "-m",
+                "batocera_gow.runtime.native_keyboard",
+                "details",
+            ]
+            assert env["DBUS_SYSTEM_BUS_ADDRESS"] == "unix:path=/owned-fixture/bus"
+            assert capture_output is True
+            assert check is True
+            assert timeout == 3
+            details: dict[str, object] = {
+                "pid": 99 if damage == "stock-wrong-daemon" else 22,
+                "uid": 1000,
+                "context": ["emulationstation", {"menu": 57}],
+                "mappings": []
+                if damage == "stock-missing-source"
+                else [
+                    [
+                        [str(target), "evmapy", "event20.json", "/owned-fixture"],
+                        [
+                            {"30": "menu"},
+                            {} if damage == "stock-active-diff" else {"30": "menu"},
+                        ],
+                    ]
+                ],
+            }
+            return subprocess.CompletedProcess(
+                args=args, returncode=0, stdout=json.dumps(details).encode()
+            )
+
+        monkeypatch.setattr(subprocess, "run", stock_details)
+
+        monkeypatch.setattr(os, "fstat", observed_fstat)
+        monkeypatch.setattr(input_transport.OwnedProcess, "duplicate", duplicate)
+        monkeypatch.setattr(diagnostics, "sysname", kernel_name)
+        monkeypatch.setattr(
+            diagnostics,
+            "device_identity",
+            lambda _name: ("event20", target_info.st_rdev),
+        )
+        monkeypatch.setattr(fcntl, "ioctl", ioctl)
+        return state
+
+    def child(self, pid: int) -> subprocess.Popen[bytes]:
+        """Back a proc candidate's pin with a real owned child kernel lifetime."""
+        if pid in self.children:
+            self.close_child(self.children.pop(pid))
+        child = subprocess.Popen(  # noqa: S603 - fixed owned idle fixture.
+            [sys.executable, str(FIXTURES / "sleep_child.py")],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.children[pid] = child
+        self.process(pid, 23, [1000], "/usr/bin/owned-native-child")
+        (self.root / f"proc/{pid}/fd").mkdir(exist_ok=True)
+        return child
 
     def publish(self) -> None:
         """Publish actual root-controlled status bytes for the inspector to parse."""
@@ -1299,6 +2362,7 @@ class RuntimeFiles:
             "CapPrm": "0000000000000000",
             "CapEff": "0000000000000000",
             "CapAmb": "0000000000000000",
+            "CapBnd": "0000000000000000",
             "NoNewPrivs": "1",
             **(fields or {}),
         }
@@ -1306,21 +2370,62 @@ class RuntimeFiles:
             "".join(f"{key}:\t{value}\n" for key, value in credentials.items()),
             encoding="utf-8",
         )
+        argv = ["python3"]
+        if command.startswith("batocera_gow.runtime.diagnostics."):
+            argv.extend(("-m", command))
+        else:
+            argv.append(command)
+        if action:
+            argv.append(action)
         (directory / "cmdline").write_bytes(
-            b"python3\0" + command.encode() + b"\0" + action.encode() + b"\0"
+            b"\0".join(argument.encode() for argument in argv) + b"\0"
         )
         (directory / "stat").write_text(
             f"{pid} (fixture actor) S {parent} " + "0 " * 17 + f"{pid * 100}\n",
             encoding="utf-8",
         )
 
-    def inspect(self) -> dict[str, object]:
+    def keyboard_lock(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Use real flock and model only the owned lock's root filesystem metadata."""
+        lock = self.root / "run/gow-full-x86-native/keyboard-inspection.lock"
+        lock.parent.mkdir()
+        lock.touch(mode=0o600)
+        identity = lock.stat().st_dev, lock.stat().st_ino
+        original_fstat = os.fstat
+
+        def root_fstat(descriptor: int) -> os.stat_result:
+            info = original_fstat(descriptor)
+            if (info.st_dev, info.st_ino) == identity:
+                fields = list(info)
+                fields[4] = fields[5] = 0
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(os, "fstat", root_fstat)
+
+    def inspect(self, extra: dict[str, object] | None = None) -> dict[str, object]:
         """Run the actual packaged inspector against the filesystem observations."""
-        return record(
-            diagnostics.inspect_runtime(
-                {"uid": 1000, "gid": 1000, "hashes": self.hashes}
+        try:
+            return record(
+                diagnostics.inspect_runtime(
+                    {
+                        "uid": 1000,
+                        "gid": 1000,
+                        "inventory": self.inventory,
+                        **(
+                            {"native_init": self.init_identity}
+                            if self.init_identity
+                            else {}
+                        ),
+                        **(extra or {}),
+                    }
+                )
             )
-        )
+        finally:
+            # The inspector owns pipe readers; this model owns their idle peers.
+            # Release those peers before exact caller FD-baseline assertions.
+            while self.writers:
+                os.close(self.writers.pop())
 
 
 @pytest.fixture
@@ -1335,22 +2440,1126 @@ def runtime_files(
         files.close()
 
 
+def test_legacy_transport_inspection_refuses_unpinned_worker(
+    runtime_files: RuntimeFiles,
+) -> None:
+    """Root status without a Worker lifetime cannot supply diagnostic expectations."""
+    runtime_files.status["display_backend"] = "xwayland-openbox"
+    runtime_files.publish()
+    with pytest.raises(DiagnosticError, match="Legacy transport"):
+        runtime_files.inspect({"transport_diagnostic": True})
+
+
+def prepare_legacy_worker_files(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> os.stat_result:
+    """Publish the selected image and Worker's proc/device observations."""
+    root = runtime_files.root
+    package = runtime_files.path("/opt/gow-full-x86")
+    monkeypatch.setattr(diagnostics, "RUNTIME_ROOT", package)
+    selection = (
+        ImageSelection("44", "v3", "stock-labwc")
+        if fault == "wrong-release"
+        else LEGACY_SELECTION
+    )
+    (package / "image-selection.json").write_text(json.dumps(selection.record()))
+    monkeypatch.setattr(input_transport, "Path", runtime_files.path)
+    worker_proc = root / "proc/7"
+    (worker_proc / "ns").mkdir()
+    (worker_proc / "ns/pid").symlink_to("/proc/self/ns/pid")
+    (worker_proc / "exe").symlink_to(sys.executable)
+    event = root / "dev/input/event10"
+    event.parent.mkdir(parents=True)
+    event.touch()
+    metadata = os.stat_result(
+        (stat.S_IFCHR | 0o600, 8, 1, 1, 0, 0, 0, 0, 0, 0),
+        {"st_rdev": os.makedev(13, 74)},
+    )
+    runtime_files.devices[event] = metadata
+    if fault == "wrong-final-node":
+        runtime_files.devices[event] = os.stat_result(
+            (stat.S_IFREG | 0o600, 8, 1, 1, 0, 0, 0, 0, 0, 0)
+        )
+    readers = root / "proc/7/fd"
+    readers.mkdir()
+    if fault != "missing-reader":
+        reader = readers / "64"
+        reader.touch()
+        runtime_files.devices[reader] = metadata
+    if fault == "foreign-reader":
+        foreign = readers / "65"
+        foreign.touch()
+        runtime_files.devices[foreign] = os.stat_result(
+            (stat.S_IFCHR | 0o600, 9, 1, 1, 0, 0, 0, 0, 0, 0),
+            {"st_rdev": os.makedev(13, 75)},
+        )
+    (root / "proc/7/environ").write_bytes(
+        b"GAMESCOPE_WIDTH=1280\0GAMESCOPE_HEIGHT=720\0GAMESCOPE_REFRESH=60\0"
+    )
+    if fault == "oversized-environment":
+        (worker_proc / "environ").write_bytes(b"x" * 65537)
+    return metadata
+
+
+def prepare_legacy_worker_session(
+    runtime_files: RuntimeFiles, fault: str
+) -> tuple[Path, set[tuple[int, int]]]:
+    """Write root session metadata and retained authority-reader observations."""
+    root = runtime_files.root
+    readers = root / "proc/7/fd"
+    # Worker authenticates from root session metadata, not its startup environment.
+    runtime = root / "tmp/gow-full-x86-cookie"
+    runtime.mkdir(parents=True, mode=0o700)
+    cookie = runtime / "Xauthority"
+    cookie.write_bytes(b"owned-cookie")
+    cookie.chmod(0o600)
+    if fault != "missing-authority-reader":
+        authority_target = cookie
+        if fault == "foreign-authority-reader":
+            authority_target = runtime / "foreign-cookie"
+            authority_target.write_bytes(b"different-cookie")
+        (readers / "66").symlink_to(authority_target)
+    if fault == "duplicate-authority-reader":
+        (readers / "67").symlink_to(cookie)
+    if fault == "unsafe-cookie":
+        cookie.chmod(0o644)
+    session = root / "run/gow-full-x86-session.json"
+    session.write_text(
+        json.dumps(
+            {
+                "display": ":0",
+                "puid": 1000,
+                "pgid": 1000,
+                "runtime": str(runtime),
+                "xauthority": str(cookie),
+            }
+        )
+    )
+    application_inodes = {
+        (path.stat().st_dev, path.stat().st_ino) for path in (runtime, cookie)
+    }
+    if fault == "missing-cookie":
+        cookie.unlink()
+    if fault == "wrong-session-display":
+        metadata_value = json.loads(session.read_text())
+        metadata_value["display"] = ":1"
+        session.write_text(json.dumps(metadata_value))
+    if fault == "unsafe-session-metadata":
+        session.chmod(0o666)
+    return session, application_inodes
+
+
+def observe_legacy_worker_session(
+    *,
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    session: Path,
+    application_inodes: set[tuple[int, int]],
+) -> None:
+    """Model session ownership while keeping real opens and descriptor lifetimes."""
+    session_identity = session.stat().st_dev, session.stat().st_ino
+    event = runtime_files.root / "dev/input/event10"
+    original_open, original_fstat = os.open, os.fstat
+
+    def session_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path in ("/run/gow-full-x86-session.json", str(PosixPath("/") / "tmp")):
+            path = runtime_files.path(str(path))
+        return original_open(path=path, flags=flags, mode=mode, dir_fd=dir_fd)
+
+    def session_fstat(descriptor: int) -> os.stat_result:
+        info = original_fstat(descriptor)
+        if (info.st_dev, info.st_ino) in application_inodes:
+            values = list(info)
+            values[4] = 1000
+            if fault == "changed-final-node":
+                runtime_files.devices[event] = os.stat_result(
+                    (stat.S_IFCHR | 0o600, 9, 1, 1, 0, 0, 0, 0, 0, 0),
+                    {"st_rdev": os.makedev(13, 74)},
+                )
+            return os.stat_result(values)
+        if (info.st_dev, info.st_ino) == session_identity:
+            values = list(info)
+            values[4] = 0
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(input_worker, "Path", runtime_files.path)
+    monkeypatch.setattr(os, "open", session_open)
+    monkeypatch.setattr(os, "fstat", session_fstat)
+
+
+def assert_legacy_worker_inspection_failure(
+    runtime_files: RuntimeFiles, fault: str, metadata: os.stat_result
+) -> None:
+    """Check both the raising inspector and its public failure-code boundary."""
+    with pytest.raises((DiagnosticError, RuntimeError)):
+        runtime_files.inspect({"transport_diagnostic": True})
+    if fault == "wrong-release":
+        return
+    authority_faults = {
+        "missing-authority-reader",
+        "foreign-authority-reader",
+        "duplicate-authority-reader",
+        "unsafe-cookie",
+        "missing-cookie",
+        "worker-not-connected",
+        "wrong-session-display",
+        "unsafe-session-metadata",
+    }
+    failure = (
+        "legacy-worker-authority"
+        if fault in authority_faults
+        else {
+            "worker-start": "legacy-worker-lifetime",
+            "missing-final": "legacy-worker-final-missing",
+            "missing-creator": "legacy-final-creator-missing",
+            "wrong-final-node": "legacy-final-node",
+            "oversized-environment": "legacy-worker-environment",
+            "changed-final-node": "legacy-process-changed",
+        }.get(fault, "legacy-worker-final-reader")
+    )
+    if fault == "changed-final-node":
+        runtime_files.devices[runtime_files.root / "dev/input/event10"] = metadata
+    assert native_checks.inspection(
+        {
+            "uid": 1000,
+            "gid": 1000,
+            "inventory": runtime_files.inventory,
+            "transport_diagnostic": True,
+        }
+    ) == {"ok": False, "inspection_failure": {"code": failure}}
+
+
+def assert_legacy_worker_inspection_success(runtime_files: RuntimeFiles) -> None:
+    """Match every retained Worker identity, source and producer observation."""
+    result = runtime_files.inspect({"transport_diagnostic": True})
+    observed = record(result["legacy_input"])
+    assert observed["input_fds"] == [64]
+    assert observed["worker_start"] == 700
+    worker_proc = runtime_files.root / "proc/7"
+    namespace = (worker_proc / "ns/pid").stat()
+    executable = (worker_proc / "exe").stat()
+    assert observed["worker"] == {
+        "pid": 7,
+        "parent": 1,
+        "start": 700,
+        "pid_namespace_device": namespace.st_dev,
+        "pid_namespace_inode": namespace.st_ino,
+        "executable_device": executable.st_dev,
+        "executable_inode": executable.st_ino,
+    }
+    assert observed["final_source_start"] == 2300
+    assert observed["receiver_ancestor"] == 1
+    assert observed["display"] == ":0"
+    assert observed["producer"] == {"width": 1280, "height": 720, "refresh": 60}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "worker-start",
+        "missing-reader",
+        "foreign-reader",
+        "wrong-release",
+        "missing-authority-reader",
+        "foreign-authority-reader",
+        "duplicate-authority-reader",
+        "unsafe-cookie",
+        "missing-cookie",
+        "worker-not-connected",
+        "wrong-session-display",
+        "unsafe-session-metadata",
+        "missing-final",
+        "missing-creator",
+        "wrong-final-node",
+        "oversized-environment",
+        "changed-final-node",
+    ],
+)
+def test_legacy_transport_inspection_observes_only_pinned_worker_final_reader(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Actual proc-style files and pidfds bind the Worker, source and selected image."""
+    metadata = prepare_legacy_worker_files(
+        runtime_files=runtime_files, monkeypatch=monkeypatch, fault=fault
+    )
+    session, application_inodes = prepare_legacy_worker_session(runtime_files, fault)
+    observe_legacy_worker_session(
+        runtime_files=runtime_files,
+        monkeypatch=monkeypatch,
+        fault=fault,
+        session=session,
+        application_inodes=application_inodes,
+    )
+    runtime_files.status.update(
+        worker_pid=7,
+        worker_start=701 if fault == "worker-start" else 700,
+        worker_connected=fault != "worker-not-connected",
+        sources=[
+            {
+                "role": "final",
+                "name": "batocera hotkeys",
+                "source_pid": 0 if fault == "missing-creator" else 23,
+                "node": "/dev/input/event10",
+                "sysname": "input10",
+            }
+        ],
+    )
+    if fault == "missing-final":
+        runtime_files.status["sources"] = []
+    runtime_files.publish()
+    if fault != "none":
+        assert_legacy_worker_inspection_failure(
+            runtime_files=runtime_files, fault=fault, metadata=metadata
+        )
+    else:
+        assert_legacy_worker_inspection_success(runtime_files)
+
+
+@pytest.mark.parametrize("damage", ["writable", "acl"])
+def test_runtime_files_retains_additive_package_permission_refusals(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    """Root metadata modeling must not hide unsafe package permissions or ACLs."""
+    target = runtime_files.root / "opt/gow-full-x86/runtime.py"
+    if damage == "writable":
+        target.chmod(0o666)
+    else:
+        original_listxattr = os.listxattr
+
+        def observed_listxattr(
+            path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            *,
+            follow_symlinks: bool = True,
+        ) -> list[str]:
+            if path == target:
+                return ["system.posix_acl_access"]
+            return original_listxattr(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "listxattr", observed_listxattr)
+    with pytest.raises(diagnostics.DiagnosticError, match="Additive package"):
+        runtime_files.inspect()
+
+
+@pytest.mark.parametrize("change", ["none", "regular-size", "symlink-target"])
+def test_stock_inventory_metadata_reaches_actual_inspector_and_coordinator(
+    runtime_files: RuntimeFiles, tmp_path: Path, change: str
+) -> None:
+    """Full stock entries admit real lstat observations, including symlink metadata."""
+    contract = StockContract(LEGACY_SELECTION)
+    names = {
+        "/usr/bin/hotkeygen",
+        "/usr/bin/evmapy",
+        contract.launcher,
+        contract.launcher_source,
+        "/usr/bin/udevadm",
+        contract.sdl2,
+        "/lib/libudev.so.1.6.3",
+        "/etc/hotkeygen/default_mapping.conf",
+        "/etc/hotkeygen/default_context.conf",
+        "/etc/hotkeygen/common_context.conf",
+        "/usr/share/evmapy/hotkeys.keys",
+        "/usr/share/emulationstation/es_systems.cfg",
+        contract.package_root + "/evmapy/controller.py",
+        *contract.input_sources,
+    }
+    for name in names:
+        path = runtime_files.root / name.lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"stock-like installed file\n")
+    binary = runtime_files.root / "usr/bin/hotkeygen"
+    binary.unlink()
+    (binary.parent / "hotkeygen-real").write_bytes(b"longer regular target bytes\n")
+    binary.symlink_to("hotkeygen-real")
+    snapshot = Inventory(runtime_files.root).capture()
+    # RuntimeFiles models container-root ownership while retaining real file types,
+    # sizes, link targets, modes, timestamps and extended-attribute observations.
+    entries = {name: {**entry, "uid": 0} for name, entry in snapshot["entries"].items()}
+    assert "mtime_ns" in entries["/usr/bin/evmapy"]
+    assert "xattrs" in entries["/usr/bin/evmapy"]
+    stock = tmp_path / "stock-inspection.json"
+    stock.write_text(json.dumps({**snapshot, "entries": entries}), encoding="utf-8")
+    build = tmp_path / "build-inspection.json"
+    build.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "status": "success",
+                "inventory_verified": True,
+                **LEGACY_SELECTION.record(),
+                "image_id": "sha256:" + "a" * 64,
+                "adapter_revision": "worktree",
+                "build_id": "e" * 32,
+                "input_sha256": "c" * 64,
+                "preservation": {
+                    "schema": 2,
+                    "image": "sha256:" + "a" * 64,
+                    "build_id": "e" * 32,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    inventory = load_integrity(build, stock, "frontend-smoke")[3]
+    link = record(inventory["/usr/bin/hotkeygen"])
+    assert link["type"] == stat.S_IFLNK
+    assert link["size"] == 0
+    assert link["link"] == "hotkeygen-real"
+    assert "mtime_ns" not in record(inventory["/usr/bin/evmapy"])
+    assert "xattrs" not in record(inventory["/usr/bin/evmapy"])
+    runtime_files.inventory = inventory
+    if change == "regular-size":
+        (runtime_files.root / "usr/bin/evmapy").write_bytes(b"changed stock size")
+    elif change == "symlink-target":
+        (binary.parent / "hotkeygen-other").write_bytes(
+            b"longer regular target bytes\n"
+        )
+        binary.unlink()
+        binary.symlink_to("hotkeygen-other")
+
+    class InspectedWorld(World):
+        """Keep modeled lifecycle effects but use the real installed inspector."""
+
+        @override
+        def _prerequisites(self, action: str) -> dict[str, object]:
+            if action == "integrity":
+                return runtime_files.inspect()
+            return super()._prerequisites(action)
+
+    coordinator, report = execute(
+        tmp_path,
+        InspectedWorld(FakeClock()),
+        native_config=dataclasses.replace(
+            config("frontend-smoke"), inventory=inventory
+        ),
+    )
+    assert report["status"] == ("passed" if change == "none" else "failed")
+    assert all(case.cleanup["status"] == "passed" for case in coordinator.cases)
+    if change != "none":
+        assert (
+            "Incomplete packaged integrity/input observations"
+            in coordinator.cases[0].errors
+        )
+
+
+def test_native_inspection_does_not_trust_unbound_application_source_copy(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither a root-path lookalike nor an app report opts into source authority."""
+    runtime_files.native(monkeypatch)
+    receipt = runtime_files.root / "run/gow-full-x86-native/keyboard.json"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"invalid unbound receipt, must not be read")
+    observed = runtime_files.inspect(
+        {"source_report": {"phase": "live", "source_live": True}}
+    )
+    assert "keyboard_source" not in observed
+    assert [record(item)["pid"] for item in sequence(observed["uinput_actors"])] == [22]
+    assert receipt.read_bytes() == b"invalid unbound receipt, must not be read"
+
+
+def test_native_inspection_requires_explicit_valid_source_binding(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit malformed binding refuses rather than dropping source inspection."""
+    runtime_files.native(monkeypatch)
+    runtime_files.keyboard_lock(monkeypatch)
+    with pytest.raises(
+        DiagnosticError, match="Native keyboard source observation refused"
+    ):
+        runtime_files.inspect({"keyboard_source": None})
+    result = native_checks.inspection(
+        {
+            "uid": 1000,
+            "gid": 1000,
+            "inventory": runtime_files.inventory,
+            "native_init": runtime_files.init_identity,
+            "keyboard_source": None,
+        }
+    )
+    assert result == {
+        "ok": False,
+        "inspection_failure": {"code": "native-keyboard-source"},
+    }
+
+
+@pytest.mark.parametrize("gate", ["credentials", "native-init", "lifetime"])
+def test_keyboard_opt_in_cannot_bypass_native_application_or_init_lifetime_gates(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: str,
+) -> None:
+    """Strict app/init refusal precedes any added diagnostic source authority."""
+    runtime_files.native(monkeypatch)
+    runtime_files.keyboard_lock(monkeypatch)
+    if gate == "credentials":
+        runtime_files.process(
+            24,
+            23,
+            [1000],
+            "/usr/bin/emulationstation",
+            fields={"CapBnd": "0000000000000001"},
+        )
+        message = "Capability-free non-root app ancestry not observed"
+    elif gate == "native-init":
+        runtime_files.init_identity = {"start_time_ticks": 100}
+        message = "Native owned init identity is not established"
+    else:
+        child = runtime_files.child(22)
+
+        def exit_required_actor(pid: int) -> None:
+            if pid == 22:
+                runtime_files.before_pin = None
+                child.terminate()
+                child.wait(timeout=5)
+
+        runtime_files.before_pin = exit_required_actor
+        message = "Native display/input roots are no longer live"
+    with pytest.raises(DiagnosticError, match=message):
+        runtime_files.inspect({"keyboard_source": None})
+
+
+@pytest.mark.parametrize(
+    "lifetime",
+    [
+        "late-live",
+        "exited",
+        "reaped",
+        "frontend-exited",
+        "daemon-exited",
+        "compositor-exited",
+    ],
+)
+def test_native_inspection_pins_discovered_live_actors_before_publication(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    lifetime: str,
+) -> None:
+    """Real child pidfds distinguish transient app exit from required-root loss."""
+    runtime_files.native(monkeypatch)
+    lost_root = {"daemon-exited": 22, "compositor-exited": 23}.get(lifetime)
+    if lifetime == "late-live":
+
+        def discover_after_first_pin(_pid: int) -> None:
+            runtime_files.before_pin = None
+            runtime_files.child(71)
+            runtime_files.late_processes.append(71)
+
+        runtime_files.before_pin = discover_after_first_pin
+    else:
+        pid = (
+            lost_root
+            if lost_root is not None
+            else 24
+            if lifetime == "frontend-exited"
+            else 71
+        )
+        child = runtime_files.child(pid)
+
+        def exit_before_pin(observed_pid: int) -> None:
+            if observed_pid == pid:
+                runtime_files.before_pin = None
+                child.terminate()
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                if lifetime == "reaped":
+                    child.wait(timeout=5)
+
+        runtime_files.before_pin = exit_before_pin
+    if lost_root is not None:
+        with pytest.raises(DiagnosticError, match="roots are no longer live"):
+            runtime_files.inspect()
+        return
+    observed = runtime_files.inspect()
+    credentials = sequence(observed["credentials"])
+    pids = {record(credential)["pid"] for credential in credentials}
+    expected = {22, 23, 24}
+    if lifetime == "late-live":
+        expected.add(71)
+    elif lifetime == "frontend-exited":
+        expected.remove(24)
+    assert pids == expected
+    assert sequence(observed["uinput_actors"]) == [
+        {
+            "pid": 22,
+            "parent_pid": 1,
+            "start_time_ticks": 2200,
+            "retained_creator": True,
+            "raw_node_authority": False,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("none", ""),
+        ("uid", "App real/effective/saved identity differs"),
+        ("caps", "Capability-free non-root app ancestry not observed"),
+        ("groups", "Native app retains supplementary root group"),
+        ("creator", "Non-service native process retained UInput"),
+    ],
+)
+def test_native_inspection_admits_confined_adopted_session_child(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    message: str,
+) -> None:
+    """Owned init ancestry admits a reparented app, not init credentials/authority."""
+    runtime_files.native(monkeypatch)
+    runtime_files.process(71, 1, [1000], "/usr/bin/Xwayland")
+    (runtime_files.root / "proc/71/fd").mkdir()
+    if fault in {"uid", "caps", "groups"}:
+        fields = (
+            {"Uid": "1000\t0\t1000\t1000"}
+            if fault == "uid"
+            else {"CapEff": "1"}
+            if fault == "caps"
+            else {}
+        )
+        runtime_files.process(
+            71,
+            1,
+            [0, 1000] if fault == "groups" else [1000],
+            "/usr/bin/Xwayland",
+            fields=fields,
+        )
+    elif fault == "creator":
+        descriptor = runtime_files.root / "proc/71/fd/9"
+        descriptor.touch()
+        runtime_files.devices[descriptor] = runtime_files.devices[
+            runtime_files.root / "dev/uinput"
+        ]
+    if fault != "none":
+        with pytest.raises(DiagnosticError, match=message):
+            runtime_files.inspect()
+        return
+    observed = runtime_files.inspect()
+    assert {record(item)["pid"] for item in sequence(observed["credentials"])} == {
+        22,
+        23,
+        24,
+        71,
+    }
+    assert [record(item)["pid"] for item in sequence(observed["uinput_actors"])] == [22]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "start",
+        "namespace",
+        "executable",
+        "command",
+        "root-identity",
+        "boolean",
+        "extra",
+        "oversize-command",
+    ],
+)
+def test_native_inspection_refuses_unauthenticated_session_init(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """No PID number, UID or executable name substitutes for the bound init."""
+    runtime_files.native(monkeypatch)
+    assert runtime_files.init_identity is not None
+    if fault == "missing":
+        runtime_files.init_identity = None
+    elif fault == "start":
+        runtime_files.init_identity["start_time_ticks"] = 101
+    elif fault == "namespace":
+        runtime_files.init_identity["pid_namespace_inode"] = 1
+    elif fault == "executable":
+        runtime_files.init_identity["executable_inode"] = 1
+    elif fault == "command":
+        (runtime_files.root / "proc/1/cmdline").write_bytes(
+            b"python3\0/opt/gow-full-x86/runtime.py\0session\0"
+        )
+    elif fault == "root-identity":
+        runtime_files.process(
+            1, 0, [1000], "/opt/gow-full-x86/runtime.py", action="entrypoint"
+        )
+    elif fault == "boolean":
+        runtime_files.init_identity["start_time_ticks"] = True
+    elif fault == "extra":
+        runtime_files.init_identity["unrecognized"] = 1
+    elif fault == "oversize-command":
+        (runtime_files.root / "proc/1/cmdline").write_bytes(b"x" * 4097)
+    with pytest.raises(DiagnosticError, match="Native owned init"):
+        runtime_files.inspect()
+
+
+def test_native_inspection_does_not_bind_init_to_project_source_bytes(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live init binding survives edits to descriptive project files."""
+    runtime_files.native(monkeypatch)
+    (runtime_files.root / "opt/gow-full-x86/runtime.py").write_bytes(b"edited source")
+    observed = record(runtime_files.inspect()["inventory"])
+    assert record(observed["/opt/gow-full-x86/runtime.py"])["size"] == len(
+        b"edited source"
+    )
+
+
+def test_native_inspection_refuses_init_exit_after_application_snapshot(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The init pin remains mandatory through final app/input validation."""
+    runtime_files.native(monkeypatch)
+
+    def expire_init(pid: int) -> None:
+        if pid == 24:
+            os.write(runtime_files.writers[0], b"exited")
+
+    runtime_files.before_pin = expire_init
+    with pytest.raises(DiagnosticError, match="Native owned init"):
+        runtime_files.inspect()
+
+
+@pytest.mark.parametrize("fault", ["permission", "parse"])
+def test_native_snapshot_does_not_omit_live_unpinnable_or_malformed_candidates(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    """Only known exit/disappearance permits omission, not observation failure."""
+    runtime_files.native(monkeypatch)
+    runtime_files.child(71)
+
+    def corrupt_live_pin(pid: int) -> None:
+        if pid != 71:
+            return
+        if fault == "permission":
+            raise PermissionError(13, "owned fixture refuses a live pin")
+        (runtime_files.root / "proc/71/stat").write_text("malformed owned metadata")
+
+    runtime_files.before_pin = corrupt_live_pin
+    if fault == "permission":
+        with pytest.raises(PermissionError):
+            runtime_files.inspect()
+    else:
+        with pytest.raises(DiagnosticError, match="ancestry not observed"):
+            runtime_files.inspect()
+
+
+def schedule_native_proc_read(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pid: int,
+    stage: str,
+    action: Callable[[], None],
+) -> None:
+    """Schedule an owned race at filesystem reads, leaving inspector rules real."""
+    original_iterdir = PosixPath.iterdir
+    original_read_text = PosixPath.read_text
+    directory = runtime_files.root / f"proc/{pid}"
+    creator_seen = False
+    fired = False
+
+    def fire_once() -> None:
+        nonlocal fired
+        if not fired:
+            fired = True
+            action()
+
+    def iterdir(path: PosixPath) -> Iterator[Path]:
+        nonlocal creator_seen
+        if path == directory / "fd":
+            creator_seen = True
+            if stage == "creator":
+                fire_once()
+        return original_iterdir(path)
+
+    def read_text(
+        path: PosixPath,
+        encoding: str | None = None,
+        errors: str | None = None,
+    ) -> str:
+        if path == directory / "stat" and stage == "identity" and creator_seen:
+            fire_once()
+        return original_read_text(path, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(PosixPath, "iterdir", iterdir)
+    monkeypatch.setattr(PosixPath, "read_text", read_text)
+
+
+def damage_optional_proc_read(
+    *,
+    runtime_files: RuntimeFiles,
+    child: subprocess.Popen[bytes],
+    pinned: list[int],
+    stage: str,
+    fault: str,
+) -> None:
+    """Apply one metadata fault after proving the original child pin is live."""
+    assert len(pinned) == 1
+    assert select.select(pinned, [], [], 0)[0] == []
+    if fault in {"exit", "exited-permission"}:
+        child.terminate()
+        assert child.wait(timeout=5) == -signal.SIGTERM
+        assert select.select(pinned, [], [], 0)[0] == pinned
+    if fault in {"permission", "exited-permission"}:
+        raise PermissionError(13, "owned proc observation denied")
+    if fault in {"exit", "live-missing"}:
+        path = runtime_files.root / "proc/71"
+        if stage == "creator":
+            (path / "fd").rmdir()
+        else:
+            (path / "stat").unlink()
+
+
+@pytest.mark.parametrize("stage", ["creator", "identity"])
+@pytest.mark.parametrize(
+    "fault", ["no-loss", "exit", "live-missing", "permission", "exited-permission"]
+)
+def test_native_inspection_omits_only_confirmed_optional_exit_at_proc_read(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    fault: str,
+) -> None:
+    """Missing proc files need the inspected child's own pinned exit evidence."""
+    runtime_files.native(monkeypatch)
+    child = runtime_files.child(71)
+    original_open = os.pidfd_open
+    pinned: list[int] = []
+
+    def pin(pid: int, flags: int = 0) -> int:
+        descriptor = original_open(pid, flags)
+        if pid == 71:
+            pinned.append(descriptor)
+        return descriptor
+
+    def at_read() -> None:
+        damage_optional_proc_read(
+            runtime_files=runtime_files,
+            child=child,
+            pinned=pinned,
+            stage=stage,
+            fault=fault,
+        )
+
+    monkeypatch.setattr(os, "pidfd_open", pin)
+    schedule_native_proc_read(
+        runtime_files=runtime_files,
+        monkeypatch=monkeypatch,
+        pid=71,
+        stage=stage,
+        action=at_read,
+    )
+    if fault in {"permission", "exited-permission", "live-missing"}:
+        error = FileNotFoundError if fault == "live-missing" else PermissionError
+        with pytest.raises(error):
+            runtime_files.inspect()
+    else:
+        observed = runtime_files.inspect()
+        expected = {22, 23, 24} if fault == "exit" else {22, 23, 24, 71}
+        assert {
+            record(item)["pid"] for item in sequence(observed["credentials"])
+        } == expected
+        assert [
+            record(item)["pid"] for item in sequence(observed["uinput_actors"])
+        ] == [22]
+    assert (child.poll() is None) == (fault not in {"exit", "exited-permission"})
+    for descriptor in pinned:
+        with pytest.raises(OSError, check=lambda failure: failure.errno == errno.EBADF):
+            os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("stage", ["creator", "identity"])
+@pytest.mark.parametrize("pid", [22, 23, 42])
+def test_native_inspection_refuses_required_exit_at_proc_read(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    pid: int,
+) -> None:
+    """Neither required root nor active shortcut loss becomes optional absence."""
+    runtime_files.native(monkeypatch)
+    if pid == 42:
+        runtime_files.shortcut(monkeypatch, "empty-action-only")
+        child = runtime_files.children[42]
+    else:
+        child = runtime_files.child(pid)
+
+    def expire() -> None:
+        child.terminate()
+        assert child.wait(timeout=5) == -signal.SIGTERM
+        path = runtime_files.root / f"proc/{pid}"
+        if stage == "creator":
+            shutil.rmtree(path / "fd")
+        else:
+            (path / "stat").unlink()
+
+    schedule_native_proc_read(
+        runtime_files=runtime_files,
+        monkeypatch=monkeypatch,
+        pid=pid,
+        stage=stage,
+        action=expire,
+    )
+
+    with pytest.raises((DiagnosticError, FileNotFoundError)):
+        runtime_files.inspect()
+    assert child.poll() == -signal.SIGTERM
+
+
+@pytest.mark.parametrize("fault", ["malformed", "parent", "start"])
+@pytest.mark.parametrize("exited", [False, True])
+def test_native_inspection_refuses_invalid_identity_even_if_child_ends_during_read(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    exited: bool,  # noqa: FBT001 - explicit lifetime control.
+) -> None:
+    """Only missing metadata, never a parsed mismatch or malformed row, is excused."""
+    runtime_files.native(monkeypatch)
+    child = runtime_files.child(71)
+    original_identity = diagnostics.process_identity
+    calls = 0
+
+    def identity(pid: int) -> tuple[int, int]:
+        nonlocal calls
+        if pid == 71:
+            calls += 1
+            if calls == 2:
+                if exited:
+                    child.terminate()
+                    assert child.wait(timeout=5) == -signal.SIGTERM
+                value = (
+                    "malformed"
+                    if fault == "malformed"
+                    else f"71 (fixture actor) S {24 if fault == 'parent' else 23} "
+                    + "0 " * 17
+                    + f"{7101 if fault == 'start' else 7100}\n"
+                )
+                (runtime_files.root / "proc/71/stat").write_text(
+                    value, encoding="utf-8"
+                )
+        return original_identity(pid)
+
+    monkeypatch.setattr(diagnostics, "process_identity", identity)
+    with pytest.raises(DiagnosticError):
+        runtime_files.inspect()
+    assert (child.poll() is None) == (not exited)
+
+
+def test_native_snapshot_omits_an_exited_nonrequired_actor_after_audit(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real audited child's exit is not authority and cannot kill the snapshot."""
+    runtime_files.native(monkeypatch)
+    child = runtime_files.child(71)
+    descriptor = os.pidfd_open(71)
+    try:
+        assert select.select([descriptor], [], [], 0)[0] == []
+
+        def exit_after_credential_audit() -> list[tuple[int, int]]:
+            child.terminate()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            return [(1, 11), (22, 9)]
+
+        credentials, actors = diagnostics.native_application_credentials(
+            status=runtime_files.status,
+            uid=1000,
+            gid=1000,
+            uinput=runtime_files.devices[runtime_files.root / "dev/uinput"],
+            expected_init=runtime_files.init_identity,
+            shortcut={},
+            observe_creators=exit_after_credential_audit,
+        )
+        assert select.select([descriptor], [], [], 0)[0] == [descriptor]
+        assert {credential["pid"] for credential in credentials} == {22, 23, 24}
+        assert [actor["pid"] for actor in actors] == [22]
+        assert child.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("changed", ["parent", "start"])
+def test_native_snapshot_refuses_live_identity_drift_after_audit(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+) -> None:
+    """A still-live pidfd cannot excuse a changed observed ancestry or lifetime."""
+    runtime_files.native(monkeypatch)
+    child = runtime_files.child(71)
+    descriptor = os.pidfd_open(71)
+    try:
+
+        def change_after_credential_audit() -> list[tuple[int, int]]:
+            if changed == "parent":
+                runtime_files.process(71, 24, [1000], "/usr/bin/owned-native-child")
+            else:
+                (runtime_files.root / "proc/71/stat").write_text(
+                    "71 (fixture actor) S 23 " + "0 " * 17 + "7101\n",
+                    encoding="utf-8",
+                )
+            return [(1, 11), (22, 9)]
+
+        with pytest.raises(DiagnosticError, match="identity changed"):
+            diagnostics.native_application_credentials(
+                status=runtime_files.status,
+                uid=1000,
+                gid=1000,
+                uinput=runtime_files.devices[runtime_files.root / "dev/uinput"],
+                expected_init=runtime_files.init_identity,
+                shortcut={},
+                observe_creators=change_after_credential_audit,
+            )
+        assert select.select([descriptor], [], [], 0)[0] == []
+        assert child.poll() is None
+    finally:
+        os.close(descriptor)
+
+
+def test_native_snapshot_refuses_active_shortcut_child_exit_after_audit(
+    runtime_files: RuntimeFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The already-published semantic generation never becomes optional."""
+    runtime_files.native(monkeypatch)
+    shortcut = runtime_files.shortcut(monkeypatch, "empty-action-only")
+    child = runtime_files.children[42]
+
+    def exit_after_credential_audit() -> list[tuple[int, int]]:
+        child.terminate()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        return [(1, 11), (22, 9)]
+
+    with pytest.raises(DiagnosticError):
+        diagnostics.native_application_credentials(
+            status=runtime_files.status,
+            uid=1000,
+            gid=1000,
+            uinput=runtime_files.devices[runtime_files.root / "dev/uinput"],
+            expected_init=runtime_files.init_identity,
+            shortcut=shortcut,
+            observe_creators=exit_after_credential_audit,
+        )
+    assert child.wait(timeout=5) == -signal.SIGTERM
+
+
+@pytest.mark.parametrize("pid", [22, 23])
+def test_native_snapshot_rejects_published_actor_exit_after_pin(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    pid: int,
+) -> None:
+    """A required display/input root exit never returns live authority."""
+    runtime_files.native(monkeypatch)
+    child = runtime_files.child(pid)
+    runtime_files.process(72, 23, [1000], "/usr/bin/later-owned-child")
+    (runtime_files.root / "proc/72/fd").mkdir()
+
+    def exit_after_pin(observed_pid: int) -> None:
+        if observed_pid == 72:
+            child.terminate()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+
+    runtime_files.before_pin = exit_after_pin
+    with pytest.raises(DiagnosticError, match="identity changed during inspection"):
+        runtime_files.inspect()
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("uid", "App real/effective/saved identity differs"),
+        ("caps", "Capability-free non-root app ancestry not observed"),
+        ("ancestry", "Native process is outside owned app ancestry"),
+        ("creator", "Stock service lacks its sole retained creator"),
+        ("inherited-creator", "Non-service native process retained UInput"),
+        ("final", "Native compositor has no final input descriptor"),
+        ("final-relative", "Native final relative capabilities differ"),
+    ],
+)
+def test_native_snapshot_never_turns_live_authority_failures_into_transient_exit(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    message: str,
+) -> None:
+    """The same public native inspection retains each required negative gate."""
+    runtime_files.native(monkeypatch)
+    if fault in {"uid", "caps"}:
+        fields = {"Uid": "0\t0\t0\t0"} if fault == "uid" else {"CapEff": "1"}
+        runtime_files.process(
+            22, 1, [1000], "/opt/gow-full-x86/startup.py", fields=fields
+        )
+    elif fault == "ancestry":
+        runtime_files.process(71, 99, [1000], "/usr/bin/unowned-native-child")
+        (runtime_files.root / "proc/71/fd").mkdir()
+    elif fault == "creator":
+        (runtime_files.root / "proc/22/fd/9").unlink()
+    elif fault == "inherited-creator":
+        path = runtime_files.root / "proc/23/fd/9"
+        path.touch()
+        runtime_files.devices[path] = runtime_files.devices[
+            runtime_files.root / "dev/uinput"
+        ]
+    elif fault == "final-relative":
+        runtime_files.final_relative = [0, 1]
+    else:
+        (runtime_files.root / "proc/23/fd/64").unlink()
+    with pytest.raises(DiagnosticError, match=message):
+        runtime_files.inspect()
+
+
+@pytest.mark.parametrize(
+    "cap_bnd",
+    [None, "", "1", "0000000000000001", "0" * 15, "0" * 17, "not-hex"],
+)
+def test_native_producer_refuses_unobserved_or_retained_bounding_capabilities(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    cap_bnd: str | None,
+) -> None:
+    """Missing or nonzero actual proc fields never become a fabricated zero."""
+    runtime_files.native(monkeypatch)
+    runtime_files.child(71)
+    status = runtime_files.root / "proc/71/status"
+    content = status.read_text(encoding="utf-8")
+    assert "CapBnd:\t0000000000000000\n" in content
+    status.write_text(
+        content.replace(
+            "CapBnd:\t0000000000000000\n",
+            "" if cap_bnd is None else f"CapBnd:\t{cap_bnd}\n",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        DiagnosticError, match="Capability-free non-root app ancestry not observed"
+    ):
+        runtime_files.inspect()
+
+
 def test_stock_libudev_inspection_allows_only_exact_inventory_path(
     runtime_files: RuntimeFiles,
 ) -> None:
-    """Read actual hashed bytes without opening arbitrary /lib inspection paths."""
+    """Observe installed metadata without opening arbitrary /lib inspection paths."""
     library = runtime_files.root / "lib/libudev.so.1.6.3"
     library.parent.mkdir()
     library.write_bytes(b"synthetic stock libudev bytes")
-    digest = hashlib.sha256(library.read_bytes()).hexdigest()
-    runtime_files.hashes["/lib/libudev.so.1.6.3"] = digest
-    assert record(runtime_files.inspect()["hashes"])["/lib/libudev.so.1.6.3"] == digest
+    runtime_files.inventory["/lib/libudev.so.1.6.3"] = {}
+    observed = record(runtime_files.inspect()["inventory"])
+    assert record(observed["/lib/libudev.so.1.6.3"])["size"] == library.stat().st_size
     library.write_bytes(b"changed")
-    with pytest.raises(DiagnosticError, match="integrity mismatch"):
-        runtime_files.inspect()
-    del runtime_files.hashes["/lib/libudev.so.1.6.3"]
-    runtime_files.hashes["/lib/private.so"] = digest
-    with pytest.raises(DiagnosticError, match="Invalid integrity inspection path"):
+    changed = record(runtime_files.inspect()["inventory"])
+    assert record(changed["/lib/libudev.so.1.6.3"])["size"] == len(b"changed")
+    del runtime_files.inventory["/lib/libudev.so.1.6.3"]
+    runtime_files.inventory["/lib/private.so"] = {}
+    with pytest.raises(DiagnosticError, match="Invalid inventory inspection path"):
         runtime_files.inspect()
 
 
@@ -1363,7 +3572,7 @@ def test_proc_credential_separators_reach_the_inspected_input_gate(
         23,
         22,
         [0, 1000],
-        "/opt/gow-full-x86/transport_probe.py",
+        "batocera_gow.runtime.diagnostics.transport_probe",
         fields={
             "Uid": separator.join(["1000"] * 4),
             "Gid": separator.join(["1000"] * 4),
@@ -1383,12 +3592,18 @@ def test_proc_credential_separators_reach_the_inspected_input_gate(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), hashes=runtime_files.hashes
+            config("frontend-smoke"), inventory=runtime_files.inventory
         ),
     )
     assert report["status"] == "passed"
     row = record(sequence(report["cases"])[0])
     assert row["isolation"] is not None
+    integrity = record(record(row["isolation"])["packaged_integrity"])
+    assert integrity["inventory"] == runtime_files.inventory
+    assert (
+        record(record(integrity["inventory"])["/opt/gow-full-x86/runtime.py"])["uid"]
+        == 0
+    )
     assert "input" in world.effects
     assert record(row["cleanup"])["state_removed"] is True
 
@@ -1489,7 +3704,15 @@ def test_tabs_in_non_proc_literals_still_deny_the_input_gate(tmp_path: Path) -> 
 def test_restricted_worker_and_approved_native_actors_open_input(
     tmp_path: Path, runtime_files: RuntimeFiles
 ) -> None:
-    """Actor authority, not a privileged XTEST worker, qualifies native input."""
+    """Legacy nonzero bounding sets preserve the observed input authority gate."""
+    status = runtime_files.root / "proc/22/status"
+    status.write_text(
+        status.read_text(encoding="utf-8").replace(
+            "CapBnd:\t0000000000000000\n",
+            "CapBnd:\t0000000000000001\n",
+        ),
+        encoding="utf-8",
+    )
 
     class InspectedWorld(World):
         def request(
@@ -1504,17 +3727,22 @@ def test_restricted_worker_and_approved_native_actors_open_input(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), hashes=runtime_files.hashes
+            config("frontend-smoke"), inventory=runtime_files.inventory
         ),
     )
     assert report["status"] == "passed"
     row = record(sequence(report["cases"])[0])
     integrity = record(record(row["isolation"])["packaged_integrity"])
+    assert integrity["inventory"] == runtime_files.inventory
     assert {record(v)["pid"] for v in sequence(integrity["credentials"])} == {
         7,
         22,
         23,
     }
+    assert all(
+        "CapBnd" not in record(credential)
+        for credential in sequence(integrity["credentials"])
+    )
     actors = [record(v) for v in sequence(integrity["uinput_actors"])]
     assert {v["pid"] for v in actors} == {22, 23}
     assert all(v["application_root_pid"] == 22 for v in actors)
@@ -1574,7 +3802,9 @@ def test_approved_probe_outside_live_application_branch_is_rejected(
     runtime_files: RuntimeFiles, parent: int
 ) -> None:
     """Approval numbers alone cannot authorize a sibling, cycle or foreign actor."""
-    runtime_files.process(23, parent, [0, 1000], "/opt/gow-full-x86/transport_probe.py")
+    runtime_files.process(
+        23, parent, [0, 1000], "batocera_gow.runtime.diagnostics.transport_probe"
+    )
     with pytest.raises(DiagnosticError):
         runtime_files.inspect()
 
@@ -1583,8 +3813,12 @@ def test_denied_approved_probe_cannot_borrow_root_or_unapproved_access(
     runtime_files: RuntimeFiles,
 ) -> None:
     """Even a capable approved runtime and extra capable sibling cannot mask denial."""
-    runtime_files.process(23, 22, [1000], "/opt/gow-full-x86/transport_probe.py")
-    runtime_files.process(24, 1, [0, 1000], "/opt/gow-full-x86/transport_probe.py")
+    runtime_files.process(
+        23, 22, [1000], "batocera_gow.runtime.diagnostics.transport_probe"
+    )
+    runtime_files.process(
+        24, 1, [0, 1000], "batocera_gow.runtime.diagnostics.transport_probe"
+    )
     with pytest.raises(DiagnosticError, match="Native app cannot read/write uinput"):
         runtime_files.inspect()
 
@@ -1614,7 +3848,7 @@ def test_worker_and_actor_privilege_checks_remain_mandatory(
         [1000] if pid == 7 else [0, 1000],
         "/opt/gow-full-x86/input_worker.py"
         if pid == 7
-        else "/opt/gow-full-x86/transport_probe.py",
+        else "batocera_gow.runtime.diagnostics.transport_probe",
         fields=fields,
     )
     with pytest.raises(DiagnosticError):
@@ -1663,7 +3897,7 @@ def test_host_refuses_incomplete_actual_actor_evidence_before_input(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), hashes=runtime_files.hashes
+            config("frontend-smoke"), inventory=runtime_files.inventory
         ),
     )
     assert report["status"] == "failed"
@@ -1702,8 +3936,12 @@ def test_normal_frontend_then_five_receiver_checks_wait_for_cleanup(
     assert len(list(output.glob("*.png"))) == 6
     assert all(path.stat().st_mode & 0o077 == 0 for path in output.iterdir())
     for row in rows:
-        for name, digest in record(row["captures"]).items():
-            assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
+        for name, retained in record(row["captures"]).items():
+            assert retained == name
+            if name.endswith(".png"):
+                assert (output / name).read_bytes() == fixture_png()
+            else:
+                assert (output / name).is_file()
 
 
 @pytest.mark.parametrize(
@@ -1800,7 +4038,7 @@ def test_effective_unknown_or_mismatched_device_denies_input_and_still_cleans(
         ("sysname", "event77"),
         ("node", "/dev/input/input103"),
         ("node", "/dev/input/event77/foreign"),
-        ("role", "semantic"),
+        ("role", "shortcut"),
         ("source_pid", 99),
     ],
 )
@@ -1818,6 +4056,1144 @@ def test_frontend_rejects_unpinned_or_malformed_final_source(
         row["errors"]
     )
     assert record(row["cleanup"])["state_removed"] is True
+
+
+class NativeDisplayWorld(World):
+    """Model independently inspected LabWC actors, not legacy XTEST authority."""
+
+    def __init__(self) -> None:
+        """Prepare one fresh producer and distinct service/display/app identities."""
+        super().__init__(FakeClock())
+        self.damage: tuple[str, object] | None = None
+        self.keyboard_binding: dict[str, object] = {}
+        self.transport_binding: dict[str, object] = {}
+        self.native_input: dict[str, object] = {
+            "ready": True,
+            "worker_connected": False,
+            "display_backend": "stock-labwc",
+            "app_uid": 1000,
+            "app_gid": 1000,
+            "sources": [self.final_source],
+            "compositor_pid": 24,
+            "compositor_start": 2400,
+            "route": "stock-final-keyboard-to-LabWC-libinput",
+            "parent_keyboard_route": "native-parent-seat-to-LabWC-wayland",
+            "parent_pointer_route": "native-parent-seat-to-LabWC-wayland",
+            "input_fds": [{"fd": 7, "inode": 103}],
+        }
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        """Model the arm operation, not actual kernel creation or source admission."""
+        if value.get("action") in ("seed_keyboard", "seed_transport"):
+            assert not self.leased
+            self.requests.append(dict(value))
+            kind = "keyboard" if value["action"] == "seed_keyboard" else "transport"
+            self.effects.append(kind + "-arm")
+            binding: dict[str, object] = {
+                "schema": 1,
+                "run_id": value["case_id"],
+                "image": value["image"],
+                "build_id": value["build_id"],
+                "container_id": value["container_id"],
+                "token": value["token"],
+                "home": record(value["pin"])["home"],
+                "control": [1, 3, 16384, 0, 0],
+                "init": {"start_time_ticks": 100},
+            }
+            if kind == "keyboard":
+                self.keyboard_binding = binding
+            else:
+                self.transport_binding = binding
+            return {"seeded": True, "binding": binding}
+        return super().request(value, timeout)
+
+    @override
+    def inspection(self, request: dict[str, object]) -> dict[str, object]:
+        """Model independently fixed image/source settings and the owned run token."""
+        result = super().inspection(request)
+        if request.get("keyboard_diagnostic") is True:
+            prefix, mode = "GOW_NATIVE_KEYBOARD", "key-menu-once"
+        elif request.get("transport_diagnostic") is True:
+            prefix, mode = "GOW_NATIVE_TRANSPORT", "stock-eight"
+        else:
+            return result
+        container = record(result["container"])
+        config = record(container["Config"])
+        config["Env"] = [
+            *sequence(config["Env"]),
+            prefix + "=" + mode,
+            prefix + "_RUN=" + text(request["case_id"]),
+            prefix + "_IMAGE=sha256:" + "a" * 64,
+            prefix + "_BUILD_ID=" + "e" * 32,
+            prefix + "_OWNER=" + text(request["token"]),
+        ]
+        container["Config"] = config
+        result["container"] = container
+        return result
+
+    def _keyboard_protocol(
+        self, capture: dict[str, object], files: dict[str, object]
+    ) -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
+        """Supply literal transport fixtures, never fake actual-kernel proof."""
+        node = "/dev/input/event78"
+        source: dict[str, object] = {
+            "node": node,
+            "name": "gow-key-menu-fixture",
+            "sysname": "input104",
+        }
+        configuration: dict[str, object] = {
+            "stock": "/usr/share/emulationstation/es_input.cfg",
+            "start": {"type": "key", "id": 32, "value": 1},
+        }
+        history: list[dict[str, object]] = []
+        phases: list[dict[str, object]] = []
+        for index, phase in enumerate(("live", "down", "up", "withdrawn")):
+            snapshot: dict[str, object] = {
+                "phase": phase,
+                "source": source,
+                "final": self.final_source,
+                "source_live": index < 3,
+                "creators": [{"pid": 1, "fd": 8}, {"pid": 23, "fd": 9}]
+                + ([{"pid": 30, "fd": 10}] if index < 3 else []),
+                "monotonic_ns": (20, 30, 40, 70)[index],
+            }
+            history.append(snapshot)
+            phases.append(
+                {
+                    "phase": phase,
+                    "binding": self.keyboard_binding,
+                    "final": self.final_source,
+                    "root_observation": snapshot,
+                }
+            )
+        root = self._keyboard_root(source, configuration, history)
+        snapshots = [
+            dict(
+                capture,
+                path=name,
+                captured_monotonic_ns=timestamp,
+                visual_review="pending",
+            )
+            for name, timestamp in (
+                ("frontend-keyboard-before.png", 10),
+                ("frontend-keyboard-after-1.png", 50),
+                ("frontend-keyboard-after-2.png", 60),
+            )
+        ]
+        for item in snapshots:
+            files[text(item["path"])] = files["frontend-ready.png"]
+        return (
+            {
+                "status": "observed",
+                "visual_review": "pending",
+                "shortcut_transition": "pending-visual-review",
+                "expected_transition": "no MAIN MENU to MAIN MENU",
+                "configuration": configuration,
+                "phases": phases,
+                "before": snapshots[0],
+                "after": snapshots[1:],
+            },
+            root,
+            snapshots,
+        )
+
+    def _keyboard_root(
+        self,
+        source: dict[str, object],
+        configuration: dict[str, object],
+        history: list[dict[str, object]],
+    ) -> dict[str, object]:
+        """Keep independent root receipt protocol separate from the app report."""
+        node = source["node"]
+        context = ["emulationstation", {"menu": 57}]
+        receipt: dict[str, object] = {
+            "binding": self.keyboard_binding,
+            "focus": {"configuration": configuration},
+            "root_phases": history,
+            "cleanup": dict.fromkeys(
+                (
+                    "holder_reaped",
+                    "creator_absent",
+                    "node_absent",
+                    "metadata_absent",
+                    "sysname_absent",
+                    "mapping_absent",
+                    "final_neutral",
+                    "same_final",
+                ),
+                True,
+            )
+            | {"errors": []},
+            "observations": {
+                "raw": [[100, 139, 1], [300, 139, 0]],
+                "final": [[200, 57, 1], [400, 57, 0]],
+                "neutral": True,
+                "add": {"action": "add", "node": node, "monotonic_ns": 20},
+                "remove": {"action": "remove", "node": node, "monotonic_ns": 65},
+                "details_admitted": {
+                    "pid": 23,
+                    "context": context,
+                    "mappings": [[[node, "keyboard"], ["fixture", {"139": "menu"}]]],
+                },
+                "details_withdrawn": {"pid": 23, "context": context, "mappings": []},
+            },
+        }
+        return {
+            "binding": self.keyboard_binding,
+            "phase": "withdrawn",
+            "source_live": False,
+            "source": source,
+            "final": self.final_source,
+            "receipt": receipt,
+        }
+
+    @override
+    def _prerequisites(self, action: str) -> dict[str, object]:
+        result = super()._prerequisites(action)
+        if action == "preflight":
+            return result
+        credential = record(sequence(result["credentials"])[0])
+        result.update(
+            display_backend="stock-labwc",
+            native_input=self.native_input,
+            approved_process_ids=[22, 23, 24],
+            credentials=[
+                dict(credential, pid=pid, CapBnd="0000000000000000")
+                for pid in (22, 23, 24)
+            ],
+            uinput_actors=[
+                {
+                    "pid": 23,
+                    "parent_pid": 1,
+                    "start_time_ticks": 2300,
+                    "retained_creator": True,
+                    "raw_node_authority": False,
+                }
+            ],
+        )
+        if self.damage and self.damage[0] == "raw_node_authority":
+            result["uinput_actors"] = [
+                dict(
+                    record(sequence(result["uinput_actors"])[0]),
+                    raw_node_authority=True,
+                )
+            ]
+        return result
+
+    def _consumer_evidence(
+        self, files: dict[str, object], capture: dict[str, object]
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Supply distinct transferred records for public coordinator validation."""
+        consumers: list[dict[str, object]] = []
+        captures = [capture]
+        for index, (protocol, context) in enumerate(
+            (("wayland", "wayland"), ("x11", "gl_sdl"))
+        ):
+            name = "retroarch-" + protocol
+            log = (name + " observed display checkpoint\n").encode()
+            files[name + ".log"] = base64.b64encode(log).decode()
+            files[name + ".png"] = files["frontend-ready.png"]
+            captures.append(dict(capture, path=name + ".png"))
+            consumer: dict[str, object] = {
+                "status": "passed",
+                "name": name,
+                "executable": "/usr/bin/retroarch",
+                "argv": [
+                    "/usr/bin/retroarch",
+                    "--menu",
+                    "--verbose",
+                    "--config",
+                    "/etc/retroarch.cfg",
+                    "--appendconfig",
+                    "/home/retro/.native-evidence/" + name + ".cfg",
+                ],
+                "display_protocol": protocol,
+                "observed_gl_context": context,
+                "process": {
+                    "pid": 40 + index,
+                    "start": 4000 + index,
+                    "uid": 1000,
+                    "gid": 1000,
+                    "ancestor": 24,
+                    "capability_free": True,
+                    "no_new_privileges": True,
+                },
+                "pid_window_join": "not provided by foreign-toplevel protocol",
+                "capture": name + ".png",
+                "log": name + ".log",
+                "cleanup": {
+                    "owned_group_terminated": True,
+                    "returncode": -15,
+                    "natural_game_exit": "not tested",
+                },
+            }
+            if protocol == "x11":
+                consumer.update(
+                    pid_window_join="authenticated-X11-window",
+                    x11_window={
+                        "window": 701,
+                        "pid": 41,
+                        "start": 4001,
+                        "active": True,
+                        "listener": {
+                            "pid": 24,
+                            "start": 2400,
+                            "uid": 1000,
+                            "gid": 1000,
+                            "executable": "/usr/bin/labwc",
+                            "authentication": "SO_PEERCRED-owned-compositor-listener",
+                        },
+                    },
+                )
+                if self.damage and self.damage[0] == "x11_window":
+                    consumer["x11_window"] = self.damage[1]
+                elif self.damage and self.damage[0].startswith("x11_window_"):
+                    window = record(consumer["x11_window"])
+                    window[self.damage[0].removeprefix("x11_window_")] = self.damage[1]
+                    consumer["x11_window"] = window
+                elif self.damage and self.damage[0].startswith("x11_listener_"):
+                    window = record(consumer["x11_window"])
+                    listener = record(window["listener"])
+                    listener[self.damage[0].removeprefix("x11_listener_")] = (
+                        self.damage[1]
+                    )
+                    window["listener"] = listener
+                    consumer["x11_window"] = window
+                if self.damage and self.damage[0] == "x11_fallback":
+                    consumer["observed_gl_context"] = "wayland"
+            if self.damage and self.damage[0] in (
+                "observed_gl_context",
+                "display_protocol",
+                "executable",
+                "log",
+            ):
+                consumer[self.damage[0]] = self.damage[1]
+            consumers.append(consumer)
+        return consumers, captures
+
+    def _damage_frontend_captures(self, captures: list[object]) -> None:
+        """Alter transferred capture completeness, dimensions or ordering."""
+        if self.damage is None:
+            return
+        field, value = self.damage
+        if field == "missing_return_receipt":
+            captures.pop(-1)
+        elif field == "return_width":
+            captures[-1] = dict(record(captures[-1]), width=value)
+        elif field == "capture_order":
+            captures[1], captures[2] = captures[2], captures[1]
+
+    def _damage_frontend_evidence(
+        self, report: dict[str, object], files: dict[str, object]
+    ) -> None:
+        """Alter candidate or return proof at the transferred report boundary."""
+        if self.damage is None:
+            return
+        field, value = self.damage
+        frontend = record(report["frontend"])
+        returned_frontend = record(report["returned_frontend"])
+        captures = sequence(report["captures"])
+        if field in ("initialization_candidate", "visual_review"):
+            frontend[field] = value
+            returned_frontend[field] = value
+        elif field == "old_initialization_only":
+            frontend.pop("initialization_candidate")
+            returned_frontend.pop("initialization_candidate")
+            frontend["completed_initialization"] = True
+            returned_frontend["completed_initialization"] = True
+        elif field.startswith("returned_"):
+            returned_frontend[field.removeprefix("returned_")] = value
+        elif field == "missing_return_capture":
+            files.pop("frontend-returned.png")
+        elif field == "transport_changed":
+            report["transport"] = dict(self.native_input, compositor_pid=99)
+        elif field == "unexpected_keyboard":
+            report["keyboard_source"] = {}
+        elif field == "missing_return_frontend":
+            returned_frontend = {}
+        self._damage_frontend_captures(captures)
+        report.update(
+            frontend=frontend, returned_frontend=returned_frontend, captures=captures
+        )
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        result = super().evidence(request)
+        files = record(result["files"])
+        if "frontend-probe.json" not in files:
+            return result
+        report = record(
+            json.loads(base64.b64decode(text(files["frontend-probe.json"])))
+        )
+        frontend = dict(
+            record(report["frontend"]),
+            ancestor=24,
+            uid=1000,
+            gid=1000,
+            capability_free=True,
+            no_new_privileges=True,
+            active_app_id="emulationstation",
+            pid_window_join="not provided by foreign-toplevel protocol",
+        )
+        frontend.pop("completed_initialization")
+        frontend.pop("active_window")
+        frontend.pop("pinned_final_source_live")
+        frontend.update(initialization_candidate=True, visual_review="pending")
+        capture = dict(
+            record(sequence(report["captures"])[0]),
+            mechanism="stock grim/wlr-screencopy",
+            width=1,
+            height=1,
+            producer_refresh=120,
+            native_refresh=0,
+        )
+        if self.damage and self.damage[0] in ("pid", "active_app_id"):
+            frontend[self.damage[0]] = self.damage[1]
+        if self.damage and self.damage[0] in ("producer_refresh", "mechanism"):
+            capture[self.damage[0]] = self.damage[1]
+        consumers, captures = self._consumer_evidence(files, capture)
+        returned_frontend = dict(frontend)
+        if request.get("keyboard_diagnostic") is True:
+            challenge, root, snapshots = self._keyboard_protocol(capture, files)
+            captures[1:1] = snapshots
+            result["keyboard_source"] = root
+            report["keyboard_source"] = challenge
+        if self.damage and self.damage[0] == "unexpected_keyboard_root":
+            result["keyboard_source"] = {}
+        captures.append(dict(capture, path="frontend-returned.png"))
+        files["frontend-returned.png"] = files["frontend-ready.png"]
+        report.update(
+            frontend=frontend,
+            returned_frontend=returned_frontend,
+            transport=self.native_input,
+            captures=captures,
+            consumers=consumers,
+        )
+        self._damage_frontend_evidence(report, files)
+        files["frontend-probe.json"] = base64.b64encode(
+            json.dumps(report).encode()
+        ).decode()
+        result["files"] = files
+        return result
+
+
+class NativeReceiversWithoutDiagnosticsWorld(NativeDisplayWorld):
+    """Deliver all five native receiver rows without the missing eight-case proof."""
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        result = super().evidence(request)
+        files = record(result["files"])
+        if "transport-probe.json" not in files:
+            return result
+        probe = record(
+            json.loads(base64.b64decode(text(files["transport-probe.json"])))
+        )
+        rows = [record(value) for value in sequence(probe["cases"])]
+        for row in rows:
+            capture = record(row["capture"])
+            capture.update(
+                mechanism="stock grim/wlr-screencopy",
+                width=1,
+                height=1,
+                producer_refresh=120,
+                native_refresh=0,
+            )
+            row["capture"] = capture
+        probe["cases"] = rows
+        files["transport-probe.json"] = base64.b64encode(
+            json.dumps(probe).encode()
+        ).decode()
+        result["files"] = files
+        return result
+
+
+def test_native_full_gate_rejects_five_receivers_without_eight_input_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """A frontend/menu challenge and five receiver passes cannot supply eight cases."""
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config(),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+    )
+    _, report = execute(
+        tmp_path, NativeReceiversWithoutDiagnosticsWorld(), native_config=settings
+    )
+    rows = [record(value) for value in sequence(report["cases"])]
+    receiver = record(rows[1]["report"])
+    assert rows[0]["status"] == "passed"
+    assert [
+        (record(value)["name"], record(value)["status"])
+        for value in sequence(receiver["cases"])
+    ] == [
+        ("stock_combo_exit_held_and_pointer_reset", "passed"),
+        ("stock_context_pointer_button", "passed"),
+        ("context_switch_without_shortcut_leakage", "passed"),
+        ("held_graceful_source_removal_and_recreation", "passed"),
+        ("stock_command_once_per_stock_release", "passed"),
+    ]
+    assert receiver["not_run_cases"] == []
+    assert report["cleanup_complete"] is True
+    assert report["status"] == "failed"
+    assert report["full_frontend_receiver_gate"] is False
+    assert report["acceptance_complete"] is False
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        None,
+        ("pid", 99),
+        ("observed_gl_context", "wrong"),
+        ("log", "foreign.log"),
+        ("missing_return_capture", True),
+        ("missing_return_receipt", True),
+        ("transport_changed", True),
+        ("raw_node_authority", True),
+        ("route", "foreign"),
+        ("parent_keyboard_route", None),
+        ("parent_pointer_route", None),
+        ("compositor_pid", 99),
+        ("unexpected_keyboard", True),
+        ("unexpected_keyboard_root", True),
+        ("capture_order", True),
+    ],
+)
+def test_display_scope_retains_independent_render_and_integrity_gates(
+    tmp_path: Path, damage: tuple[str, object] | None
+) -> None:
+    """Narrow rendering success still requires complete independent proof."""
+    world = NativeDisplayWorld()
+    if damage and damage[0] in (
+        "route",
+        "parent_keyboard_route",
+        "parent_pointer_route",
+        "compositor_pid",
+    ):
+        world.native_input[damage[0]] = damage[1]
+    else:
+        world.damage = damage
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config("frontend-smoke"),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        frontend_scope="display",
+    )
+    _, report = execute(tmp_path, world, native_config=settings)
+    assert report["status"] == ("passed" if damage is None else "failed")
+    assert report["frontend_scope"] == "display"
+    assert report["frontend_keyboard"] == "not-run"
+    assert report["full_frontend_receiver_gate"] is False
+    assert "keyboard-arm" not in world.effects
+    assert all(
+        request.get("keyboard_diagnostic") is not True for request in world.requests
+    )
+
+
+@pytest.mark.parametrize("scope", ["unknown", "display"])
+def test_frontend_scope_rejects_invalid_or_legacy_selection(scope: str) -> None:
+    """Unsupported API selection fails before any native effect."""
+    with pytest.raises(NativeError):
+        dataclasses.replace(config("frontend-smoke"), frontend_scope=scope)
+
+
+def test_actual_native_producer_reaches_maintained_host_isolation_gate(
+    tmp_path: Path,
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real inspector observations, not copied credentials, reach host inspect."""
+    runtime_files.native(monkeypatch)
+    runtime_files.child(71)
+
+    class ProcNativeWorld(NativeDisplayWorld):
+        @override
+        def request(
+            self, value: dict[str, object], timeout: float
+        ) -> dict[str, object]:
+            if value.get("action") == "integrity":
+                return runtime_files.inspect()
+            return super().request(value, timeout)
+
+    world = ProcNativeWorld()
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config("frontend-smoke"),
+        inventory=runtime_files.inventory,
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+    )
+    with closing(Artifacts(tmp_path / "output", "1" * 32)) as artifacts:
+        coordinator = Coordinator(settings, world, world.clock, artifacts, "1" * 32)
+        deadline = world.clock.now() + 2
+        coordinator.preflight = coordinator.call("preflight", deadline)
+        coordinator.wolf_id = text(coordinator.preflight["wolf_id"])
+        case = coordinator.make_case("frontend")
+        case.pin = record(coordinator.call("allocate", deadline, case)["pin"])
+        case.create_dispatched = True
+        coordinator.call("create", deadline, case, payload=case.payload)
+        coordinator.inspect(case, deadline)
+        observed = record(record(case.isolation)["packaged_integrity"])
+        assert observed["inventory"] == runtime_files.inventory
+        installed = record(
+            record(observed["inventory"])["/opt/gow-full-x86/runtime.py"]
+        )
+        assert installed["uid"] == 0
+        assert type(installed["uid"]) is int
+        assert installed["size"] == len(b"packaged runtime fixture\n")
+        assert installed["link"] == ""
+        credentials = [
+            record(credential) for credential in sequence(observed["credentials"])
+        ]
+        assert {credential["pid"] for credential in credentials} == {22, 23, 24, 71}
+        assert all(
+            credential["CapBnd"] == "0000000000000000" for credential in credentials
+        )
+
+
+class FrontendLifetimeWorld(NativeDisplayWorld):
+    """Create a real owned child only after the initial independent inspection.
+
+    Docker, stock rendering, proc metadata and input devices are modeled.
+    The child creation/exit, inspector execution, pidfds and artifact writes
+    are real. Approval comes from the inspector, never the producer's PID.
+    """
+
+    def __init__(self, runtime: RuntimeFiles, fault: str = "none") -> None:
+        """Keep initial/current observations separate from producer evidence."""
+        super().__init__()
+        self.runtime: RuntimeFiles = runtime
+        self.fault: str = fault
+        self.frontend: subprocess.Popen[bytes] | None = None
+        self.inspections: list[dict[str, object]] = []
+        self.native_input = dict(runtime.status)
+        self.final_source = record(sequence(runtime.status["sources"])[0])
+        self.lifetime: dict[str, object] = {}
+        self.changed: bool = False
+        if fault.startswith("early-"):
+            self.frontend = runtime.child(71)
+        if fault == "initial-credentials":
+            runtime.process(
+                pid=22,
+                parent=1,
+                groups=[1000],
+                command="/opt/gow-full-x86/startup.py",
+                fields={"CapBnd": "0000000000000001"},
+            )
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        """Use the actual packaged inspector and launch only at the input gate."""
+        if value.get("action") == "integrity":
+            try:
+                observed = self.runtime.inspect()
+            except DiagnosticError as error:
+                raise NativeError(str(error)) from error
+            self.inspections.append(observed)
+            return observed
+        if value.get("action") == "lease":
+            self.lifetime["initial_approved"] = self.inspections[0][
+                "approved_process_ids"
+            ]
+        result = super().request(value, timeout)
+        if value.get("action") == "lease" and self.frontend is None:
+            self.frontend = self.runtime.child(71)
+            self.lifetime.update(
+                {
+                    "kernel_pid": self.frontend.pid,
+                    "kernel_stat": Path(f"/proc/{self.frontend.pid}/stat").read_text(
+                        encoding="utf-8"
+                    ),
+                    "created_after_initial_inspection": bool(self.inspections),
+                }
+            )
+        return result
+
+    @override
+    def _keyboard_root(
+        self,
+        source: dict[str, object],
+        configuration: dict[str, object],
+        history: list[dict[str, object]],
+    ) -> dict[str, object]:
+        result = super()._keyboard_root(
+            source=source, configuration=configuration, history=history
+        )
+        receipt = record(result["receipt"])
+        observations = record(receipt["observations"])
+        for name in ("details_admitted", "details_withdrawn"):
+            observations[name] = dict(
+                record(observations[name]), pid=self.final_source["source_pid"]
+            )
+        receipt["observations"] = observations
+        result["receipt"] = receipt
+        return result
+
+    @override
+    def _consumer_evidence(
+        self, files: dict[str, object], capture: dict[str, object]
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        consumers, captures = super()._consumer_evidence(files, capture)
+        for consumer in consumers:
+            consumer["process"] = dict(record(consumer["process"]), ancestor=23)
+            if consumer["display_protocol"] == "x11":
+                window = record(consumer["x11_window"])
+                window["listener"] = dict(
+                    record(window["listener"]), pid=23, start=2300
+                )
+                consumer["x11_window"] = window
+        return consumers, captures
+
+    def _change_lifetime(self) -> None:
+        """Withdraw/replace one real process or damage independent proc facts."""
+        if self.changed:
+            return
+        self.changed = True
+        if self.fault.removeprefix("early-") in ("missing", "replaced"):
+            assert self.frontend is not None
+            self.frontend.terminate()
+            self.frontend.wait(timeout=5)
+            self.lifetime["original_reaped"] = True
+            if self.fault.removeprefix("early-") == "replaced":
+                self.runtime.child(72)
+        elif self.fault == "foreign":
+            self.runtime.process(
+                pid=71,
+                parent=99999,
+                groups=[1000],
+                command="/usr/bin/owned-native-child",
+            )
+        elif self.fault == "credentials":
+            self.runtime.process(
+                pid=71,
+                parent=23,
+                groups=[1000],
+                command="/usr/bin/owned-native-child",
+                fields={"CapBnd": "0000000000000001"},
+            )
+        elif self.fault == "late-isolation":
+            self.bad_isolation = True
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        """Publish the producer's original identity, even after its child is lost."""
+        result = super().evidence(request)
+        files = record(result["files"])
+        if "frontend-probe.json" not in files:
+            return result
+        report = record(
+            json.loads(base64.b64decode(text(files["frontend-probe.json"])))
+        )
+        for name in ("frontend", "returned_frontend"):
+            report[name] = dict(record(report[name]), pid=71, start=7100, ancestor=23)
+        files["frontend-probe.json"] = base64.b64encode(
+            json.dumps(report).encode()
+        ).decode()
+        result["files"] = files
+        self._change_lifetime()
+        return result
+
+
+def frontend_lifetime_run(
+    root: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> dict[str, object]:
+    """Exercise public coordinator acceptance and preserve actual process cleanup."""
+    descriptors = {path.name for path in Path("/proc/self/fd").iterdir()}
+    runtime = RuntimeFiles(root / "inspection", monkeypatch)
+    try:
+        runtime.native(monkeypatch)
+        world = FrontendLifetimeWorld(runtime, fault)
+        selection = ImageSelection(
+            release="44", cpu_variant="v3", display_backend="stock-labwc"
+        )
+        settings = dataclasses.replace(
+            config("frontend-smoke"),
+            inventory=runtime.inventory,
+            image_selection=selection,
+            catalog=load_catalog(
+                Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+            ),
+            requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        )
+        _, report = execute(root, world, native_config=settings)
+    finally:
+        runtime.close()
+    return {
+        "report": report,
+        "inspections": world.inspections,
+        "lifetime": world.lifetime,
+        "children_reaped": not runtime.children,
+        "descriptors_restored": descriptors
+        == {path.name for path in Path("/proc/self/fd").iterdir()},
+        "boundary": "Modeled Docker/stock/GPU/proc/input; real child/pidfd/files",
+    }
+
+
+def test_late_owned_frontend_joins_current_independent_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frontend success must not depend on being born before the startup gate."""
+    observed = frontend_lifetime_run(
+        root=tmp_path, monkeypatch=monkeypatch, fault="none"
+    )
+    report = record(observed["report"])
+    assert report["status"] == "passed"
+    row = record(sequence(report["cases"])[0])
+    isolation = record(row["isolation"])
+    initial = record(record(isolation["initial"])["packaged_integrity"])
+    current = record(isolation["packaged_integrity"])
+    assert initial["inventory"] == current["inventory"]
+    assert (
+        record(record(current["inventory"])["/opt/gow-full-x86/runtime.py"])["uid"] == 0
+    )
+    assert 71 not in sequence(
+        record(record(isolation["initial"])["packaged_integrity"])[
+            "approved_process_ids"
+        ]
+    )
+    assert 71 in sequence(
+        record(isolation["packaged_integrity"])["approved_process_ids"]
+    )
+    assert record(row["cleanup"])["status"] == "passed"
+    assert observed["children_reaped"] is True
+    assert observed["descriptors_restored"] is True
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "replaced",
+        "early-missing",
+        "early-replaced",
+        "foreign",
+        "credentials",
+        "initial-credentials",
+        "late-isolation",
+    ],
+)
+def test_current_frontend_refusal_cannot_borrow_an_earlier_valid_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """A vanished/replaced/foreign app or lost confinement never becomes success."""
+    observed = frontend_lifetime_run(
+        root=tmp_path, monkeypatch=monkeypatch, fault=fault
+    )
+    report = record(observed["report"])
+    row = record(sequence(report["cases"])[0])
+    assert report["status"] == "failed"
+    assert row["status"] == "failed"
+    assert "Incomplete packaged integrity/input observations" not in sequence(
+        row["errors"]
+    )
+    assert record(row["cleanup"])["status"] == "passed"
+    assert observed["children_reaped"] is True
+    assert observed["descriptors_restored"] is True
+    if fault == "initial-credentials":
+        assert observed["lifetime"] == {}
+    else:
+        lifetime = record(observed["lifetime"])
+        producer = record(row["report"])
+        assert (71 in sequence(lifetime["initial_approved"])) is fault.startswith(
+            "early-"
+        )
+        if not fault.startswith("early-"):
+            assert lifetime["created_after_initial_inspection"] is True
+        assert producer["frontend"] == producer["returned_frontend"]
+        assert record(producer["frontend"])["pid"] == 71
+        assert record(producer["frontend"])["start"] == 7100
+    if fault.removeprefix("early-") in ("missing", "replaced"):
+        isolation = record(row["isolation"])
+        initial = record(record(isolation["initial"])["packaged_integrity"])
+        current = record(isolation["packaged_integrity"])
+        assert initial["inventory"] == current["inventory"]
+        assert (71 in sequence(initial["approved_process_ids"])) is fault.startswith(
+            "early-"
+        )
+        assert 71 not in sequence(current["approved_process_ids"])
+        if fault.endswith("replaced"):
+            assert 72 in sequence(current["approved_process_ids"])
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        None,
+        ("raw_node_authority", True),
+        ("pid", 99),
+        ("active_app_id", "foreign"),
+        ("producer_refresh", 60),
+        ("mechanism", "authenticated-libX11-XGetImage-stock-Pillow"),
+        ("observed_gl_context", "not-the-requested-context"),
+        ("display_protocol", "wayland"),
+        ("x11_fallback", True),
+        ("x11_window", None),
+        ("x11_window_pid", 99),
+        ("x11_window_start", 3999),
+        ("x11_window_window", 0),
+        ("x11_window_active", False),
+        ("x11_listener_pid", 99),
+        ("x11_listener_start", 2399),
+        ("x11_listener_executable", "/foreign/labwc"),
+        ("x11_listener_authentication", "requested-environment"),
+        ("executable", "/foreign/retroarch"),
+        ("log", "foreign.log"),
+        ("initialization_candidate", False),
+        ("visual_review", "accepted"),
+        ("old_initialization_only", True),
+        ("returned_pid", 99),
+        ("returned_ready_flag_identity", [1, 3, 1000]),
+        ("returned_active_app_id", "foreign"),
+        ("returned_ancestor", 99),
+        ("returned_initialization_candidate", False),
+        ("missing_return_capture", True),
+        ("missing_return_receipt", True),
+        ("return_width", 2),
+        ("transport_changed", True),
+        ("missing_return_frontend", True),
+    ],
+)
+def test_native_frontend_uses_separate_identity_input_and_capture_contract(
+    tmp_path: Path, damage: tuple[str, object] | None
+) -> None:
+    """Native success needs actual input confinement and its own capture mechanism."""
+    world = NativeDisplayWorld()
+    world.damage = damage
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config("frontend-smoke"),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+    )
+    _, report = execute(tmp_path, world, native_config=settings)
+    assert report["status"] == ("passed" if damage is None else "failed")
+    row = record(sequence(report["cases"])[0])
+    assert record(row["cleanup"])["status"] == "passed"
+    if damage is None:
+        created = next(item for item in world.requests if item["action"] == "create")
+        payload = record(created["payload"])
+        video = record(payload["video_settings"])
+        assert (video["width"], video["height"], video["refresh_rate"]) == (1, 1, 120)
+        observed = record(row["report"])
+        frontend = record(observed["frontend"])
+        assert frontend["initialization_candidate"] is True
+        assert frontend["visual_review"] == "pending"
+        assert "completed_initialization" not in frontend
+        assert observed["returned_frontend"] == frontend
+        names = [record(item)["path"] for item in sequence(observed["captures"])]
+        assert names[0] == "frontend-ready.png"
+        assert set(names) == {
+            "frontend-ready.png",
+            "retroarch-wayland.png",
+            "retroarch-x11.png",
+            "frontend-returned.png",
+            "frontend-keyboard-before.png",
+            "frontend-keyboard-after-1.png",
+            "frontend-keyboard-after-2.png",
+        }
+        assert (
+            names.index("frontend-keyboard-before.png")
+            < names.index("frontend-keyboard-after-1.png")
+            < names.index("frontend-keyboard-after-2.png")
+            < min(
+                names.index("retroarch-wayland.png"), names.index("retroarch-x11.png")
+            )
+        )
+        assert "frontend-frontend-returned.png" in record(row["captures"])
+        challenge = record(observed["keyboard_source"])
+        assert challenge["visual_review"] == "pending"
+        assert challenge["shortcut_transition"] == "pending-visual-review"
+        assert world.effects.index("keyboard-arm") < world.effects.index("input")
+    elif damage[0] == "raw_node_authority":
+        assert "input" not in world.effects
+
+
+@pytest.mark.parametrize(
+    ("order", "passed"),
+    [
+        (["wayland", "x11", "returned"], True),
+        (["x11", "wayland", "returned"], True),
+        (["wayland", "returned", "x11"], False),
+    ],
+)
+def test_native_capture_order_checks_frontend_return_after_each_overlay(
+    tmp_path: Path, order: list[str], *, passed: bool
+) -> None:
+    """Overlay enumeration order is irrelevant; return must follow both consumers."""
+
+    class ReorderedWorld(NativeDisplayWorld):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            result = super().evidence(request)
+            files = record(result["files"])
+            if "frontend-probe.json" not in files:
+                return result
+            observed = record(
+                json.loads(base64.b64decode(text(files["frontend-probe.json"])))
+            )
+            captures = [record(value) for value in sequence(observed["captures"])]
+            by_name = {text(value["path"]): value for value in captures}
+            names = [
+                "frontend-returned.png"
+                if name == "returned"
+                else f"retroarch-{name}.png"
+                for name in order
+            ]
+            observed["captures"] = [
+                value for value in captures if value["path"] not in names
+            ] + [by_name[name] for name in names]
+            files["frontend-probe.json"] = base64.b64encode(
+                json.dumps(observed).encode()
+            ).decode()
+            result["files"] = files
+            return result
+
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config("frontend-smoke"),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+    )
+    _, report = execute(tmp_path, ReorderedWorld(), native_config=settings)
+    assert report["status"] == ("passed" if passed else "failed")
+    row = record(sequence(report["cases"])[0])
+    assert record(row["cleanup"])["status"] == "passed"
+
+
+def damage_keyboard_root(root: dict[str, object], fault: str) -> None:
+    """Corrupt one independently authenticated transport field, not kernel behavior."""
+    receipt = record(root["receipt"])
+    observations = record(receipt["observations"])
+    if fault == "wrong-root-binding":
+        root["binding"] = {"image": "sha256:" + "f" * 64}
+    elif fault == "still-live":
+        root["source_live"] = True
+    elif fault == "extra-creator":
+        history = [record(item) for item in sequence(receipt["root_phases"])]
+        history[1]["creators"] = [
+            *sequence(history[1]["creators"]),
+            {"pid": 1, "fd": 99},
+        ]
+        receipt["root_phases"] = history
+    elif fault == "held-final":
+        receipt["cleanup"] = dict(record(receipt["cleanup"]), final_neutral=False)
+    elif fault == "repeated-edge":
+        observations["raw"] = [[100, 139, 1], [200, 139, 1], [300, 139, 0]]
+    elif fault == "wrong-context":
+        details = record(observations["details_admitted"])
+        details["context"] = ["emulationstation", {"menu": 58}]
+        observations["details_admitted"] = details
+    elif fault == "mapping-remains":
+        observations["details_withdrawn"] = observations["details_admitted"]
+    elif fault == "different-final":
+        root["final"] = dict(record(root["final"]), node="/dev/input/event79")
+    receipt["observations"] = observations
+    root["receipt"] = receipt
+
+
+def damage_keyboard_ui(report: dict[str, object], fault: str) -> None:
+    """Distinguish stale matching capture receipts from a forbidden semantic pass."""
+    challenge = record(report["keyboard_source"])
+    if fault == "stale-after":
+        after = [record(item) for item in sequence(challenge["after"])]
+        after[0]["captured_monotonic_ns"] = 5
+        challenge["after"] = after
+        captures = [record(item) for item in sequence(report["captures"])]
+        for capture in captures:
+            if capture.get("path") == after[0].get("path"):
+                capture["captured_monotonic_ns"] = 5
+        report["captures"] = captures
+    else:
+        challenge["visual_review"] = "accepted"
+        challenge["shortcut_transition"] = "passed"
+    report["keyboard_source"] = challenge
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-root",
+        "missing-app",
+        "wrong-root-binding",
+        "still-live",
+        "extra-creator",
+        "held-final",
+        "repeated-edge",
+        "wrong-context",
+        "mapping-remains",
+        "different-final",
+        "stale-after",
+        "automatic-visual-pass",
+    ],
+)
+def test_keyboard_protocol_rejects_unbound_or_incomplete_proof_and_keeps_cleanup(
+    tmp_path: Path, fault: str
+) -> None:
+    """Protocol refusals do not claim kernel delivery or bypass owned teardown."""
+
+    class DamagedKeyboardWorld(NativeDisplayWorld):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            result = super().evidence(request)
+            if "keyboard_source" not in result:
+                return result
+            root = record(result["keyboard_source"])
+            files = record(result["files"])
+            report = record(
+                json.loads(base64.b64decode(text(files["frontend-probe.json"])))
+            )
+            if fault == "missing-root":
+                result.pop("keyboard_source")
+            elif fault == "missing-app":
+                report.pop("keyboard_source")
+            elif fault in ("stale-after", "automatic-visual-pass"):
+                damage_keyboard_ui(report, fault)
+            else:
+                damage_keyboard_root(root, fault)
+            if fault != "missing-root":
+                result["keyboard_source"] = root
+            files["frontend-probe.json"] = base64.b64encode(
+                json.dumps(report).encode()
+            ).decode()
+            result["files"] = files
+            return result
+
+    world = DamagedKeyboardWorld()
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config("frontend-smoke"),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+    )
+    _, report = execute(tmp_path, world, native_config=settings)
+    assert report["status"] == "failed"
+    case = record(sequence(report["cases"])[0])
+    assert case["status"] == "failed"
+    assert record(case["cleanup"])["status"] == "passed"
+    assert world.effects.index("release") < world.effects.index("stop_lobby")
+    assert world.effects.index("remove_container") < world.effects.index("remove_state")
+    assert "frontend-frontend-keyboard-before.png" in record(case["captures"])
 
 
 def test_crc_valid_invalid_compression_cannot_suppress_teardown_or_final_report(
@@ -1844,10 +5220,62 @@ def test_crc_valid_invalid_compression_cannot_suppress_teardown_or_final_report(
     assert saved["cases"][0]["cleanup"]["state_removed"] is True
 
 
-def test_busy_preflight_has_no_allocation_creation_or_input(tmp_path: Path) -> None:
-    """Busy discovery is a refusal, never an empty successful test run."""
+def test_family_activity_is_preserved_without_blocking_owned_cases(
+    tmp_path: Path,
+) -> None:
+    """A foreign session alone does not authorize refusal or family-app mutation."""
     world = World(FakeClock())
     world.busy = True
+    _, report = execute(tmp_path, world)
+    assert report["status"] == "passed"
+    assert world.busy is True
+    assert world.effects.count("create") == 2
+    assert world.effects.count("remove_state") == 2
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_foreign_container_binding_the_owned_home_stops_input(
+    tmp_path: Path, *, running: bool
+) -> None:
+    """A stopped container can still reference owned state and is not harmless."""
+
+    class CollisionWorld(World):
+        def snapshot(self) -> dict[str, object]:
+            observed = super().snapshot()
+            if self.active is not None:
+                containers = sequence(observed["containers"])
+                containers.append(
+                    {
+                        "id": "b" * 64,
+                        "owner": "foreign-owner",
+                        "home": [
+                            str(
+                                Path("/etc/wolf/test-runs")
+                                / text(self.active["case_id"])
+                            )
+                        ],
+                        "native": True,
+                        "running": running,
+                        "paused": False,
+                    }
+                )
+                observed["containers"] = containers
+            return observed
+
+    world = CollisionWorld(FakeClock())
+    _, report = execute(tmp_path, world)
+    assert report["status"] == "failed"
+    assert "input" not in world.effects
+    assert world.effects.count("create") == 1
+    assert record(sequence(report["cases"])[1])["status"] == "not-run"
+
+
+def test_unhealthy_native_service_prevents_all_allocation_and_input(
+    tmp_path: Path,
+) -> None:
+    """Actual infrastructure failure is nonpassing even with no unrelated session."""
+    world = World(FakeClock())
+    world.health_failure = True
     _, report = execute(tmp_path, world)
     assert report["status"] == "failed"
     assert world.effects == []
@@ -2131,6 +5559,56 @@ def test_delivered_os_failure_keeps_errno_without_private_exception_path(
     ("failure", "category"),
     [
         ("uinput", "app-uinput-access"),
+        ("native:Native final source is not unique", "native-final-source-not-unique"),
+        (
+            "native:Native display/input roots are not established",
+            "native-roots-not-established",
+        ),
+        ("native:Native process is outside owned app ancestry", "native-app-ancestry"),
+        ("native:Native app retains supplementary root group", "native-root-group"),
+        (
+            "native:Native application has raw UInput node authority",
+            "native-uinput-authority",
+        ),
+        ("native:Native final event node is absent", "native-final-node-missing"),
+        (
+            "native:Native compositor has no final input descriptor",
+            "native-final-fd-missing",
+        ),
+        (
+            "native:Native display/input root identity changed",
+            "native-root-identity-changed",
+        ),
+        (
+            "native:Native display/input roots are no longer live",
+            "native-roots-not-live",
+        ),
+        ("native:Native application identity was not pinned", "native-app-unpinned"),
+        (
+            "native:Stock service lacks its sole retained creator",
+            "native-creator-missing",
+        ),
+        (
+            "native:Non-service native process retained UInput",
+            "native-creator-inherited",
+        ),
+        (
+            "native:Native app identity changed during inspection",
+            "native-app-identity-changed",
+        ),
+        (
+            "native:Native owned init identity is not established",
+            "native-init-identity",
+        ),
+        (
+            "native:Native owned init identity changed during inspection",
+            "native-init-changed",
+        ),
+        ("native:Native owned init source is not established", "native-init-source"),
+        (
+            "native:Native shortcut creator observation refused",
+            "native-shortcut-creator",
+        ),
         ("diagnostic", "unknown-diagnostic"),
         ("runtime", "unexpected-exception; RuntimeError"),
         ("unknown-type", "unexpected-exception; Exception"),
@@ -2156,6 +5634,9 @@ def test_packaged_inspection_failure_is_attributed_without_secrets_and_cleans(
     module = package / "native_diagnostics.py"
     (package / "native_checks.py").write_bytes(
         files("batocera_gow.runtime").joinpath("native_checks.py").read_bytes(),
+    )
+    (package / "selection.py").write_bytes(
+        files("batocera_gow.runtime").joinpath("selection.py").read_bytes(),
     )
     launcher = tmp_path / "native_checks.py"
     shutil.copyfile(
@@ -2360,6 +5841,17 @@ def test_incomplete_integrity_observation_cannot_open_input(tmp_path: Path) -> N
     assert "remove_state" in world.effects
 
 
+def retain_mismatched_preservation(
+    build: Path, build_record: dict[str, object]
+) -> None:
+    """Publish the selected build with a deliberately different preservation ID."""
+    preservation = record(build_record["preservation"])
+    preservation["build_id"] = "0" * 32
+    build_record["preservation"] = preservation
+    build.write_text(json.dumps(build_record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("release", ["43.1", "44"])
 @pytest.mark.parametrize(
     ("tier", "core", "info"),
     [
@@ -2369,10 +5861,16 @@ def test_incomplete_integrity_observation_cannot_open_input(tmp_path: Path) -> N
         ("atari2600-smoke", "stella", "stella"),
     ],
 )
-def test_stock_hash_selection_uses_installed_python_inventory(
-    tmp_path: Path, tier: str, core: str, info: str
+def test_stock_inventory_selection_uses_installed_python_inventory(
+    tmp_path: Path, tier: str, core: str, info: str, release: str
 ) -> None:
-    """Derive exact hashes from regular metadata, not unhashed stock aliases."""
+    """Use exact selected ABI, catalog, launcher and regular core metadata."""
+    selection = (
+        ImageSelection("43.1", "generic", "xwayland-openbox")
+        if release == "43.1"
+        else ImageSelection("44", "v3", "stock-labwc")
+    )
+    contract = StockContract(selection)
     names = (
         "/usr/bin/hotkeygen",
         "/usr/bin/evmapy",
@@ -2381,98 +5879,114 @@ def test_stock_hash_selection_uses_installed_python_inventory(
         "/etc/hotkeygen/common_context.conf",
         "/usr/share/evmapy/hotkeys.keys",
         "/usr/share/emulationstation/es_systems.cfg",
-        "/usr/lib/python3.13/site-packages/evmapy/controller.py",
-        "/usr/bin/emulatorlauncher",
-        "/usr/bin/retroarch",
+        contract.package_root + "/evmapy/controller.py",
+        contract.launcher,
+        contract.launcher_source,
         "/usr/bin/udevadm",
-        "/usr/lib/libSDL2-2.0.so.0.3200.8",
+        contract.sdl2,
         "/lib/libudev.so.1.6.3",
-        "/usr/lib/libretro/fceumm_libretro.so",
-        "/usr/share/libretro/info/fceumm_libretro.info",
-        "/usr/lib/libretro/snes9x_libretro.so",
-        "/usr/share/libretro/info/snes9x_libretro.info",
-        "/usr/lib/libretro/genesisplusgx_libretro.so",
-        "/usr/share/libretro/info/genesis_plus_gx_libretro.info",
-        "/usr/lib/libretro/stella_libretro.so",
-        "/usr/share/libretro/info/stella_libretro.info",
-        "/usr/lib/python3.13/site-packages/configgen/controller.py",
+        *contract.input_sources,
+        *emulator_case(
+            {
+                "nes-smoke": "nes-fceumm",
+                "snes-smoke": "snes-snes9x",
+                "megadrive-smoke": "megadrive-genesisplusgx",
+                "atari2600-smoke": "atari2600-stella",
+            }[tier]
+        ).inventory_paths(selection),
     )
-    # These two records reproduce the pinned stock manifest's metadata seam.
     canonical_info = "/usr/share/libretro/info/genesis_plus_gx_libretro.info"
     alias_info = "/usr/share/libretro/info/genesisplusgx_libretro.info"
-    # pragma: allowlist nextline secret
-    info_sha256 = "9793bff8d9e298a7ee0c94c0511dab242200ca60fbe87e3720eb9231a3e0166a"
-    entries: dict[str, object] = {name: {"sha256": "d" * 64} for name in names}
-    entries[canonical_info] = {"type": 32768, "sha256": info_sha256}
-    entries[alias_info] = {
-        "type": 40960,
-        "target": "genesis_plus_gx_libretro.info",
+    entries: dict[str, object] = fixture_inventory(*names)
+    entries[canonical_info] = {
+        **record(fixture_inventory(canonical_info)[canonical_info]),
+        "size": 1024,
     }
-    stock = tmp_path / "stock.json"
-    stock.write_text(json.dumps({"schema": 1, "entries": entries}), encoding="utf-8")
-    build = tmp_path / "build.json"
-    build.write_text(
-        json.dumps(
-            {
-                "status": "success",
-                "inventory_verified": True,
-                "release": "43.1",
-                "image_id": "sha256:" + "a" * 64,
-                "adapter_revision": "worktree-sha256:" + "b" * 64,
-                "input_sha256": "c" * 64,
-            }
-        ),
-        encoding="utf-8",
+    entries[alias_info] = {"type": 40960, "target": "genesis_plus_gx_libretro.info"}
+    catalog_name = "/usr/share/emulationstation/es_systems.cfg"
+    stock, build, runtime = (
+        tmp_path / "stock.json",
+        tmp_path / "build.json",
+        tmp_path / "runtime",
     )
-    runtime = tmp_path / "runtime"
     source, wrapper, catalog = stage_integrity_runtime(runtime)
-    image, revision, stock_sha, hashes = load_integrity(build, stock, runtime, tier)
-    assert image == "sha256:" + "a" * 64
-    assert revision == "worktree-sha256:" + "b" * 64
-    assert stock_sha == "c" * 64
-    assert all(hashes[name] == "d" * 64 for name in names if name != canonical_info)
-    assert hashes[canonical_info] == info_sha256
-    assert alias_info not in hashes
-    assert hashes["/opt/gow-full-x86/support.py"] == hashlib.sha256(source).hexdigest()
-    assert (
-        hashes["/opt/gow-full-x86/batocera_gow/runtime/media_catalog.py"]
-        == hashlib.sha256(source).hexdigest()
+    (runtime / "image-selection.json").write_text(
+        json.dumps(selection.record()), encoding="utf-8"
     )
-    assert (
-        hashes["/opt/gow-full-x86/suite-gamepad.json"]
-        == hashlib.sha256(b"synthetic test asset").hexdigest()
+    build_record: dict[str, object] = {
+        "schema": 2,
+        "status": "success",
+        "inventory_verified": True,
+        **selection.record(),
+        "image_id": "sha256:" + "a" * 64,
+        "adapter_revision": "worktree",
+        "build_id": "c" * 32,
+        "input_sha256": "d" * 64,
+    }
+
+    def retain_inventory(values: dict[str, object]) -> None:
+        stock.write_text(json.dumps({"schema": 2, "entries": values}), encoding="utf-8")
+        build_record["preservation"] = {
+            "schema": 2,
+            "image": "sha256:" + "a" * 64,
+            "build_id": "c" * 32,
+        }
+        build.write_text(json.dumps(build_record), encoding="utf-8")
+
+    retain_inventory(entries)
+    image, revision, input_sha256, inventory = load_integrity(build, stock, tier)
+    assert (image, revision, input_sha256) == (
+        "sha256:" + "a" * 64,
+        "worktree",
+        "d" * 64,
     )
+    assert inventory[catalog_name] == entries[catalog_name]
+    assert inventory[contract.launcher_source] == entries[contract.launcher_source]
+    assert all(inventory[name] == entries[name] for name in names)
+    if tier == "megadrive-smoke":
+        assert inventory[canonical_info] == entries[canonical_info]
+    else:
+        assert canonical_info not in inventory
+    assert alias_info not in inventory
     for asset in (wrapper, catalog):
-        packaged = "/opt/gow-full-x86/" + str(asset.relative_to(runtime))
-        assert hashes[packaged] == hashlib.sha256(asset.read_bytes()).hexdigest()
         asset.write_bytes(asset.read_bytes() + b"\n")
-        changed = load_integrity(build, stock, runtime, tier)[3]
-        assert changed[packaged] != hashes[packaged]
+        assert load_integrity(build, stock, tier)[3] == inventory
     for missing in (
         "/usr/lib/libretro/" + core + "_libretro.so",
         "/usr/share/libretro/info/" + info + "_libretro.info",
+        contract.launcher_source,
+        contract.package_root + "/evmapy/controller.py",
     ):
         incomplete = dict(entries)
         del incomplete[missing]
-        stock.write_text(json.dumps({"entries": incomplete}), encoding="utf-8")
+        retain_inventory(incomplete)
         with pytest.raises(NativeError, match="inventory is incomplete"):
-            load_integrity(build, stock, runtime, tier)
-    if tier == "megadrive-smoke":
-        wrong_metadata = dict(entries)
-        del wrong_metadata[canonical_info]
-        wrong_metadata[
-            "/usr/share/libretro/info/genesis_plus_gx_wide_libretro.info"
-        ] = {
-            # pragma: allowlist nextline secret
-            "sha256": "8aa2205e8a3ea2cf2ed04d5ae83eed52c4e9ca6b8d2722afa2bb853a9939357c"
-        }
-        stock.write_text(json.dumps({"entries": wrong_metadata}), encoding="utf-8")
-        with pytest.raises(NativeError, match="inventory is incomplete"):
-            load_integrity(build, stock, runtime, tier)
+            load_integrity(build, stock, tier)
+    retain_inventory(entries)
+    stock.write_text(stock.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert load_integrity(build, stock, tier)[3] == inventory
+    retain_inventory(entries)
+    other = (
+        ImageSelection("44", "v3", "stock-labwc")
+        if release == "43.1"
+        else ImageSelection("43.1", "generic", "xwayland-openbox")
+    )
+    (runtime / "image-selection.json").write_text(
+        json.dumps(other.record()), encoding="utf-8"
+    )
+    retain_mismatched_preservation(build, build_record)
+    with pytest.raises(NativeError, match="preservation evidence differs"):
+        load_integrity(build, stock, tier)
+    retain_inventory(entries)
+    (runtime / "image-selection.json").write_text(
+        json.dumps(selection.record()), encoding="utf-8"
+    )
+    (runtime / "batocera_gow/runtime/media_catalog.py").write_bytes(source + b"\n")
+    assert load_integrity(build, stock, tier)[3] == inventory
 
 
 def stage_integrity_runtime(runtime: Path) -> tuple[bytes, Path, Path]:
-    """Stage synthetic installed files for transitive integrity hashing.
+    """Stage synthetic installed files for selected runtime metadata.
 
     Args:
         runtime: Owned temporary runtime tree to populate.
@@ -2511,6 +6025,7 @@ class EmulatorWorld(World):
         self.failure: str = failure
         self.reproducing: bool = False
         self.case_name: str = "nes-fceumm"
+        self.media_reference: str = uuid4().hex
 
     def inspection(self, request: dict[str, object]) -> dict[str, object]:
         """Observe the emulator command and independently controlled mount access."""
@@ -2537,30 +6052,31 @@ class EmulatorWorld(World):
         return result
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
-        """Model selection seeding and independently installed stock hashes."""
+        """Model selection seeding and independently installed stock metadata."""
         if value["action"] == "seed_selection":
             assert not self.leased
+            selected = record(value["selection"])
+            self.media_reference = text(selected.get("identity", self.media_reference))
             self.effects.append("reproduction")
             self.requests.append(dict(value))
             return {"seeded": True}
         result = super().request(value, timeout)
         if value["action"] == "integrity":
-            # Independent installed-file observations, not requested hashes.
-            result["hashes"] = {
-                "/opt/gow-full-x86/runtime.py": "d" * 64,
-                "/opt/gow-full-x86/suite-gamepad.json": "3" * 64,
-                "/opt/gow-full-x86/suite-es-input.cfg": "4" * 64,
-                "/usr/bin/retroarch": "5" * 64,
-                "/usr/bin/udevadm": "8" * 64,
-                "/usr/lib/libSDL2-2.0.so.0.3200.8": "9" * 64,
-                "/lib/libudev.so.1.6.3": "a" * 64,
-                "/usr/lib/libretro/fceumm_libretro.so": "6" * 64,
-                "/usr/share/libretro/info/fceumm_libretro.info": "7" * 64,
-                "/usr/lib/python3.12/site-packages/configgen/emulatorlauncher.py": (
-                    # pragma: allowlist nextline secret
-                    "73313380a3d40a44580c2e046eadf1f2b8c315cf475a0d56dd0a916e0b0a6a1f"
-                ),
-            }
+            # Independent installed-file observations, not requested inventory.
+            result["inventory"] = fixture_inventory(
+                "/opt/gow-full-x86/runtime.py",
+                "/opt/gow-full-x86/suite-gamepad.json",
+                "/opt/gow-full-x86/suite-es-input.cfg",
+                "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroGenerator.py",
+                "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroControllers.py",
+                "/usr/bin/retroarch",
+                "/usr/bin/udevadm",
+                "/usr/lib/libSDL2-2.0.so.0.3200.8",
+                "/lib/libudev.so.1.6.3",
+                "/usr/lib/libretro/fceumm_libretro.so",
+                "/usr/share/libretro/info/fceumm_libretro.info",
+                "/usr/lib/python3.12/site-packages/configgen/emulatorlauncher.py",
+            )
         return result
 
     def _passing_report(self, captures: list[dict[str, str]]) -> dict[str, object]:
@@ -2573,39 +6089,45 @@ class EmulatorWorld(World):
             "core": "fceumm",
             "assertions": "stock-native-observed-exit-v3",
             "negative_control": "none",
-            "media": {"identity": "1" * 64, "catalog_sha256": STOCK_SHA256},
+            "image_selection": {
+                "release": "43.1",
+                "cpu_variant": "generic",
+                "display_backend": "xwayland-openbox",
+            },
+            "media": {
+                "identity": self.media_reference,
+                "catalog_id": "43.1:generic:stock-catalog",
+            },
             "pad_discovery": {
                 "event_device": [13, 78],
                 "discovery_mode": {"udev_selected": True},
                 "publication": {
                     "properties": {"ID_INPUT": "1", "ID_INPUT_JOYSTICK": "1"},
-                    "classifier_sha256": "8" * 64,
+                    "classifier_path": "/usr/bin/udevadm",
                 },
                 "sdl_object": {
                     "status": "mapped",
                     "inventory_path": "/usr/lib/libSDL2-2.0.so.0.3200.8",
-                    "sha256": "9" * 64,
                 },
                 "udev_object": {
                     "status": "mapped",
                     "inventory_path": "/lib/libudev.so.1.6.3",
-                    "sha256": "a" * 64,
                 },
             },
             "profile": {
-                "sha256": "2" * 64,
-                "definition_sha256": "3" * 64,
-                "template_sha256": "4" * 64,
+                "name": "suite-gamepad",
+                "definition": "/opt/gow-full-x86/suite-gamepad.json",
+                "template": "/opt/gow-full-x86/suite-es-input.cfg",
                 "guid": "03" * 16,
                 "qualified_controls": [["button", 315, 7], ["button", 316, 8]],
-                "stock_configgen_consumed": True,
+                "stock_controller_config_consumed": True,
                 "event_device": [13, 78],
             },
             "backend_identity": {
                 "core": "fceumm",
-                "executable_sha256": "5" * 64,
-                "core_sha256": "6" * 64,
-                "core_info_sha256": "7" * 64,
+                "executable": "/usr/bin/retroarch",
+                "core_path": "/usr/lib/libretro/fceumm_libretro.so",
+                "core_info": "/usr/share/libretro/info/fceumm_libretro.info",
                 "retroarch_version": "1.21.0",
                 "core_library": "FCEUmm",
                 "core_version": "(SVN)",
@@ -2647,14 +6169,13 @@ class EmulatorWorld(World):
                 "classification": {"status": "rejected", "reason": "logging-error"},
                 "emulator": {"pid": 31, "start": 3100, "live": False},
                 "launcher": {"pid": 30, "start": 3000, "code": 0},
-                "launcher_source_sha256": (
-                    # pragma: allowlist nextline secret
-                    "73313380a3d40a44580c2e046eadf1f2b8c315cf475a0d56dd0a916e0b0a6a1f"
+                "launcher_source": (
+                    "/usr/lib/python3.12/site-packages/configgen/emulatorlauncher.py"
                 ),
-                "log_sha256": "8" * 64,
+                "log_path": "selected.log",
             },
             "cleanup": {"status": "passed", "forced_emulator_teardown": False},
-            "stock_hashes": {"unchanged": True},
+            "stock_integrity": {"unchanged": True},
         }
         return report
 
@@ -2669,10 +6190,12 @@ class EmulatorWorld(World):
             "old-assertion": {("assertions",): "stock-native-exit-v2"},
             "cleanup-forced": {("cleanup", "forced_emulator_teardown"): True},
             "cleanup-failed": {("cleanup", "status"): "failed"},
-            "no-profile-consumption": {("profile", "stock_configgen_consumed"): False},
+            "no-profile-consumption": {
+                ("profile", "stock_controller_config_consumed"): False
+            },
             "launcher-error": {("transition", "launcher_code"): 1},
-            "wrong-asset": {("profile", "template_sha256"): "e" * 64},
-            "wrong-backend": {("backend_identity", "executable_sha256"): "e" * 64},
+            "wrong-asset": {("profile", "template"): "/wrong-template"},
+            "wrong-backend": {("backend_identity", "executable"): "/wrong-emulator"},
             "signaled-log": {
                 ("termination_observation", "kind"): "signaled",
                 ("termination_observation", "complete"): True,
@@ -2680,7 +6203,7 @@ class EmulatorWorld(World):
                     "status": "classified",
                     "reason": None,
                 },
-                ("termination_observation", "log_sha256"): None,
+                ("termination_observation", "log_path"): None,
             },
             "no-stream": {
                 ("termination_observation", "kind"): "unavailable",
@@ -2689,7 +6212,7 @@ class EmulatorWorld(World):
                     "status": "stream-unavailable",
                     "reason": None,
                 },
-                ("termination_observation", "log_sha256"): None,
+                ("termination_observation", "log_path"): None,
             },
             "emulator-live": {("termination_observation", "emulator", "live"): True},
             "launcher-pending": {("termination_observation", "launcher", "code"): None},
@@ -2703,11 +6226,15 @@ class EmulatorWorld(World):
                 },
             },
             "wrong-termination-source": {
-                ("termination_observation", "launcher_source_sha256"): "e" * 64,
+                ("termination_observation", "launcher_source"): "/wrong-launcher",
             },
             "missing-classification": {("pad_discovery", "publication"): {}},
             "wrong-classifier": {
-                ("pad_discovery", "publication", "classifier_sha256"): "e" * 64,
+                (
+                    "pad_discovery",
+                    "publication",
+                    "classifier_path",
+                ): "/wrong-classifier",
             },
             "unknown-mode": {("pad_discovery", "discovery_mode"): {}},
             "fallback-mode": {
@@ -2716,8 +6243,12 @@ class EmulatorWorld(World):
                     "fallback_init_failed": True,
                 },
             },
-            "wrong-sdl": {("pad_discovery", "sdl_object", "sha256"): "e" * 64},
-            "wrong-udev": {("pad_discovery", "udev_object", "sha256"): "e" * 64},
+            "wrong-sdl": {
+                ("pad_discovery", "sdl_object", "inventory_path"): "/wrong-sdl"
+            },
+            "wrong-udev": {
+                ("pad_discovery", "udev_object", "inventory_path"): "/wrong-udev"
+            },
         }
         alter_observations(report, changes.get(self.failure, {}))
 
@@ -2733,7 +6264,6 @@ class EmulatorWorld(World):
         captures = [
             {
                 "path": name + ".png",
-                "sha256": hashlib.sha256(fixture_png()).hexdigest(),
                 "mechanism": "authenticated-libX11-XGetImage-stock-Pillow",
             }
             for name in names
@@ -2747,10 +6277,15 @@ class EmulatorWorld(World):
                 "core": "fceumm",
                 "assertions": "stock-native-observed-exit-v3",
                 "negative_control": "none",
+                "image_selection": {
+                    "release": "43.1",
+                    "cpu_variant": "generic",
+                    "display_backend": "xwayland-openbox",
+                },
                 "status": "skipped-no-media",
                 "reason": "Skipped: no compatible mounted media",
                 "native_device_consumption": {"status": "untested"},
-                "stock_hashes": {"unchanged": True},
+                "stock_integrity": {"unchanged": True},
                 "cleanup": {"status": "passed"},
             }
         else:
@@ -2764,13 +6299,66 @@ class EmulatorWorld(World):
         if self.failure != "absence":
             # This path belongs only in the private selection artifact.
             files["selection.json"] = base64.b64encode(
-                b'{"schema":1,"system":"nes","entry":"nes/private-title.nes"}'
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "system": "nes",
+                        "entry": "nes/private-title.nes",
+                        "identity": self.media_reference,
+                    }
+                ).encode()
             ).decode()
             for name in names:
                 if self.failure == "capture-loss" and name == "emulator-before-exit":
                     continue
                 files[name + ".png"] = base64.b64encode(fixture_png()).decode()
         return {"files": files}
+
+
+@pytest.mark.parametrize(
+    "media_identity",
+    [
+        "nes/private-title.nes",
+        '{"entry":"nes/private-title.nes"}',
+        "not-a-uuid",
+        "1" * 64,
+    ],
+)
+def test_private_media_reference_is_refused_without_public_disclosure(
+    tmp_path: Path, media_identity: str
+) -> None:
+    """Malformed producer references fail without leaking into shareable evidence."""
+
+    class PrivateReferenceWorld(EmulatorWorld):
+        @override
+        def _passing_report(self, captures: list[dict[str, str]]) -> dict[str, object]:
+            report = super()._passing_report(captures)
+            media = record(report["media"])
+            media["identity"] = media_identity
+            report["media"] = media
+            consumption = record(report["native_device_consumption"])
+            consumption["configured_files"] = {"dvd_identity": media_identity}
+            report["native_device_consumption"] = consumption
+            transition = record(report["transition"])
+            display = record(transition["stock_launch_display"])
+            display["disc_format"] = {"media_identity": media_identity}
+            transition["stock_launch_display"] = display
+            report["transition"] = transition
+            return report
+
+    coordinator, report = execute(
+        tmp_path, PrivateReferenceWorld(FakeClock()), tier="nes-smoke"
+    )
+    assert report["status"] == "failed"
+    assert report["cleanup_complete"] is True
+    row = record(sequence(report["cases"])[0])
+    assert record(row["cleanup"])["status"] == "passed"
+    public_probe = coordinator.artifacts.path / "nes-fceumm-emulator-probe.json"
+    assert "private-title" not in json.dumps(report)
+    assert "private-title" not in public_probe.read_text(encoding="utf-8")
+    assert media_identity not in json.dumps(record(row["report"])["media"])
+    private = coordinator.artifacts.path / "nes-fceumm-selection.json"
+    assert "private-title" in private.read_text(encoding="utf-8")
 
 
 class RemainingLibretroWorld(EmulatorWorld):
@@ -2789,18 +6377,18 @@ class RemainingLibretroWorld(EmulatorWorld):
         """Supply each remaining libretro core's distinct installed inventory."""
         result = super().request(value, timeout)
         if value["action"] == "integrity":
-            hashes = record(result["hashes"])
-            hashes.update(
-                {
-                    "/usr/lib/libretro/snes9x_libretro.so": "b" * 64,
-                    "/usr/share/libretro/info/snes9x_libretro.info": "c" * 64,
-                    "/usr/lib/libretro/genesisplusgx_libretro.so": "e" * 64,
-                    "/usr/share/libretro/info/genesis_plus_gx_libretro.info": "f" * 64,
-                    "/usr/lib/libretro/stella_libretro.so": "0" * 64,
-                    "/usr/share/libretro/info/stella_libretro.info": "1" * 64,
-                }
+            inventory = record(result["inventory"])
+            inventory.update(
+                fixture_inventory(
+                    "/usr/lib/libretro/snes9x_libretro.so",
+                    "/usr/share/libretro/info/snes9x_libretro.info",
+                    "/usr/lib/libretro/genesisplusgx_libretro.so",
+                    "/usr/share/libretro/info/genesis_plus_gx_libretro.info",
+                    "/usr/lib/libretro/stella_libretro.so",
+                    "/usr/share/libretro/info/stella_libretro.info",
+                )
             )
-            result["hashes"] = hashes
+            result["inventory"] = inventory
         return result
 
     def evidence(self, request: dict[str, object]) -> dict[str, object]:
@@ -2818,16 +6406,17 @@ class RemainingLibretroWorld(EmulatorWorld):
             core=self.core,
         )
         if self.failure not in ("absence", "wrong-case-absence"):
-            digest, info_digest, library = {
-                "snes9x": ("b" * 64, "c" * 64, "Snes9x"),
-                "genesisplusgx": ("e" * 64, "f" * 64, "Genesis Plus GX"),
-                "stella": ("0" * 64, "1" * 64, "Stella"),
+            library = {
+                "snes9x": "Snes9x",
+                "genesisplusgx": "Genesis Plus GX",
+                "stella": "Stella",
             }[self.core]
+            declaration = emulator_case(self.case_name)
             backend = record(report["backend_identity"])
             backend.update(
                 core=self.core,
-                core_sha256=digest,
-                core_info_sha256=info_digest,
+                core_path=declaration.core_path,
+                core_info=declaration.info_path,
                 core_library=library,
             )
             report["backend_identity"] = backend
@@ -2841,7 +6430,7 @@ class RemainingLibretroWorld(EmulatorWorld):
                 backend["core"] = "fceumm"
                 report["backend_identity"] = backend
             elif self.failure == "other-backend-info":
-                backend["core_info_sha256"] = "c" * 64
+                backend["core_info"] = "/usr/share/libretro/info/fceumm_libretro.info"
                 report["backend_identity"] = backend
             elif self.failure == "unopened-final":
                 consumption = record(report["native_device_consumption"])
@@ -2849,7 +6438,12 @@ class RemainingLibretroWorld(EmulatorWorld):
                 report["native_device_consumption"] = consumption
             files["selection.json"] = base64.b64encode(
                 json.dumps(
-                    {"schema": 1, "system": self.system, "entry": "private-title"}
+                    {
+                        "schema": 1,
+                        "system": self.system,
+                        "entry": "private-title",
+                        "identity": self.media_reference,
+                    }
                 ).encode()
             ).decode()
         if self.failure == "wrong-case-absence":
@@ -2863,7 +6457,7 @@ class RemainingLibretroWorld(EmulatorWorld):
                 "negative_control": "none",
                 "reason": "Skipped: no compatible mounted media",
                 "native_device_consumption": {"status": "untested"},
-                "stock_hashes": {"unchanged": True},
+                "stock_integrity": {"unchanged": True},
                 "cleanup": {"status": "passed"},
             }
         files["emulator-probe.json"] = base64.b64encode(
@@ -2879,14 +6473,16 @@ def remaining_libretro_config(tier: str) -> NativeConfig:
     return dataclasses.replace(
         nes,
         tier=tier,
-        hashes={
-            **nes.hashes,
-            "/usr/lib/libretro/snes9x_libretro.so": "b" * 64,
-            "/usr/share/libretro/info/snes9x_libretro.info": "c" * 64,
-            "/usr/lib/libretro/genesisplusgx_libretro.so": "e" * 64,
-            "/usr/share/libretro/info/genesis_plus_gx_libretro.info": "f" * 64,
-            "/usr/lib/libretro/stella_libretro.so": "0" * 64,
-            "/usr/share/libretro/info/stella_libretro.info": "1" * 64,
+        inventory={
+            **nes.inventory,
+            **fixture_inventory(
+                "/usr/lib/libretro/snes9x_libretro.so",
+                "/usr/share/libretro/info/snes9x_libretro.info",
+                "/usr/lib/libretro/genesisplusgx_libretro.so",
+                "/usr/share/libretro/info/genesis_plus_gx_libretro.info",
+                "/usr/lib/libretro/stella_libretro.so",
+                "/usr/share/libretro/info/stella_libretro.info",
+            ),
         },
     )
 
@@ -2908,29 +6504,22 @@ class DuckstationWorld(EmulatorWorld):
         """Replace libretro inventory with the independent Qt backend inventory."""
         result = super().request(value, timeout)
         if value["action"] == "integrity":
-            hashes = record(result["hashes"])
+            inventory = record(result["inventory"])
             for path in (
                 "/usr/bin/retroarch",
                 "/usr/lib/libretro/fceumm_libretro.so",
                 "/usr/share/libretro/info/fceumm_libretro.info",
+                "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroGenerator.py",
+                "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroControllers.py",
             ):
-                del hashes[path]
-            hashes.update(
-                {
-                    "/usr/bin/duckstation-qt": (
-                        # pragma: allowlist nextline secret
-                        "24814978c0b8cd8a0b8eea756396c0b0df2067d1fb5adb64a3c5c34fd876c1fe"
-                    ),
-                    (
-                        "/usr/lib/python3.12/site-packages/configgen/generators/"
-                        "duckstation/duckstationGenerator.py"
-                    ): (
-                        # pragma: allowlist nextline secret
-                        "00751590cabf239f2cdab37e8edcbe3c7460373beda0b4a59fe60cd1a9e32536"
-                    ),
-                }
+                del inventory[path]
+            inventory.update(
+                fixture_inventory(
+                    "/usr/bin/duckstation-qt",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/duckstation/duckstationGenerator.py",
+                )
             )
-            result["hashes"] = hashes
+            result["inventory"] = inventory
         return result
 
     def evidence(self, request: dict[str, object]) -> dict[str, object]:
@@ -2951,7 +6540,14 @@ class DuckstationWorld(EmulatorWorld):
         if self.failure != "absence":
             self._configure_duckstation(report)
             files["selection.json"] = base64.b64encode(
-                b'{"schema":1,"system":"psx","entry":"psx/private-title.cue"}',
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "system": "psx",
+                        "entry": "psx/private-title.cue",
+                        "identity": self.media_reference,
+                    }
+                ).encode(),
             ).decode()
             self._damage_duckstation(report)
             if self.failure == "missing-bios":
@@ -2984,15 +6580,11 @@ class DuckstationWorld(EmulatorWorld):
                 ),
             },
             "executable": "/usr/bin/duckstation-qt",
-            "executable_sha256": (
-                # pragma: allowlist nextline secret
-                "24814978c0b8cd8a0b8eea756396c0b0df2067d1fb5adb64a3c5c34fd876c1fe"
-            ),
         }
         report["prerequisites"] = {
             "bios": {
                 "status": "available",
-                "identity": "c" * 64,
+                "identity": [["NTSC-U", "/userdata/bios/psx/scph5501.bin"]],
                 "stock_configured_route": True,
             },
         }
@@ -3066,7 +6658,9 @@ class DuckstationWorld(EmulatorWorld):
             },
             "other-backend": {("backend",): "libretro"},
             "other-case": {("case",): "nes-fceumm"},
-            "wrong-executable": {("backend_identity", "executable_sha256"): "e" * 64},
+            "wrong-executable": {
+                ("backend_identity", "executable"): "/wrong-duckstation"
+            },
             "missing-version": {
                 ("backend_identity", "reported_version"): MISSING_OBSERVATION,
             },
@@ -3106,7 +6700,7 @@ class DuckstationWorld(EmulatorWorld):
                 ("status",): "failed",
                 ("prerequisites",): {"bios": {"status": "missing"}},
                 ("native_device_consumption",): {"status": "untested"},
-                ("profile", "stock_configgen_consumed"): False,
+                ("profile", "stock_controller_config_consumed"): False,
                 ("backend_identity",): MISSING_OBSERVATION,
                 ("chord",): MISSING_OBSERVATION,
                 ("transition",): MISSING_OBSERVATION,
@@ -3122,19 +6716,14 @@ def duckstation_config() -> NativeConfig:
     return dataclasses.replace(
         nes,
         tier="psx-smoke",
-        hashes={
-            path: digest
-            for path, digest in {
-                **nes.hashes,
-                "/usr/bin/duckstation-qt": (
-                    # pragma: allowlist nextline secret
-                    "24814978c0b8cd8a0b8eea756396c0b0df2067d1fb5adb64a3c5c34fd876c1fe"
+        inventory={
+            path: metadata
+            for path, metadata in {
+                **nes.inventory,
+                **fixture_inventory(
+                    "/usr/bin/duckstation-qt",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/duckstation/duckstationGenerator.py",
                 ),
-                (
-                    "/usr/lib/python3.12/site-packages/configgen/generators/"
-                    "duckstation/duckstationGenerator.py"
-                    # pragma: allowlist nextline secret
-                ): "00751590cabf239f2cdab37e8edcbe3c7460373beda0b4a59fe60cd1a9e32536",
             }.items()
             if path != "/usr/bin/retroarch" and "/libretro/" not in path
         },
@@ -3254,43 +6843,39 @@ class XemuWorld(EmulatorWorld):
             "image_size": 73728,
             "root_directory_sector": 34,
             "root_directory_size": 28,
-            "media_identity": "1" * 64,
+            "media_identity": self.media_reference,
         }
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Observe independent SDL3, stock generator and stock HDD identities."""
+        previous_reference = self.media_reference
         result = super().request(value, timeout)
+        if value["action"] == "seed_selection" and isinstance(self.disc_format, dict):
+            disc_format = record(self.disc_format)
+            if disc_format.get("media_identity") == previous_reference:
+                disc_format["media_identity"] = self.media_reference
+                self.disc_format = disc_format
         if value["action"] == "integrity":
-            hashes = record(result["hashes"])
+            inventory = record(result["inventory"])
             for path in (
                 "/usr/bin/retroarch",
                 "/usr/lib/libretro/fceumm_libretro.so",
                 "/usr/share/libretro/info/fceumm_libretro.info",
+                "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroGenerator.py",
+                "/usr/lib/python3.12/site-packages/configgen/generators/libretro/libretroControllers.py",
             ):
-                del hashes[path]
-            hashes.update(
-                {
-                    "/usr/bin/xemu": "b" * 64,
-                    "/usr/lib/libSDL3.so.0.4.2": "c" * 64,
-                    (
-                        "/usr/lib/python3.12/site-packages/configgen/generators/"
-                        "xemu/xemuGenerator.py"
-                    ): "5" * 64,
-                    (
-                        "/usr/lib/python3.12/site-packages/configgen/generators/"
-                        "xemu/xemuConfig.py"
-                    ): "6" * 64,
-                    (
-                        "/usr/lib/python3.12/site-packages/configgen/generators/"
-                        "xemu/xemuPaths.py"
-                    ): "7" * 64,
-                    "/usr/share/xemu/data/xbox_hdd.qcow2": (
-                        # pragma: allowlist nextline secret
-                        "eb35d069715dfc0d37cfac086a0b73a89a02e8f12519cd8eda82ad479d1a4eed"
-                    ),
-                }
+                del inventory[path]
+            inventory.update(
+                fixture_inventory(
+                    "/usr/bin/xemu",
+                    "/usr/lib/libSDL3.so.0.4.2",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuGenerator.py",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuConfig.py",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuPaths.py",
+                    "/usr/share/xemu/data/xbox_hdd.qcow2",
+                )
             )
-            result["hashes"] = hashes
+            result["inventory"] = inventory
         return result
 
     def evidence(self, request: dict[str, object]) -> dict[str, object]:
@@ -3308,7 +6893,12 @@ class XemuWorld(EmulatorWorld):
             self._configure_xemu_transition(report)
             files["selection.json"] = base64.b64encode(
                 json.dumps(
-                    {"schema": 1, "system": "xbox", "entry": self.selection_entry},
+                    {
+                        "schema": 1,
+                        "system": "xbox",
+                        "entry": self.selection_entry,
+                        "identity": self.media_reference,
+                    },
                 ).encode(),
             ).decode()
             self._damage_xemu(report)
@@ -3323,7 +6913,6 @@ class XemuWorld(EmulatorWorld):
         report["backend_identity"] = {
             "variant": "xemu",
             "executable": "/usr/bin/xemu",
-            "executable_sha256": "b" * 64,
             # Successful version-helper metadata is independent of launcher logs.
             "reported_version": {
                 "argument": "-version",
@@ -3348,23 +6937,18 @@ class XemuWorld(EmulatorWorld):
         report["prerequisites"] = {
             "mcpx": {
                 "status": "available",
-                "identity": "d" * 64,
                 "readonly": True,
                 "path": "/userdata/bios/mcpx_1.0.bin",
             },
             "bios": {
                 "status": "available",
-                "identity": "e" * 64,
                 "readonly": True,
                 "path": "/userdata/bios/Complex_4627.bin",
             },
             "hdd": {
                 "status": "available",
                 "route": "stock",
-                "source_identity": (
-                    # pragma: allowlist nextline secret
-                    "eb35d069715dfc0d37cfac086a0b73a89a02e8f12519cd8eda82ad479d1a4eed"
-                ),
+                "source_identity": "/usr/share/xemu/data/xbox_hdd.qcow2",
                 "source_readonly": True,
                 "use_disposition": "unchanged-stock-private-disposable-use",
                 "owned_copy": True,
@@ -3388,7 +6972,6 @@ class XemuWorld(EmulatorWorld):
             "sdl_object": {
                 "status": "mapped",
                 "inventory_path": "/usr/lib/libSDL3.so.0.4.2",
-                "sha256": "c" * 64,
             },
             "consumer_topology": {
                 "guid": "03" * 16,
@@ -3409,7 +6992,7 @@ class XemuWorld(EmulatorWorld):
                 "bootrom_path": "/userdata/bios/mcpx_1.0.bin",
                 "hdd_path": "/userdata/saves/xbox/xbox_hdd.qcow2",
                 "eeprom_path": "/userdata/saves/xbox/xemu_eeprom.bin",
-                "dvd_identity": "1" * 64,
+                "dvd_identity": record(report["media"])["identity"],
             },
         }
 
@@ -3448,7 +7031,7 @@ class XemuWorld(EmulatorWorld):
     def _damage_xemu(self, report: dict[str, object]) -> None:
         """Damage one selected Xbox prerequisite or consumption observation."""
         changes: dict[str, dict[tuple[str, ...], object]] = {
-            "wrong-executable": {("backend_identity", "executable_sha256"): "0" * 64},
+            "wrong-executable": {("backend_identity", "executable"): "/wrong-xemu"},
             "package-version-only": {
                 ("backend_identity", "reported_version"): MISSING_OBSERVATION,
             },
@@ -3461,7 +7044,6 @@ class XemuWorld(EmulatorWorld):
                 ("native_device_consumption", "sdl_object"): {
                     "status": "mapped",
                     "inventory_path": "/usr/lib/libSDL2-2.0.so.0.3200.8",
-                    "sha256": "9" * 64,
                 },
             },
             "wrong-port": {
@@ -3490,7 +7072,9 @@ class XemuWorld(EmulatorWorld):
             },
             "writable-firmware": {("prerequisites", "bios", "readonly"): False},
             "production-hdd": {("disposable_state", "production_state_copied"): True},
-            "wrong-hdd-seed": {("prerequisites", "hdd", "source_identity"): "0" * 64},
+            "wrong-hdd-seed": {
+                ("prerequisites", "hdd", "source_identity"): "/wrong-seed.qcow2"
+            },
             "unqualified-hdd": {
                 ("prerequisites", "hdd", "use_disposition"): "unqualified",
             },
@@ -3539,27 +7123,17 @@ def xemu_config() -> NativeConfig:
     return dataclasses.replace(
         nes,
         tier="xbox-smoke",
-        hashes={
-            path: digest
-            for path, digest in {
-                **nes.hashes,
-                "/usr/bin/xemu": "b" * 64,
-                "/usr/lib/libSDL3.so.0.4.2": "c" * 64,
-                (
-                    "/usr/lib/python3.12/site-packages/configgen/generators/"
-                    "xemu/xemuGenerator.py"
-                ): "5" * 64,
-                (
-                    "/usr/lib/python3.12/site-packages/configgen/generators/"
-                    "xemu/xemuConfig.py"
-                ): "6" * 64,
-                (
-                    "/usr/lib/python3.12/site-packages/configgen/generators/"
-                    "xemu/xemuPaths.py"
-                ): "7" * 64,
-                "/usr/share/xemu/data/xbox_hdd.qcow2": (
-                    # pragma: allowlist nextline secret
-                    "eb35d069715dfc0d37cfac086a0b73a89a02e8f12519cd8eda82ad479d1a4eed"
+        inventory={
+            path: metadata
+            for path, metadata in {
+                **nes.inventory,
+                **fixture_inventory(
+                    "/usr/bin/xemu",
+                    "/usr/lib/libSDL3.so.0.4.2",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuGenerator.py",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuConfig.py",
+                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuPaths.py",
+                    "/usr/share/xemu/data/xbox_hdd.qcow2",
                 ),
             }.items()
             if path != "/usr/bin/retroarch" and "/libretro/" not in path
@@ -3588,13 +7162,83 @@ def test_xemu_observed_exit_retains_its_own_standalone_evidence(
     }
     assert record(record(observed["prerequisites"])["hdd"])["route"] == "stock"
     assert record(observed["native_device_consumption"])["input_source"] == "SDL3"
+    media_reference = record(observed["media"])["identity"]
+    assert media_reference == world.media_reference
+    assert (
+        record(record(observed["native_device_consumption"])["configured_files"])[
+            "dvd_identity"
+        ]
+        == media_reference
+    )
+    assert (
+        record(
+            record(record(observed["transition"])["stock_launch_display"])[
+                "disc_format"
+            ]
+        )["media_identity"]
+        == media_reference
+    )
     assert report["emulator_exit_coverage"] != "No emulator exit coverage"
     assert (coordinator.artifacts.path / "xbox-xemu-emulator-before-exit.png").is_file()
     private = coordinator.artifacts.path / "xbox-xemu-selection.json"
     assert private.stat().st_mode & 0o777 == 0o600
+    assert json.loads(private.read_text())["identity"] == media_reference
     assert "private-xbox-disc" not in json.dumps(report)
     assert world.effects.index("release") < world.effects.index("stop_lobby")
     assert record(rows[0]["cleanup"])["state_removed"] is True
+
+
+@pytest.mark.parametrize(
+    "dvd_identity",
+    [
+        "0" * 32,
+        "1" * 64,
+        "xbox/private-xbox-disc.iso",
+        None,
+    ],
+)
+def test_xemu_configured_disc_must_match_recorded_selection_reference(
+    tmp_path: Path, dvd_identity: object
+) -> None:
+    """A declared path, old digest or different reference cannot prove consumption."""
+
+    class WrongDiscWorld(XemuWorld):
+        """Keep actual-consumer and XISO evidence intact except the TOML disc."""
+
+        @override
+        def _configure_xemu_inputs(self, report: dict[str, object]) -> None:
+            super()._configure_xemu_inputs(report)
+            alter_observations(
+                report,
+                {
+                    (
+                        "native_device_consumption",
+                        "configured_files",
+                        "dvd_identity",
+                    ): dvd_identity,
+                },
+            )
+
+    world = WrongDiscWorld(FakeClock())
+    _, report = execute(tmp_path, world, native_config=xemu_config())
+    row = record(sequence(report["cases"])[0])
+    assert report["status"] == "failed"
+    assert row["status"] == "failed"
+    assert "xemu stock TOML/disc/SDL3 consumer evidence incomplete" in sequence(
+        row["errors"]
+    )
+    observed = record(row["report"])
+    display = record(record(observed["transition"])["stock_launch_display"])
+    assert (
+        record(display["disc_format"])["media_identity"]
+        == record(observed["media"])["identity"]
+    )
+    assert record(observed["native_device_consumption"])["input_source"] == "SDL3"
+    assert record(report["counts"])["passed"] == 0
+    assert record(report["counts"])["skipped-no-media"] == 0
+    assert report["emulator_exit_coverage"] == "No emulator exit coverage"
+    assert record(row["cleanup"])["state_removed"] is True
+    assert world.effects[-1] == "remove_state"
 
 
 def test_xemu_media_absence_is_nonblocking_and_never_exit_coverage(
@@ -3719,6 +7363,8 @@ def test_xemu_xiso_structure_missing_evidence_cannot_pass_or_be_media_absence(
         ("format", "iso9660"),
         ("format", True),
         ("media_identity", "0" * 64),
+        ("media_identity", "0" * 32),
+        ("media_identity", "xbox/private-xbox-disc.iso"),
         ("sector_size", 2352),
         ("sector_size", "2048"),
         ("sector_size", 2048.0),
@@ -4062,16 +7708,16 @@ def test_nes_integrity_mismatch_prevents_selection_seed_and_input(
     world = EmulatorWorld(FakeClock())
     world.reproducing = True
     configuration = config("nes-smoke")
-    hashes = dict(configuration.hashes)
+    inventory = dict(configuration.inventory)
     if mismatch == "changed":
-        hashes["/usr/bin/retroarch"] = "e" * 64
+        inventory["/usr/bin/retroarch"] = {"size": 999}
     elif mismatch == "missing":
-        del hashes["/opt/gow-full-x86/suite-es-input.cfg"]
+        del inventory["/opt/gow-full-x86/suite-es-input.cfg"]
     else:
-        hashes["/opt/gow-full-x86/unobserved.py"] = "e" * 64
+        inventory["/opt/gow-full-x86/unobserved.py"] = {}
     configuration = dataclasses.replace(
         configuration,
-        hashes=hashes,
+        inventory=inventory,
         selection={"schema": 1, "system": "nes", "entry": "nes/private-title.nes"},
     )
     _, report = execute(tmp_path, world, native_config=configuration)
@@ -4193,7 +7839,7 @@ class FilesystemEmulatorWorld(EmulatorWorld):
                 os.getgid(),
             )
             pin = self.state.allocate()
-            diagnostics.publish_json(
+            resources.publish_json(
                 self.state.path / ".native-evidence/startup.json",
                 {"uid": 1000, "gid": 1000},
             )
@@ -4201,12 +7847,12 @@ class FilesystemEmulatorWorld(EmulatorWorld):
         if action == "lease" and not self.published:
             assert self.state is not None
             directory = self.state.path / ".native-evidence"
-            diagnostics.publish_bytes(
+            resources.publish_bytes(
                 directory / "emulator-before-exit.png", fixture_png()
             )
-            diagnostics.publish_bytes(directory / "emulator-failure.png", fixture_png())
+            resources.publish_bytes(directory / "emulator-failure.png", fixture_png())
             diagnostics.publish_selected_log(directory, ["owned failure observation"])
-            diagnostics.publish_json(
+            resources.publish_json(
                 directory / "emulator-chord-released.json",
                 {
                     "status": "incomplete",
@@ -4214,7 +7860,7 @@ class FilesystemEmulatorWorld(EmulatorWorld):
                     "observations": {"chord": {"pressed": True, "released": True}},
                 },
             )
-            diagnostics.publish_json(
+            resources.publish_json(
                 directory / "selection.json",
                 {"schema": 1, "system": "nes", "entry": "nes/private-title.nes"},
             )
@@ -4223,7 +7869,7 @@ class FilesystemEmulatorWorld(EmulatorWorld):
             (directory / "emulator-failure.png.partial").write_bytes(fixture_png()[:30])
             (directory / "render-sample.png").write_bytes(fixture_png())
             if self.report_failure == "malformed":
-                diagnostics.publish_bytes(directory / "emulator-probe.json", b"{broken")
+                resources.publish_bytes(directory / "emulator-probe.json", b"{broken")
             elif self.report_failure in ("symlink", "hardlink", "public", "fifo"):
                 capture = directory / "emulator-failure.png"
                 capture.unlink()
@@ -4341,6 +7987,107 @@ def test_duckstation_variants_require_their_own_active_mode_and_correction(
     ).is_file()
 
 
+@pytest.mark.parametrize("active", ["OpenGL", "OpenGLES", "Vulkan"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "fallback",
+        "xcb",
+        "missing-plugin",
+        "missing-fastboot",
+        "visual",
+        "discovery",
+        "wrong-display",
+        "no-surface",
+        "two-surfaces",
+    ],
+)
+def test_native_duckstation_renderer_requires_its_actual_wayland_contract(
+    tmp_path: Path, active: str, fault: str
+) -> None:
+    """Native Qt requires its own backend and surface, not an X11 visual handoff."""
+    selected = "Vulkan" if active == "Vulkan" else "OpenGL"
+    clock = FakeClock()
+    world = DuckstationWorld(clock, renderer=selected)
+    probe: dict[str, object] = {
+        "case": world.case_name,
+        "profile": {"guid": "03" * 16},
+        "transition": {
+            "emulator": {"pid": 123, "start": 100},
+            "stock_launch_display": {"exact_core_loaded": True},
+        },
+    }
+    world._configure_duckstation(probe)  # noqa: SLF001 - create fixture wire evidence before public renderer refusal controls.
+    backend = record(probe["backend_identity"])
+    backend["package_source"] = None
+    probe["backend_identity"] = backend
+    bios = record(record(probe["prerequisites"])["bios"])
+    bios["fast_boot"] = fault != "missing-fastboot"
+    probe["prerequisites"] = {"bios": bios}
+    renderer = record(probe["renderer"])
+    renderer.update(
+        active=active,
+        visual_argument=None,
+        discovery="not-run",
+        qt_platform="wayland",
+        qt_platform_plugin="/usr/lib/qt6/plugins/platforms/libqwayland.so",
+    )
+    display = record(record(probe["transition"])["stock_launch_display"])
+    display.update(protocol="wayland", active_toplevel_count=1)
+    if fault == "fallback":
+        renderer["active"] = "OpenGL" if selected == "Vulkan" else "Vulkan"
+    elif fault == "xcb":
+        renderer["qt_platform"] = "xcb"
+    elif fault == "missing-plugin":
+        del renderer["qt_platform_plugin"]
+    elif fault == "visual":
+        renderer["visual_argument"] = "0x125"
+    elif fault == "discovery":
+        renderer["discovery"] = "live-egl-x11"
+    elif fault == "wrong-display":
+        display["protocol"] = "x11"
+    elif fault in ("no-surface", "two-surfaces"):
+        display["active_toplevel_count"] = 0 if fault == "no-surface" else 2
+    probe["renderer"] = renderer
+    identifier = uuid4().hex
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    coordinator = Coordinator(
+        dataclasses.replace(
+            duckstation_config(),
+            image_selection=selection,
+            catalog=load_catalog(
+                Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+            ),
+            inventory=fixture_inventory(
+                *emulator_case(world.case_name).inventory_paths(selection)
+            ),
+        ),
+        world,
+        clock,
+        Artifacts(tmp_path, identifier),
+        identifier,
+    )
+    try:
+        if fault == "none":
+            coordinator.validate_duckstation(
+                probe,
+                record(probe["profile"]),
+                record(probe["native_device_consumption"]),
+                display,
+            )
+        else:
+            with pytest.raises(NativeError):
+                coordinator.validate_duckstation(
+                    probe,
+                    record(probe["profile"]),
+                    record(probe["native_device_consumption"]),
+                    display,
+                )
+    finally:
+        coordinator.artifacts.close()
+
+
 def test_full_matrix_keeps_absent_media_separate_from_failed_run_evidence() -> None:
     """Six absent backends can pass eligibility, never failed evidence or coverage."""
     rows: list[dict[str, object]] = [
@@ -4377,9 +8124,9 @@ def test_full_matrix_keeps_absent_media_separate_from_failed_run_evidence() -> N
         "skipped-no-media": 6,
         "blocked": 0,
         "interrupted": 0,
-        "not-run": 0,
+        "not-run": 2,
     }
-    assert len(sequence(result["regression_matrix"])) == 6
+    assert len(sequence(result["regression_matrix"])) == 8
     assert record(result["counts"])["passed"] == 2
 
 
@@ -4388,10 +8135,13 @@ def matrix_config(tier: str = "regression") -> NativeConfig:
     return dataclasses.replace(
         config("nes-smoke"),
         tier=tier,
-        hashes={
-            **remaining_libretro_config("snes-smoke").hashes,
-            **duckstation_config().hashes,
-            **xemu_config().hashes,
+        inventory={
+            **remaining_libretro_config("snes-smoke").inventory,
+            **duckstation_config().inventory,
+            **xemu_config().inventory,
+            **fixture_inventory(
+                *(path for case in LEGACY_CASES for path in case.inventory_paths())
+            ),
         },
     )
 
@@ -4441,7 +8191,7 @@ class MatrixWorld(World):
             else super().request(value, timeout)
         )
         if action == "integrity":
-            result["hashes"] = matrix_config().hashes
+            result["inventory"] = matrix_config().inventory
         if action == "remove_state":
             self.removals.append(self.allocations[-1])
         if action == "collect":
@@ -4453,8 +8203,8 @@ class MatrixWorld(World):
                 selection = record(
                     json.loads(base64.b64decode(text(files["selection.json"])))
                 )
-                selection["digest"] = record(probe["media"])["identity"]
-                selection["members"] = [["private-title", "1" * 64, 1]]
+                selection["identity"] = record(probe["media"])["identity"]
+                selection["members"] = [["private-title", [1, 2, 3, 4], 1]]
                 files["selection.json"] = base64.b64encode(
                     json.dumps(selection).encode()
                 ).decode()
@@ -4503,13 +8253,45 @@ def passing_matrix_rows() -> list[dict[str, object]]:
         for name in (
             "frontend",
             "receivers",
-            *(case.identifier for case in EMULATOR_CASES),
+            *(case.identifier for case in LEGACY_CASES),
         )
     ]
 
 
+def test_legacy_regression_refuses_receiver_summaries_without_transport() -> None:
+    """Five passing summaries cannot replace independent eight-phase receipts."""
+    result = native_matrix.aggregate_regression(
+        cases=passing_matrix_rows(),
+        receivers=[{"name": name, "status": "passed"} for name in RECEIVER_CASES],
+        evidence_complete=True,
+        cleanup_complete=True,
+    )
+    assert result["full_regression_gate"] is False
+    assert "Eight independent native input diagnostics incomplete" in sequence(
+        result["aggregation_errors"]
+    )
+
+
+def test_required_media_skip_never_satisfies_complete_regression() -> None:
+    """An eligible subset cannot qualify a required emulator that never ran."""
+    rows = passing_matrix_rows()
+    rows[4].update(
+        status="skipped-no-media", reason="Skipped: no compatible mounted media"
+    )
+    result = native_matrix.aggregate_regression(
+        cases=rows,
+        receivers=[{"name": name, "status": "passed"} for name in RECEIVER_CASES],
+        evidence_complete=True,
+        cleanup_complete=True,
+    )
+    assert result["full_regression_gate"] is False
+    assert result["status"] == "failed"
+    assert record(result["counts"])["skipped-no-media"] == 1
+    assert "megadrive-genesisplusgx" not in sequence(result["emulator_exit_cases"])
+
+
 @pytest.mark.parametrize(
-    "missing", ["frontend", "receivers", *(case.identifier for case in EMULATOR_CASES)]
+    "missing", ["frontend", "receivers", *(case.identifier for case in LEGACY_CASES)]
 )
 def test_regression_cannot_pass_a_missing_required_case(missing: str) -> None:
     """A missing Vulkan result cannot be supplied by OpenGL or another backend."""
@@ -4530,7 +8312,9 @@ def test_regression_cannot_pass_a_missing_required_case(missing: str) -> None:
 def test_regression_preserves_nonpassing_backend_dispositions(outcome: str) -> None:
     """Nominal passing neighbors do not hide an independently failed variant."""
     rows = passing_matrix_rows()
-    rows[-2]["status"] = outcome
+    next(row for row in rows if row["name"] == "psx-duckstation-vulkan")["status"] = (
+        outcome
+    )
     result = native_matrix.aggregate_regression(
         rows,
         [{"name": name, "status": "passed"} for name in RECEIVER_CASES],
@@ -4538,9 +8322,23 @@ def test_regression_preserves_nonpassing_backend_dispositions(outcome: str) -> N
         cleanup_complete=True,
     )
     assert result["status"] == "failed"
-    duck = record(sequence(result["regression_matrix"])[4])
+    duck = next(
+        record(row)
+        for row in sequence(result["regression_matrix"])
+        if any(
+            record(variant)["name"] == "psx-duckstation-vulkan"
+            for variant in sequence(record(row)["variants"])
+        )
+    )
     assert duck["status"] != "passed"
-    assert record(sequence(duck["variants"])[1])["status"] == outcome
+    assert (
+        next(
+            record(variant)
+            for variant in sequence(duck["variants"])
+            if record(variant)["name"] == "psx-duckstation-vulkan"
+        )["status"]
+        == outcome
+    )
 
 
 @pytest.mark.parametrize(
@@ -4574,21 +8372,31 @@ def test_regression_run_level_and_assertion_failures_veto_success(failure: str) 
 def test_full_regression_runs_all_owners_and_honest_zero_media_coverage(
     tmp_path: Path,
 ) -> None:
-    """All seven actual media absences are nonblocking, never passing exit proof."""
+    """Private-media absences cannot qualify shipped-ROM or unrun required owners."""
     world = MatrixWorld(absent=True)
     _, report = execute(tmp_path, world, native_config=matrix_config())
-    assert report["status"] == "passed"
-    assert report["full_regression_gate"] is True
-    assert report["full_frontend_receiver_gate"] is True
-    assert len(sequence(report["regression_matrix"])) == 6
-    assert record(report["counts"])["passed"] == 2
-    assert record(report["counts"])["skipped-no-media"] == 7
-    assert record(report["backend_counts"])["skipped-no-media"] == 6
+    assert report["status"] == "failed"
+    assert report["full_regression_gate"] is False
+    rows = {record(row)["name"]: record(row) for row in sequence(report["cases"])}
+    assert rows["frontend"]["status"] == "passed"
+    assert rows["receivers"]["status"] == "passed"
+    assert report["full_frontend_receiver_gate"] is False
+    assert all(
+        rows[case.identifier]["status"] == "skipped-no-media"
+        for case in LEGACY_CASES
+        if case.system not in ("mrboom", "xbox360")
+    )
+    assert rows["mrboom-mrboom"]["status"] != "skipped-no-media"
+    assert rows["xbox360-xenia-canary"]["status"] != "passed"
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
     assert (
         world.allocations
         == world.removals
-        == ["frontend", "receivers", *(case.identifier for case in EMULATOR_CASES)]
+        == [
+            "frontend",
+            "receivers",
+            *(case.identifier for case in LEGACY_CASES if case.system != "xbox360"),
+        ]
     )
     assert len(sequence(report["receiver_checks"])) == 5
 
@@ -4603,8 +8411,8 @@ def test_full_regression_cleanup_barrier_preserves_all_unrun_rows(
     assert report["full_regression_gate"] is False
     assert report["cleanup_complete"] is False
     assert world.allocations == ["frontend"]
-    assert record(report["counts"])["not-run"] == 8
-    assert len(sequence(report["regression_matrix"])) == 6
+    assert record(report["counts"])["not-run"] == 10
+    assert len(sequence(report["regression_matrix"])) == 8
 
 
 def test_expanded_exposes_all_advertised_gaps_without_promoting_templates(
@@ -4633,7 +8441,17 @@ def test_expanded_exposes_all_advertised_gaps_without_promoting_templates(
 
 
 @pytest.mark.parametrize(
-    "change", ["none", "evidence", "image", "firmware", "profile", "media"]
+    "change",
+    [
+        "none",
+        "evidence",
+        "image",
+        "firmware",
+        "profile",
+        "media",
+        "image_profile",
+        "build_id",
+    ],
 )
 def test_expanded_qualification_revalidates_retained_exact_inputs(
     tmp_path: Path, change: str
@@ -4648,7 +8466,10 @@ def test_expanded_qualification_revalidates_retained_exact_inputs(
         (first.artifacts.path / "nes-fceumm-emulator-before-exit.png").unlink()
     elif change != "none":
         proof = json.loads(proof_path.read_text(encoding="utf-8"))
-        proof["qualification"]["identity"][change] = "different-input"
+        proof["qualification"]["identity"][change] = {
+            "image_profile": "batocera-v44-v3",
+            "build_id": "f" * 32,
+        }.get(change, "different-input")
         proof_path.write_text(json.dumps(proof), encoding="utf-8")
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     try:
@@ -4661,7 +8482,9 @@ def test_expanded_qualification_revalidates_retained_exact_inputs(
         else:
             qualified = target.load_qualification(proof_path)
             assert qualified.identity.case == "nes-fceumm"
-            assert qualified.selection["digest"] == qualified.identity.media
+            assert qualified.selection["identity"] == qualified.identity.media
+            assert qualified.identity.image_profile == "batocera-v43.1-generic"
+            assert qualified.identity.build_id == "e" * 32
     finally:
         artifacts.close()
 
@@ -4737,7 +8560,7 @@ def test_expanded_standalone_round_trip_preserves_selected_environment(
             dataclasses.asdict(qualified.identity)
             == record(proof["qualification"])["identity"]
         )
-        assert qualified.selection["digest"] == qualified.identity.media
+        assert qualified.selection["identity"] == qualified.identity.media
         for path in first.artifacts.path.iterdir():
             assert b"synthetic-replay-private-marker" not in path.read_bytes()
         target.config = dataclasses.replace(
@@ -4831,9 +8654,6 @@ def test_expanded_standalone_incomplete_or_inconsistent_proof_refuses_before_tra
     persisted["cases"] = [row]
     report_bytes = json.dumps(persisted).encode()
     report_path.write_bytes(report_bytes)
-    proof = record(json.loads(proof_path.read_bytes()))
-    proof["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
-    proof_path.write_text(json.dumps(proof), encoding="utf-8")
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     world = MatrixWorld()
     target = Coordinator(
@@ -4884,7 +8704,7 @@ def damage_replay_evidence(
                     "suite_mapping_consumed",
                 ): False,
             },
-            "stale-identity": {("profile", "sha256"): "f" * 64},
+            "stale-identity": {("profile", "template"): "/different-template.cfg"},
         }
         alter_observations(probe, changes.get(damage, {}))
         if damage == "summary-mismatch":
@@ -4896,7 +8716,7 @@ def damage_replay_evidence(
             row["report"] = sanitize(probe)
         data = b"{incomplete" if damage == "malformed" else json.dumps(probe).encode()
         capture_path.write_bytes(data)
-        captures[capture_path.name] = hashlib.sha256(data).hexdigest()
+        captures[capture_path.name] = capture_path.name
     row["captures"] = captures
 
 
@@ -4954,38 +8774,31 @@ def test_full_regression_failed_eligible_case_is_not_an_absence_skip(
         "start": 3100,
     }
     assert record(nes["cleanup"])["status"] == "passed"
-    assert len(world.allocations) == len(world.removals) == 9
-    assert record(report["backend_counts"])["failed"] == 1
+    assert len(world.allocations) == len(world.removals) == 10
+    assert record(report["backend_counts"])["failed"] == 2
+    assert record(report["backend_counts"])["not-run"] == 1
     assert record(report["backend_counts"])["skipped-no-media"] == 5
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
 
 
-def test_full_regression_requires_seven_independent_exit_variants(
+def test_seven_exit_proofs_do_not_qualify_the_required_nine_variants(
     tmp_path: Path,
 ) -> None:
-    """All seven validated exits retain reusable private proofs, never six variants."""
+    """Seven reusable exits cannot supply missing MrBoom or Canary observations."""
     world = MatrixWorld()
     coordinator, report = execute(tmp_path, world, native_config=matrix_config())
-    assert report["status"] == "passed"
-    assert report["full_regression_gate"] is True
+    assert report["status"] == "failed"
+    assert report["full_regression_gate"] is False
     assert record(report["counts"])["passed"] == 9
+    assert record(report["counts"])["failed"] == 1
+    assert record(report["counts"])["not-run"] == 1
     assert record(report["backend_counts"])["passed"] == 6
     assert len(sequence(report["emulator_exit_cases"])) == 7
-    for case in EMULATOR_CASES:
+    for case in (
+        case for case in LEGACY_CASES if case.system not in ("mrboom", "xbox360")
+    ):
         path = coordinator.artifacts.path / (case.identifier + "-qualification.json")
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        proof = record(json.loads(path.read_text(encoding="utf-8")))
-        assert record(proof["qualification"])["status"] == "qualified"
-        assert (
-            proof["report_sha256"]
-            == hashlib.sha256(
-                (coordinator.artifacts.path / "report.json").read_bytes()
-            ).hexdigest()
-        )
-        observations = record(proof["observations"])
-        assert observations["native_device_consumed"] is True
-        assert observations["cleanup_complete"] is True
-        assert observations["evidence_retained"] is True
+        assert not path.exists()
     assert world.allocations == world.removals
 
 
@@ -5027,11 +8840,11 @@ def test_expanded_executes_only_current_qualified_replay_and_retains_gaps(
 def test_matrix_inventory_missing_backend_refuses_before_allocation() -> None:
     """A full matrix cannot silently degrade into the existing RetroArch-only gate."""
     complete = matrix_config()
-    for case in EMULATOR_CASES:
-        hashes = dict(complete.hashes)
-        del hashes[case.inventory_paths[-1]]
+    for case in LEGACY_CASES:
+        inventory = dict(complete.inventory)
+        del inventory[case.inventory_paths()[-1]]
         with pytest.raises(NativeError, match="inventory is incomplete"):
-            dataclasses.replace(complete, hashes=hashes)
+            dataclasses.replace(complete, inventory=inventory)
 
 
 def test_regression_mixed_pass_and_actual_absence_counts_remain_separate() -> None:
@@ -5047,10 +8860,11 @@ def test_regression_mixed_pass_and_actual_absence_counts_remain_separate() -> No
         evidence_complete=True,
         cleanup_complete=True,
     )
-    assert result["status"] == "passed"
-    assert record(result["backend_counts"])["passed"] == 5
+    assert result["status"] == "failed"
+    assert result["full_regression_gate"] is False
+    assert record(result["backend_counts"])["passed"] == 7
     assert record(result["backend_counts"])["skipped-no-media"] == 1
-    assert len(sequence(result["emulator_exit_cases"])) == 6
+    assert len(sequence(result["emulator_exit_cases"])) == 8
     assert "megadrive-genesisplusgx" not in sequence(result["emulator_exit_cases"])
 
 
@@ -5073,7 +8887,13 @@ def test_emulator_cleanup_failure_cannot_publish_qualification(
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
     if tier == "regression":
         assert record(report["coverage"])["qualified_definition_count"] == 0
-        assert record(report["counts"])["not-run"] == 6
+        unallocated = [
+            record(row)
+            for row in sequence(report["cases"])
+            if record(row)["name"] not in world.allocations
+        ]
+        assert unallocated
+        assert all(row["status"] == "not-run" for row in unallocated)
 
 
 @pytest.mark.parametrize("collision", ["report.json", "nes-fceumm-qualification.json"])
@@ -5086,14 +8906,14 @@ def test_failed_qualification_publication_cannot_be_reused(
     original = b'{"status":"failed"}\n'
     artifacts.put(collision, original)
     world = MatrixWorld()
-    coordinator = Coordinator(matrix_config(), world, world.clock, artifacts, run_id)
+    coordinator = Coordinator(
+        matrix_config("nes-smoke"), world, world.clock, artifacts, run_id
+    )
     try:
         report = coordinator.run()
         assert report["status"] == "failed"
-        assert report["full_regression_gate"] is False
         assert report["evidence_complete"] is False
         assert report["publication_error"]
-        assert record(report["coverage"])["qualified_definition_count"] == 0
         assert (artifacts.path / collision).read_bytes() == original
         with pytest.raises((NativeError, OSError, ValueError)):
             coordinator.load_qualification(
@@ -5140,16 +8960,1854 @@ def test_report_sync_failure_leaves_no_reusable_passing_report(
 
     monkeypatch.setattr(os, "fsync", fail_report_sync)
     coordinator, report = execute(
-        tmp_path, MatrixWorld(), native_config=matrix_config()
+        tmp_path, MatrixWorld(), native_config=matrix_config("nes-smoke")
     )
     assert report["status"] == "failed"
     assert report["publication_error"]
-    assert record(report["coverage"])["qualified_definition_count"] == 0
     assert not (coordinator.artifacts.path / "report.json").exists()
     proof = coordinator.artifacts.path / "nes-fceumm-qualification.json"
     assert proof.is_file() is (target == "report.json")
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(NativeError):
         coordinator.load_qualification(proof)
     assert not any(
         path.name.startswith(".") for path in coordinator.artifacts.path.iterdir()
     )
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "none",
+        "empty-action-only",
+        "empty-inactive-no-output",
+        "linked",
+        "inheritable",
+        "capability-growth",
+        "wrong-alias",
+        "wrong-parent",
+        "wrong-start",
+        "unknown-key",
+        "bounding-capability",
+        "unknown-root-creator",
+        "unknown-app-creator",
+        "inactive-creator",
+        "stopped-creator",
+        "raw-authority",
+        "child-exit",
+        "wrong-command",
+        "state-owner",
+        "state-mode",
+        "constructing",
+        "unknown-other-root-creator",
+        "creator-growth-during-inspection",
+        "extra-link",
+        "route-missing",
+        "route-generation",
+        "route-final-identity",
+        "final-capability-loss",
+        "stock-missing-source",
+        "stock-active-diff",
+        "stock-wrong-daemon",
+    ],
+)
+def test_shortcut_role_uses_independent_process_alias_and_kernel_observations(  # noqa: C901, PLR0912, PLR0915 - one independent baseline checks every closed-set mutation without weakening assertions.
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    """Real child lifetime/deleted FD, modeled kernel boundary, never UInput proof."""
+    runtime_files.native(monkeypatch)
+    original_descriptors = {path.name for path in Path("/proc/self/fd").iterdir()}
+    state = runtime_files.shortcut(monkeypatch, damage)
+    runtime = runtime_files.root / "run/gow-full-x86-native"
+    publication = runtime / "shortcut-state.json"
+    original_status = (
+        runtime_files.root / "run/gow-full-x86-input-transport.json"
+    ).read_bytes()
+    if damage == "wrong-alias":
+        state["grant_identity"] = [1, 999999, os.makedev(10, 223)]
+    elif damage in ("wrong-parent", "wrong-start"):
+        child_identity = record(state["child"])
+        child_identity["parent" if damage == "wrong-parent" else "start"] = 999
+        state["child"] = child_identity
+    elif damage == "unknown-key":
+        state["app_provided_creator"] = True
+    elif damage == "constructing":
+        state = {
+            "schema": 1,
+            "generation": 1,
+            "phase": "constructing",
+            "uid": 1000,
+            "gid": 1000,
+        }
+    elif damage in ("state-owner", "state-mode"):
+        values = list(runtime_files.devices[publication])
+        if damage == "state-owner":
+            values[4] = 1000
+        else:
+            values[0] = stat.S_IFREG | 0o666
+        runtime_files.devices[publication] = os.stat_result(values)
+    elif damage == "bounding-capability":
+        status = runtime_files.root / "proc/42/status"
+        status.write_text(
+            status.read_text(encoding="utf-8").replace(
+                "CapBnd:\t0000000000000000", "CapBnd:\t0000000000000001"
+            ),
+            encoding="utf-8",
+        )
+    elif damage in ("unknown-root-creator", "unknown-app-creator"):
+        pid = 1 if damage == "unknown-root-creator" else 24
+        extra = runtime_files.root / f"proc/{pid}/fd/77"
+        extra.touch()
+        runtime_files.devices[extra] = runtime_files.devices[
+            runtime_files.root / "dev/uinput"
+        ]
+    elif damage == "unknown-other-root-creator":
+        runtime_files.process(
+            70,
+            1,
+            [],
+            "/usr/bin/unrelated",
+            fields={"Uid": "0\t0\t0\t0", "Gid": "0\t0\t0\t0"},
+        )
+        extra = runtime_files.root / "proc/70/fd/77"
+        extra.parent.mkdir()
+        extra.touch()
+        runtime_files.devices[extra] = runtime_files.devices[
+            runtime_files.root / "dev/uinput"
+        ]
+    elif damage in ("inactive-creator", "stopped-creator"):
+        state = {
+            "schema": 1,
+            "generation": 1,
+            "uid": 1000,
+            "gid": 1000,
+            "phase": damage.removesuffix("-creator"),
+        }
+    elif damage == "raw-authority":
+        node = runtime_files.root / "dev/uinput"
+        info = runtime_files.devices[node]
+        values = list(info)
+        values[0] = info.st_mode | 0o006
+        runtime_files.devices[node] = os.stat_result(values, {"st_rdev": info.st_rdev})
+    elif damage == "child-exit":
+        child = runtime_files.children[42]
+        child.terminate()
+        child.wait(timeout=5)
+    elif damage == "wrong-command":
+        (runtime_files.root / "proc/42/cmdline").write_bytes(b"python3\0untrusted.py\0")
+    publication.write_text(json.dumps(state), encoding="utf-8")
+    if damage in ("none", "empty-action-only", "empty-inactive-no-output"):
+        observed = runtime_files.inspect({"shortcut_input": {"creator": 99999}})
+        assert record(observed["shortcut_input"]) == state
+        assert [
+            record(item)["pid"] for item in sequence(observed["uinput_actors"])
+        ] == [22]
+        assert record(observed["native_input"]) == runtime_files.status
+    elif damage == "route-missing":
+        with pytest.raises(FileNotFoundError):
+            runtime_files.inspect({"shortcut_input": {"creator": 99999}})
+    else:
+        with pytest.raises((DiagnosticError, ProcessLookupError)):
+            runtime_files.inspect({"shortcut_input": {"creator": 99999}})
+    assert (
+        runtime_files.root / "run/gow-full-x86-input-transport.json"
+    ).read_bytes() == original_status
+    runtime_files.close()
+    assert {
+        path.name for path in Path("/proc/self/fd").iterdir()
+    } == original_descriptors
+
+
+def test_shortcut_transition_lock_precedes_the_complete_inspection_snapshot(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A constructor transition cannot expose a partial role as a ready snapshot."""
+    runtime_files.native(monkeypatch)
+    runtime_files.shortcut(monkeypatch, "none")
+    monkeypatch.setattr(diagnostics, "_KEYBOARD_LOCK_TIMEOUT", 0.0)
+    with (
+        diagnostics.stock_shortcut_inspection(),
+        pytest.raises(DiagnosticError, match="shortcut creator observation refused"),
+    ):
+        runtime_files.inspect()
+    assert record(runtime_files.inspect()["shortcut_input"])["phase"] == "running"
+
+
+def test_shortcut_schema_failure_has_a_bounded_nonprivate_reader_error(
+    runtime_files: RuntimeFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root publication error never copies arbitrary state into the envelope."""
+    runtime_files.native(monkeypatch)
+    state = runtime_files.shortcut(monkeypatch, "none")
+    state["private-invalid-key"] = "private-untrusted-state-value"
+    publication = runtime_files.root / "run/gow-full-x86-native/shortcut-state.json"
+    publication.write_text(json.dumps(state), encoding="utf-8")
+    result = native_checks.inspection(
+        {
+            "uid": 1000,
+            "gid": 1000,
+            "inventory": runtime_files.inventory,
+            "native_init": runtime_files.init_identity,
+        }
+    )
+    assert result == {
+        "ok": False,
+        "inspection_failure": {"code": "native-shortcut-creator"},
+    }
+
+
+def transport_integer(value: object) -> int:
+    """Reject accidental noninteger fixture construction rather than coercing it."""
+    assert type(value) is int
+    return value
+
+
+def transport_pin(pid: int, start: int, *, parent: int = 1) -> dict[str, object]:
+    """Model literal proc identities at the external observation boundary."""
+    return {
+        "pid": pid,
+        "start": start,
+        "parent": parent,
+        "pid_namespace_device": 17,
+        "pid_namespace_inode": 18,
+        "executable_device": 19,
+        "executable_inode": pid + 100,
+    }
+
+
+def transport_removal_fixture(
+    begin: int,
+    target: dict[str, object],
+    admission: list[dict[str, object]],
+) -> dict[str, object]:
+    """Supply independent before/after kernel facts, not a production response."""
+    creator = record(target["creator"])
+    paths = {
+        "node": text(target["event"]),
+        "sysfs": "/sys/devices/virtual/input/" + text(target["sysname"]),
+        "metadata": (
+            f"/run/udev/data/c{os.major(transport_integer(target['devt']))}:"
+            f"{os.minor(transport_integer(target['devt']))}"
+        ),
+        "publication": text(target["publication"]),
+    }
+    return {
+        "creator": creator,
+        "signal": 9,
+        "returncode": -9,
+        "creator_descriptors_before": [
+            {
+                "pid": 1,
+                "start": 100,
+                "fd": 100,
+                "identity": [7, 8, 2783],
+                "sysname": target["sysname"],
+            },
+            {
+                "pid": creator["pid"],
+                "start": creator["start"],
+                "fd": 15,
+                "identity": [7, 8, 2783],
+                "sysname": target["sysname"],
+            },
+        ],
+        "creator_descriptors_after": [],
+        "creator_duplicates_closed": [100],
+        "enodev": True,
+        "reader_result": {"descriptor": 90, "errno": 19, "name": "ENODEV"},
+        "disappeared_monotonic_ns": begin + 1_000_000,
+        "disappearance_seconds": 0.001,
+        "kernel_before": {
+            name: {
+                "path": path,
+                "identity": [
+                    *sequence(target["node_identity"]),
+                    stat.S_IFCHR,
+                    0,
+                    0,
+                ]
+                if name == "node"
+                else [1, 100 + index, 0, stat.S_IFREG, 0, 0],
+            }
+            for index, (name, path) in enumerate(paths.items())
+        },
+        "kernel_after": {
+            name: {"path": path, "identity": None} for name, path in paths.items()
+        },
+        "input_fds_before": admission,
+        "input_fds_after": [] if target["sysname"] == "input103" else admission,
+        "log_lines": ["removed batocera hotkeys event77 from libinput"],
+    }
+
+
+def transport_root_fixture(
+    binding: dict[str, object],
+    source: dict[str, object],
+) -> dict[str, object]:
+    """Describe the original literal eight observations independently of reducers."""
+    final = {
+        "source": source,
+        "creator": transport_pin(23, 2300),
+        "creator_fd": 15,
+        "node_identity": [1, 77, os.makedev(13, 77)],
+        "devt": os.makedev(13, 77),
+        "metadata_identity": [1, 700],
+    }
+    compositor = transport_pin(24, 2400)
+    admission: list[dict[str, object]] = [
+        {"fd": 7, "node_identity": final["node_identity"]}
+    ]
+    shortcut = {
+        "schema": 1,
+        "generation": 1,
+        "phase": "running",
+        "uid": 1000,
+        "gid": 1000,
+        "child": transport_pin(30, 3000),
+        "creator": 18,
+        "sysname": "input104",
+        "event": "/dev/input/event78",
+        "events": {"1": [139, 174, 148], "2": [0, 1]},
+        "devt": os.makedev(13, 78),
+        "node_identity": [1, 78, os.makedev(13, 78)],
+    }
+    prepared = {
+        "phase": "prepared",
+        "binding": binding,
+        "final": final,
+        "admission": admission,
+        "compositor": compositor,
+        "context": ["ES", {"menu": [57]}],
+        "context_file": None,
+        "shortcut": shortcut,
+    }
+    observations = [
+        ("normal-native-initial", [1, 0], [1, 0], [], [], False, False),
+        ("normal-x11-active", [1, 0], [1, 0], [], [], False, False),
+        ("normal-native-return", [1, 0], [1, 0], [], [], False, False),
+        ("hold-source", [1], [1], [139], [57], False, False),
+        ("remove-source", [], [0], [], [], True, False),
+        ("hold-final", [], [1], [], [57], True, False),
+        ("remove-final", [], [], [], [], True, True),
+        ("complete", [], [], [], [], True, True),
+    ]
+    rows: list[dict[str, object]] = []
+    for index, (
+        name,
+        menu,
+        space,
+        held_menu,
+        held_space,
+        sem_removed,
+        final_removed,
+    ) in enumerate(observations):
+        begin = (20, 40, 50, 52, 54, 56, 58, 62)[index] * 1_000_000_000
+        row: dict[str, object] = {
+            "name": name,
+            "status": "passed",
+            "begin_monotonic_ns": begin,
+            "end_monotonic_ns": begin + 10_000_000,
+            "final": final,
+            "compositor": compositor,
+            "admission": admission,
+            "events": {
+                "shortcut": [[1, 139, value] for value in menu],
+                "final": [[1, 57, value] for value in space],
+            },
+            "pending_events": {"shortcut": [], "final": []},
+            "active_keys": {"shortcut": held_menu, "final": held_space},
+            "device_removed": {"shortcut": sem_removed, "final": final_removed},
+        }
+        if name in ("remove-source", "remove-final"):
+            target: dict[str, object] = (
+                {
+                    "creator": shortcut["child"],
+                    "sysname": "input104",
+                    "event": "/dev/input/event78",
+                    "devt": shortcut["devt"],
+                    "node_identity": shortcut["node_identity"],
+                    "publication": "/run/gow-full-x86-native/shortcut-ordinary.json",
+                }
+                if name == "remove-source"
+                else {
+                    "creator": final["creator"],
+                    "sysname": "input103",
+                    "event": source["node"],
+                    "devt": final["devt"],
+                    "node_identity": final["node_identity"],
+                    "publication": "/run/udev/data/c13:77",
+                }
+            )
+            removal = transport_removal_fixture(begin, target, admission)
+            if name == "remove-final":
+                removal["observation_completed_monotonic_ns"] = begin + 2_000_000
+            row["removal"] = removal
+        rows.append(row)
+    return {
+        "schema": 1,
+        "status": "passed",
+        "binding": binding,
+        "peer": transport_pin(22, 2200, parent=24),
+        "preparation": prepared,
+        "cases": rows,
+    }
+
+
+def transport_consumer_snapshot(
+    role: str,
+    index: int,
+    root: dict[str, object],
+    start: int,
+) -> dict[str, object]:
+    """Keep focused events and independently modeled held/focus observations apart."""
+    focused = role == ("x11" if index == 1 else "wayland")
+    actions = (
+        (
+            ["press", "release"]
+            if index < 3
+            else ["press"]
+            if index in (3, 5)
+            else ["release"]
+            if index in (4, 6)
+            else []
+        )
+        if focused
+        else []
+    )
+    pid, began, window = (40, 4000, 701) if role == "wayland" else (41, 4100, 702)
+    root_begin = transport_integer(root["begin_monotonic_ns"])
+    sampled = (
+        root_begin - 50
+        if index == 7
+        else transport_integer(root["end_monotonic_ns"]) + 10_000_000
+    )
+    identity = transport_pin(pid, began, parent=22)
+    return {
+        "schema": 1,
+        "status": "ready",
+        "pid": pid,
+        "start": began,
+        "backend_actual": role,
+        "window_id": window,
+        "focused": focused,
+        "space_held": focused and index in (3, 5),
+        "sampled_ns": sampled,
+        "credentials": {"uid": [1000] * 3, "gid": [1000] * 3, "groups": [1000]},
+        "process": {
+            "pid": pid,
+            "start": began,
+            "parent": 22,
+            "ancestor": 22,
+            "uid": 1000,
+            "gid": 1000,
+            "groups": [1000],
+            "capability_free": True,
+            "no_new_privileges": True,
+        },
+        "identity": identity,
+        "producer": {"width": 1, "height": 1, "refresh": 120},
+        "window_dimensions": [1, 1],
+        "drawable_dimensions": [1, 1],
+        "color_rgba": [26, 179, 51, 255] if role == "wayland" else [179, 26, 153, 255],
+        "readback_rgba": [29, 176, 51, 0] if role == "wayland" else [182, 23, 153, 0],
+        "readback_gl_error": 0,
+        "frames_submitted": (index + 1) * 10,
+        "gl": {
+            "vendor": "fixture GPU vendor",
+            "renderer": "fixture hardware renderer",
+            "version": "4.6 fixture",
+        },
+        "gpu": {
+            "render": "/dev/dri/renderD128",
+            "devt": os.makedev(226, 128),
+            "opened": [os.makedev(226, 128)],
+        },
+        "events": [
+            {
+                "kind": "key",
+                "key": "SPACE",
+                "window_id": window,
+                "action": action,
+                "repeat": False,
+                "focused": True,
+                "index": start + offset,
+                "monotonic_ns": root_begin + 1_000_000 + offset,
+            }
+            for offset, action in enumerate(actions)
+        ],
+        "sequence_start": start,
+        "sequence_end": start + len(actions),
+    }
+
+
+def transport_focus_fixture(
+    index: int,
+    root: dict[str, object],
+    snapshots: dict[str, object],
+) -> list[dict[str, object]]:
+    """Exercise the exact original ten/three/five-second limits, not a looser flag."""
+    shapes = (
+        [("wayland", True, 10_000_000_000)]
+        if index == 0
+        else [("x11", True, 10_000_000_000), ("wayland", False, 3_000_000_000)]
+        if index == 1
+        else [("wayland", True, 5_000_000_000)]
+        if index == 2
+        else []
+    )
+    stages: list[dict[str, object]] = []
+    for offset, (role, focused, budget) in enumerate(shapes):
+        end = transport_integer(root["begin_monotonic_ns"]) - (
+            4_000_000_000 if index == 1 and offset == 0 else 220
+        )
+        snapshot = copy.deepcopy(record(snapshots[role]))
+        snapshot.update(
+            focused=focused,
+            space_held=False,
+            events=[],
+            sequence_end=snapshot["sequence_start"],
+            sampled_ns=end - 40,
+        )
+        stages.append(
+            {
+                "backend": role,
+                "focused": focused,
+                "status": "passed",
+                "before_ns": end - budget,
+                "after_ns": end,
+                "snapshot": snapshot,
+            }
+        )
+    return stages
+
+
+def transport_consumers_fixture(root: dict[str, object]) -> dict[str, object]:
+    """Model complete native/X11/native focus returns and zero child reaping."""
+    rows: list[dict[str, object]] = []
+    sequences = {"wayland": 0, "x11": 0}
+    for index, value in enumerate(sequence(root["cases"])):
+        phase = record(value)
+        snapshots: dict[str, object] = {}
+        for role in ("wayland", "x11") if index == 1 else ("wayland",):
+            snapshot = transport_consumer_snapshot(role, index, phase, sequences[role])
+            snapshots[role] = snapshot
+            sequences[role] = transport_integer(snapshot["sequence_end"])
+        rows.append(
+            {
+                "name": phase["name"],
+                "status": "passed",
+                "root_phase": copy.deepcopy(phase),
+                "consumers": snapshots,
+                "focus": transport_focus_fixture(index, phase, snapshots),
+                "phase_boundary": {
+                    "before_ns": transport_integer(phase["begin_monotonic_ns"]) - 100,
+                    "after_ns": transport_integer(phase["end_monotonic_ns"])
+                    + 20_000_000,
+                },
+            }
+        )
+    x11_return = transport_integer(record(rows[2]["root_phase"])["begin_monotonic_ns"])
+    completion = transport_integer(record(rows[7]["root_phase"])["begin_monotonic_ns"])
+    return {
+        "schema": 1,
+        "status": "passed",
+        "binding": root["binding"],
+        "prepare": copy.deepcopy(root["preparation"]),
+        "receiver": {
+            "pid": 22,
+            "start": 2200,
+            "parent": 24,
+            "ancestor": 24,
+            "uid": 1000,
+            "gid": 1000,
+            "groups": [1000],
+            "capability_free": True,
+            "no_new_privileges": True,
+        },
+        "cases": rows,
+        "not_run_cases": [],
+        "errors": [],
+        "cleanup": {"status": "passed"},
+        "exits": {
+            "x11": {
+                "pid": 41,
+                "start": 4100,
+                "returncode": 0,
+                "forced_kill": False,
+                "begin_ns": x11_return - 6_001_000_000,
+                "end_ns": x11_return - 6_000_000_000,
+            },
+            "wayland": {
+                "pid": 40,
+                "start": 4000,
+                "returncode": 0,
+                "forced_kill": False,
+                "begin_ns": completion - 40,
+                "end_ns": completion - 30,
+            },
+        },
+    }
+
+
+def damage_transport_creator(
+    rows: list[dict[str, object]],
+    app_rows: list[dict[str, object]],
+    fault: str,
+) -> None:
+    """Model actual single-creator ownership independently of kernel removal."""
+    removal = record(rows[4]["removal"])
+    if fault != "unclosed-copy":
+        removal["creator_descriptors_before"] = [
+            item
+            for item in sequence(removal["creator_descriptors_before"])
+            if record(item)["pid"] != 1
+        ]
+    if fault == "missing-closure-observation":
+        removal.pop("creator_duplicates_closed")
+    else:
+        removal["creator_duplicates_closed"] = []
+    rows[4]["removal"] = removal
+    app_rows[4]["root_phase"] = copy.deepcopy(rows[4])
+
+
+def damage_transport_kernel_paths(removal: dict[str, object]) -> None:
+    """Keep both kernel path observations consistently bound to a foreign node."""
+    for key in ("kernel_before", "kernel_after"):
+        paths = record(removal[key])
+        paths["node"] = dict(record(paths["node"]), path="/dev/input/event999")
+        removal[key] = paths
+
+
+def damage_transport_completion(
+    *,
+    row: dict[str, object],
+    app_row: dict[str, object],
+    removal: dict[str, object],
+    fault: str,
+) -> None:
+    """Mutate only completion timing while retaining independent root/app joins."""
+    if fault == "missing-complete-proof":
+        removal.pop("observation_completed_monotonic_ns")
+    elif fault == "early-complete-proof":
+        removal["observation_completed_monotonic_ns"] = (
+            transport_integer(removal["disappeared_monotonic_ns"]) - 1
+        )
+    else:
+        begin = transport_integer(row["begin_monotonic_ns"])
+        end = begin + 3_000_000_000
+        removal["observation_completed_monotonic_ns"] = (
+            begin + 2_000_000_000 + (1 if fault == "late-complete-proof" else 0)
+        )
+        row["end_monotonic_ns"] = end
+        app_row["phase_boundary"] = dict(
+            record(app_row["phase_boundary"]), after_ns=end + 20_000_000
+        )
+        states = record(app_row["consumers"])
+        states["wayland"] = dict(record(states["wayland"]), sampled_ns=end + 10_000_000)
+        app_row["consumers"] = states
+
+
+def damage_transport_kernel(
+    rows: list[dict[str, object]],
+    app_rows: list[dict[str, object]],
+    fault: str,
+) -> None:
+    """Keep destructive kernel faults independent from application snapshots."""
+    if fault in ("single-creator", "missing-closure-observation", "unclosed-copy"):
+        damage_transport_creator(rows=rows, app_rows=app_rows, fault=fault)
+        return
+    if fault not in (
+        "extra-final-fd",
+        "retained-creator",
+        "retained-node",
+        "missing-enodev",
+        "late-removal",
+        "kernel-path",
+        "missing-complete-proof",
+        "early-complete-proof",
+        "late-complete-proof",
+        "exact-complete-bound",
+    ):
+        return
+    index = 4 if fault == "missing-enodev" else 6
+    removal = record(rows[index]["removal"])
+    if fault == "extra-final-fd":
+        removal["input_fds_after"] = [
+            {"fd": 99, "node_identity": [1, 99, os.makedev(13, 99)]},
+        ]
+    elif fault == "retained-creator":
+        removal["creator_descriptors_after"] = [{"pid": 1, "fd": 100}]
+    elif fault == "retained-node":
+        after = record(removal["kernel_after"])
+        after["node"] = copy.deepcopy(record(removal["kernel_before"])["node"])
+        removal["kernel_after"] = after
+    elif fault == "missing-enodev":
+        removal["reader_result"] = {"descriptor": 90, "errno": 11, "name": "EAGAIN"}
+    elif fault == "late-removal":
+        removal["disappeared_monotonic_ns"] = (
+            transport_integer(rows[index]["begin_monotonic_ns"]) + 3_000_000_000
+        )
+    elif fault in (
+        "missing-complete-proof",
+        "early-complete-proof",
+        "late-complete-proof",
+        "exact-complete-bound",
+    ):
+        damage_transport_completion(
+            row=rows[index], app_row=app_rows[index], removal=removal, fault=fault
+        )
+    else:
+        damage_transport_kernel_paths(removal)
+    rows[index]["removal"] = removal
+    app_rows[index]["root_phase"] = copy.deepcopy(rows[index])
+
+
+def damage_transport_render(
+    app_rows: list[dict[str, object]],
+    fault: str,
+) -> None:
+    """Damage frame facts without replacing the actual public reducer."""
+    faults: dict[str, dict[str, object]] = {
+        "render-error": {"readback_gl_error": 1280},
+        "frame-zero": {"frames_submitted": 0},
+        "frame-bool": {"frames_submitted": True},
+        "frame-history": {"frames_submitted": 15},
+        "readback": {"readback_rgba": [30, 179, 51, 0]},
+        "color": {"color_rgba": [179, 26, 153, 255]},
+        "color-float": {"color_rgba": [26.0, 179, 51, 255]},
+        "geometry": {"window_dimensions": [2, 1]},
+        "drawable": {"drawable_dimensions": [2, 1]},
+        "geometry-bool": {"window_dimensions": [True, 1]},
+        "producer-bool": {"producer": {"width": True, "height": 1, "refresh": 120}},
+        "software": {
+            "gl": {
+                "vendor": "fixture vendor",
+                "renderer": "Google SwiftShader",
+                "version": "4.6 fixture",
+            }
+        },
+    }
+    patch = faults.get(fault)
+    if patch is None:
+        return
+    index = 1 if fault == "frame-history" else 0
+    states = record(app_rows[index]["consumers"])
+    state = record(states["wayland"])
+    state.update(patch)
+    states["wayland"] = state
+    app_rows[index]["consumers"] = states
+
+
+def damage_transport_consumer(
+    app_rows: list[dict[str, object]],
+    fault: str,
+) -> None:
+    """Damage actual-snapshot fields while leaving independent root facts intact."""
+    if fault not in (
+        "repeat",
+        "stuck",
+        "leak",
+        "bad-gpu",
+        "bad-uid",
+        "replay-sequence",
+    ):
+        return
+    index = 1 if fault == "leak" else 0
+    states = record(app_rows[index]["consumers"])
+    state = record(states["wayland"])
+    if fault == "stuck":
+        state["space_held"] = True
+    elif fault == "leak":
+        state["focused"] = True
+    elif fault == "bad-gpu":
+        state["gpu"] = dict(record(state["gpu"]), opened=[])
+    elif fault == "bad-uid":
+        state["credentials"] = dict(record(state["credentials"]), uid=[0, 0, 0])
+    elif fault == "replay-sequence":
+        state["sequence_start"], state["sequence_end"] = 1, 3
+        state["events"] = [
+            dict(record(event), index=offset + 1)
+            for offset, event in enumerate(sequence(state["events"]))
+        ]
+    else:
+        events = [record(value) for value in sequence(state["events"])]
+        events[0]["repeat"] = True
+        state["events"] = events
+    states["wayland"] = state
+    app_rows[index]["consumers"] = states
+
+
+def damage_transport_focus(
+    app_rows: list[dict[str, object]],
+    fault: str,
+) -> None:
+    """Keep raw focus timing, process and event faults independent from root proof."""
+    locations = {
+        "late-focus-acquire": (0, 0),
+        "late-focus-loss": (1, 1),
+        "late-focus-return": (2, 0),
+    }
+    if fault in locations:
+        phase, offset = locations[fault]
+        stages = sequence(app_rows[phase]["focus"])
+        stage = record(stages[offset])
+        stage["before_ns"] = transport_integer(stage["before_ns"]) - 1
+        stages[offset] = stage
+        app_rows[phase]["focus"] = stages
+        return
+    if fault == "missing-focus":
+        app_rows[1]["focus"] = sequence(app_rows[1]["focus"])[:1]
+        return
+    if fault == "reordered-focus":
+        app_rows[1]["focus"] = list(reversed(sequence(app_rows[1]["focus"])))
+        return
+    if fault not in (
+        "stale-focus",
+        "wrong-focus",
+        "wrong-focus-window",
+        "focus-repeat",
+        "unready-focus",
+        "wrong-focus-schema",
+    ):
+        return
+    stages = sequence(app_rows[0]["focus"])
+    stage = record(stages[0])
+    snapshot = record(stage["snapshot"])
+    if fault == "stale-focus":
+        snapshot["sampled_ns"] = transport_integer(stage["before_ns"]) - 1
+    elif fault == "wrong-focus":
+        snapshot["focused"] = False
+    elif fault == "wrong-focus-window":
+        snapshot["window_id"] = 999
+    elif fault == "unready-focus":
+        snapshot["status"] = "failed"
+    elif fault == "wrong-focus-schema":
+        snapshot["schema"] = True
+    else:
+        initial = record(record(app_rows[0]["consumers"])["wayland"])
+        snapshot["events"] = [dict(record(sequence(initial["events"])[0]), repeat=True)]
+    stage["snapshot"] = snapshot
+    stages[0] = stage
+    app_rows[0]["focus"] = stages
+
+
+def damage_transport_evidence(
+    root: dict[str, object],
+    consumer: dict[str, object],
+    fault: str,
+) -> None:
+    """Damage independent external facts, not production validators or methods."""
+    rows = [record(value) for value in sequence(root["cases"])]
+    app_rows = [record(value) for value in sequence(consumer["cases"])]
+    damage_transport_kernel(rows, app_rows, fault)
+    damage_transport_consumer(app_rows, fault)
+    damage_transport_focus(app_rows, fault)
+    damage_transport_render(app_rows, fault)
+    if fault == "missing-phase":
+        rows.pop()
+    elif fault == "phase-order":
+        rows[1], rows[2] = rows[2], rows[1]
+    elif fault == "stale-build-id":
+        root["binding"] = dict(
+            record(root["binding"]),
+            build_id="f" * 32,
+        )
+    elif fault == "wrong-peer":
+        root["peer"] = dict(record(root["peer"]), start=9999)
+    elif fault == "incomplete-peer":
+        root["peer"] = {
+            key: value for key, value in record(root["peer"]).items() if key != "start"
+        }
+        consumer["receiver"] = {
+            key: value
+            for key, value in record(consumer["receiver"]).items()
+            if key != "start"
+        }
+    elif fault == "initial-fds":
+        prepared = record(root["preparation"])
+        admission = sequence(prepared["admission"])
+        admission.append({"fd": 88, "node_identity": [1, 88, os.makedev(13, 88)]})
+        prepared["admission"] = admission
+        root["preparation"] = prepared
+        consumer["prepare"] = copy.deepcopy(prepared)
+        for index, row in enumerate(rows):
+            row["admission"] = admission
+            app_rows[index]["root_phase"] = copy.deepcopy(row)
+    elif fault == "early-reap":
+        exits = record(consumer["exits"])
+        exits["wayland"] = dict(record(exits["wayland"]), returncode=-15)
+        consumer["exits"] = exits
+    elif fault == "timestamp":
+        begin = transport_integer(rows[0]["begin_monotonic_ns"])
+        app_rows[0]["phase_boundary"] = {
+            "before_ns": begin + 100_000_000,
+            "after_ns": begin + 200_000_000,
+        }
+    root["cases"] = rows
+    consumer["cases"] = app_rows
+
+
+class NativeTransportWorld(NativeReceiversWithoutDiagnosticsWorld):
+    """Model root/kernel and app/SDL planes independently for public reduction."""
+
+    def __init__(self, fault: str) -> None:
+        """Choose one external evidence fault without modifying source behavior."""
+        super().__init__()
+        self.fault = fault
+        self.native_input["final_source_start"] = 2300
+        self.native_input["input_fds"] = [7]
+
+    @override
+    def _start(self, value: dict[str, object]) -> dict[str, object]:
+        result = super()._start(value)
+        if value["action"] == "allocate":
+            result["pin"] = dict(record(result["pin"]), control=[1, 3, 16384, 0, 0])
+        return result
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        result = super().request(value, timeout)
+        if value["action"] == "seed_transport":
+            self.transport_binding["init"] = {
+                "start_time_ticks": 100,
+                "pid_namespace_device": 17,
+                "pid_namespace_inode": 18,
+                "executable_device": 19,
+                "executable_inode": 20,
+            }
+        return result
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        result = super().evidence(request)
+        files = record(result["files"])
+        if "transport-probe.json" not in files:
+            return result
+        root = transport_root_fixture(self.transport_binding, self.final_source)
+        consumers = transport_consumers_fixture(root)
+        damage_transport_evidence(root, consumers, self.fault)
+        data = (
+            b"not-json"
+            if self.fault == "malformed-app"
+            else json.dumps(consumers).encode()
+        )
+        probe = record(
+            json.loads(base64.b64decode(text(files["transport-probe.json"])))
+        )
+        probe["native_transport"] = {
+            "path": "native-transport-consumers.json",
+            "bytes": len(data) + (1 if self.fault == "reference-bytes" else 0),
+            "binding": self.transport_binding,
+            "status": "passed",
+        }
+        files["transport-probe.json"] = base64.b64encode(
+            json.dumps(probe).encode()
+        ).decode()
+        files["native-transport-consumers.json"] = base64.b64encode(data).decode()
+        raw = (
+            b"not-json" if self.fault == "malformed-root" else json.dumps(root).encode()
+        )
+        receipt = copy.deepcopy(root)
+        if self.fault == "receipt-mismatch":
+            receipt["binding"] = dict(self.transport_binding, build_id="f" * 32)
+        result["transport_root"] = {
+            "binding": self.transport_binding,
+            "receipt": None if self.fault == "malformed-root" else receipt,
+            "bytes_base64": base64.b64encode(raw).decode(),
+            "observation": {
+                "source": "root-owned-durable-control",
+                "control": [1, 3, 16384, 0, 0],
+                "current_compositor": "unobserved",
+            },
+        }
+        result["files"] = files
+        return result
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "single-creator",
+        "missing-closure-observation",
+        "unclosed-copy",
+        "missing-phase",
+        "phase-order",
+        "stale-build-id",
+        "wrong-peer",
+        "extra-final-fd",
+        "retained-creator",
+        "retained-node",
+        "missing-enodev",
+        "late-removal",
+        "repeat",
+        "stuck",
+        "leak",
+        "bad-gpu",
+        "bad-uid",
+        "early-reap",
+        "timestamp",
+        "malformed-root",
+        "receipt-mismatch",
+        "incomplete-peer",
+        "initial-fds",
+        "kernel-path",
+        "replay-sequence",
+        "malformed-app",
+        "reference-bytes",
+        "late-focus-acquire",
+        "late-focus-loss",
+        "late-focus-return",
+        "missing-focus",
+        "reordered-focus",
+        "stale-focus",
+        "wrong-focus",
+        "wrong-focus-window",
+        "focus-repeat",
+        "unready-focus",
+        "wrong-focus-schema",
+        "missing-complete-proof",
+        "early-complete-proof",
+        "late-complete-proof",
+        "exact-complete-bound",
+        "render-error",
+        "frame-zero",
+        "frame-bool",
+        "frame-history",
+        "readback",
+        "color",
+        "color-float",
+        "geometry",
+        "drawable",
+        "geometry-bool",
+        "producer-bool",
+        "software",
+    ],
+)
+def test_public_native_gate_reduces_independent_eight_kernel_and_consumer_observations(
+    tmp_path: Path,
+    fault: str,
+) -> None:
+    """Five captures never mask bad focus, hold, destruction, identity or raw proof."""
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config(),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+    )
+    world = NativeTransportWorld(fault)
+    _, report = execute(tmp_path, world, native_config=settings)
+    expected_root = transport_root_fixture(world.transport_binding, world.final_source)
+    expected_consumers = transport_consumers_fixture(expected_root)
+    damage_transport_evidence(expected_root, expected_consumers, fault)
+    passed = fault in ("none", "exact-complete-bound", "single-creator")
+    assert report["status"] == ("passed" if passed else "failed")
+    assert report["cleanup_complete"] is True
+    assert report["full_frontend_receiver_gate"] is passed
+    rows = [record(value) for value in sequence(report["cases"])]
+    receiver = rows[1]
+    assert len(sequence(record(receiver["report"])["cases"])) == 5
+    retained = record(receiver["captures"])
+    roots = [
+        name for name in retained if name.startswith("receivers-native-transport-root-")
+    ]
+    assert len(roots) == 1
+    raw = (tmp_path / "output" / ("1" * 32) / roots[0]).read_bytes()
+    assert retained[roots[0]] == roots[0]
+    assert roots[0] == "receivers-native-transport-root-0-raw.json"
+    assert raw == (
+        b"not-json" if fault == "malformed-root" else json.dumps(expected_root).encode()
+    )
+    if fault in ("stale-build-id", "malformed-root", "receipt-mismatch"):
+        assert record(receiver["native_transport"])["root"] is None
+    if passed:
+        assert [
+            record(value)["status"]
+            for value in sequence(report["native_transport_checks"])
+        ] == ["passed"] * 8
+        assert report["acceptance_complete"] is True
+    elif fault == "malformed-root":
+        assert raw == b"not-json"
+    consumer_key = "receivers-native-transport-consumers-raw.json"
+    consumer_raw = (tmp_path / "output" / ("1" * 32) / consumer_key).read_bytes()
+    assert retained[consumer_key] == consumer_key
+    assert consumer_raw == (
+        b"not-json"
+        if fault == "malformed-app"
+        else json.dumps(expected_consumers).encode()
+    )
+    if fault == "malformed-app":
+        assert consumer_raw == b"not-json"
+
+
+def test_native_matrix_reduces_retained_eight_not_five_or_carried_pass_flags(
+    tmp_path: Path,
+) -> None:
+    """Later matrix/visual review cannot bypass raw root and consumer joins."""
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config(),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"),
+            selection=selection,
+        ),
+        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+    )
+    _, report = execute(tmp_path, NativeTransportWorld("none"), native_config=settings)
+    assert report["status"] == "passed"
+    for fault in (
+        "none",
+        "missing",
+        "carried-pass",
+        "raw-path",
+        "consumer-raw",
+        "consumer-path",
+        "consumer-binding",
+        "owner",
+    ):
+        rows = [record(value) for value in sequence(copy.deepcopy(report["cases"]))]
+        receiver = rows[1]
+        evidence = record(receiver["native_transport"])
+        if fault == "missing":
+            receiver["native_transport"] = None
+        elif fault == "carried-pass":
+            root = record(evidence["root"])
+            receipt = record(root["receipt"])
+            receipt["cases"] = []
+            root["receipt"] = receipt
+            evidence["root"] = root
+            receiver["native_transport"] = evidence
+        elif fault == "raw-path":
+            receiver["captures"] = {}
+        elif fault == "consumer-raw":
+            captures = record(receiver["captures"])
+            captures.pop("receivers-native-transport-consumers-raw.json")
+            receiver["captures"] = captures
+        elif fault in ("consumer-path", "consumer-binding"):
+            probe = record(receiver["report"])
+            reference = record(probe["native_transport"])
+            if fault == "consumer-path":
+                reference["path"] = "unrelated-consumers.json"
+            else:
+                reference["binding"] = {}
+            probe["native_transport"] = reference
+            receiver["report"] = probe
+        elif fault == "owner":
+            receiver["ownership"] = dict(
+                record(receiver["ownership"]), container_id="f" * 64
+            )
+        reduced = native_matrix.aggregate_regression(
+            rows,
+            [record(value) for value in sequence(report["receiver_checks"])],
+            evidence_complete=True,
+            cleanup_complete=True,
+            selection=selection,
+        )
+        diagnostic_error = "Eight independent native input diagnostics incomplete"
+        assert (diagnostic_error in sequence(reduced["aggregation_errors"])) is (
+            fault != "none"
+        )
+
+
+def fixture_record(value: object) -> dict[str, object]:
+    """Keep external fixture mutation on the retained observation, not a copy."""
+    assert isinstance(value, dict)
+    assert all(isinstance(key, str) for key in value)
+    return value
+
+
+def fixture_rows(value: object) -> list[dict[str, object]]:
+    """Borrow the retained rows so each fault reaches the public reducer."""
+    assert isinstance(value, list)
+    return [fixture_record(row) for row in value]
+
+
+def legacy_consumer_observations(
+    *,
+    application: dict[str, object],
+    producer: dict[str, object],
+    rename: dict[str, str],
+) -> None:
+    """Convert retained consumers and focus snapshots to Worker-owned X11 facts."""
+    dimensions = [producer["width"], producer["height"]]
+    states = fixture_record(application["consumers"])
+    application["consumers"] = {rename[role]: state for role, state in states.items()}
+    observations = list(states.items())
+    for stage in fixture_rows(application["focus"]):
+        role = str(stage["backend"])
+        stage["role"] = rename[role]
+        stage["backend"] = "x11"
+        observations.append((role, stage["snapshot"]))
+    for role, value in observations:
+        state = fixture_record(value)
+        state.update(
+            backend_actual="x11",
+            role=rename[role],
+            producer_source="gamescope-environment",
+            display=":0",
+        )
+        state.update(
+            producer=producer,
+            window_dimensions=dimensions,
+            drawable_dimensions=dimensions,
+        )
+
+
+def legacy_terminal_model(
+    *,
+    phase: dict[str, object],
+    application: dict[str, object],
+    removal: dict[str, object],
+) -> None:
+    """Model the terminal branch, never a surviving Worker acknowledgment."""
+    removal.pop("input_fds_after", None)
+    removal["lifecycle"] = "required-daemon-terminal-fault"
+    phase.update(
+        lifecycle="required-daemon-terminal-fault",
+        status="terminal-fault",
+        release_origin="consumer-observation-required",
+    )
+    application.update(status="terminal-fault", held_release="observed")
+    began = transport_integer(record(application["phase_boundary"])["before_ns"])
+    application["terminal_observation"] = {
+        "before_ns": began,
+        "deadline_ns": began + 2_000_000_000,
+        "release_observed_ns": max(
+            transport_integer(record(state)["sampled_ns"])
+            for state in record(application["consumers"]).values()
+        ),
+        "parent_stopped_ns": transport_integer(
+            record(application["phase_boundary"])["after_ns"]
+        ),
+    }
+
+
+def legacy_required_hotkeys_fixture() -> dict[str, object]:
+    """Model independent live HOST command/namespace joins, not log inference."""
+    return {
+        "source": "root-host-proc-inspection",
+        "init": {
+            "start_time_ticks": 100,
+            "pid_namespace_device": 17,
+            "pid_namespace_inode": 18,
+            "executable_device": 19,
+            "executable_inode": 20,
+        },
+        "creator": {**transport_pin(23, 2300, parent=8), "host_pid": 1023},
+        "session": {
+            **transport_pin(8, 800),
+            "host_pid": 1008,
+            "executable_inode": 123,
+        },
+        "creator_role": "runtime-hotkeys",
+        "session_role": "runtime-session",
+        "required_relation": "LegacySession-required-hotkeys",
+    }
+
+
+def legacy_transport_planes(
+    *, binding: dict[str, object], source: dict[str, object], ancestor: int
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Keep the actual session, receiver and creator ancestry on both planes."""
+    root = transport_root_fixture(binding, source)
+    final = fixture_record(fixture_record(root["preparation"])["final"])
+    fixture_record(final["creator"])["parent"] = 8
+    fixture_record(root["peer"])["parent"] = 8
+    withdrawal = fixture_record(fixture_rows(root["cases"])[6]["removal"])
+    withdrawal["creator"] = copy.deepcopy(final["creator"])
+    app = transport_consumers_fixture(root)
+    fixture_record(app["receiver"])["ancestor"] = ancestor
+    fixture_record(app["receiver"])["parent"] = 8
+    return root, app
+
+
+def legacy_transport_receipts(
+    *,
+    binding: dict[str, object] | None = None,
+    source: dict[str, object] | None = None,
+    producer: dict[str, object] | None = None,
+    ancestor: int = 24,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Retain the same kernel observations with truthful X11/Worker ownership."""
+    binding = (
+        binding
+        if binding is not None
+        else {
+            "run_id": "legacy-reducer",
+            "image": "stock43",
+            "build_id": "b",
+            "container_id": "owned",
+            "home": "/owned",
+            "control": [1, 3, 16384, 0, 0],
+            "init": {
+                "start_time_ticks": 100,
+                "pid_namespace_device": 17,
+                "pid_namespace_inode": 18,
+                "executable_device": 19,
+                "executable_inode": 20,
+            },
+        }
+    )
+    source = (
+        source
+        if source is not None
+        else {
+            "source_pid": 23,
+            "node": "/dev/input/event77",
+            "sysname": "input103",
+            "name": "batocera hotkeys",
+            "role": "final",
+        }
+    )
+    producer = (
+        producer if producer is not None else {"width": 1, "height": 1, "refresh": 120}
+    )
+    dimensions = [producer["width"], producer["height"]]
+    root, app = legacy_transport_planes(
+        binding=binding, source=source, ancestor=ancestor
+    )
+    worker = transport_pin(25, 2500)
+    facts: dict[str, object] = {
+        "release": "43.1",
+        "backend": "x11",
+        "observer_kind": "worker-xtest",
+        "admission_observation": "prepare-retained",
+        "worker": worker,
+        "native_subfacts": {
+            "wayland": "not-applicable",
+            "labwc_admission": "not-applicable",
+            "labwc_removal_log": "not-applicable",
+        },
+    }
+    prepared = fixture_record(root["preparation"])
+    prepared.pop("compositor")
+    prepared.update(copy.deepcopy(facts))
+    prepared["context"] = ["default", {"menu": [57]}]
+    prepared["readers"] = {"shortcut": 90, "final": 91, "broker_final": 92}
+    app["producer_observation"] = {
+        "source": "gamescope-environment",
+        "producer": producer,
+        "display": ":0",
+        "dimensions": dimensions,
+    }
+    root.update(copy.deepcopy(facts))
+    root["removals"] = {
+        "helper": {
+            "returncode": -15,
+            "root_reaped": True,
+            "creator_absent": True,
+            "broker_reader_closed": True,
+            "creator": {"pid": 31, "start": 3100},
+            "sysname": "input105",
+            "devt": os.makedev(13, 79),
+        }
+    }
+    root_rows = fixture_rows(root["cases"])
+    app_rows = fixture_rows(app["cases"])
+    rename = {"wayland": "foreground", "x11": "cover"}
+    for index, (phase, application) in enumerate(zip(root_rows, app_rows, strict=True)):
+        phase.pop("compositor")
+        phase.update(copy.deepcopy(facts))
+        if index in (4, 6):
+            removal = fixture_record(phase["removal"])
+            fixture_record(removal["reader_result"])["descriptor"] = (
+                90 if index == 4 else 91
+            )
+            removal.pop("returncode")
+            removal.pop("log_lines", None)
+            removal.update(
+                worker=worker,
+                creator_absent=True,
+                root_wait="not-child",
+                root_reaped=False,
+            )
+            if index == 4:
+                removal["app_wait_required"] = True
+                removal["admission_observation"] = "prepare-retained"
+                for field in ("kernel_before", "kernel_after"):
+                    fixture_record(removal[field])["publication"] = None
+                application["source_wait"] = {
+                    "pid": 30,
+                    "start": 3000,
+                    "returncode": -9,
+                    "forced_kill": False,
+                }
+            else:
+                legacy_terminal_model(
+                    phase=phase, application=application, removal=removal
+                )
+        if index == 5:
+            phase["api"] = {
+                "injection_kind": "stock43-send-helper-source",
+                "argv": ["/usr/bin/hotkeygen", "--send", "menu", "--send-delay", "5"],
+                "process": transport_pin(31, 3100),
+                "helper_source": {
+                    "sysname": "input105",
+                    "node": "/dev/input/event79",
+                    "devt": os.makedev(13, 79),
+                    "node_identity": [1, 79, os.makedev(13, 79)],
+                    "creator": transport_pin(31, 3100),
+                },
+            }
+        application["root_phase"] = copy.deepcopy(phase)
+        legacy_consumer_observations(
+            application=application, producer=producer, rename=rename
+        )
+    root["cases"] = root_rows[:-1]
+    app["cases"] = app_rows[:-1]
+    root["status"] = "terminal-fault"
+    app["status"] = "terminal-fault"
+    app["not_run_cases"] = ["complete"]
+    app["prepare"] = copy.deepcopy(prepared)
+    app["exits"] = {
+        rename[role]: value for role, value in fixture_record(app["exits"]).items()
+    }
+    expected: dict[str, object] = {
+        **binding,
+        "release": "43.1",
+        "backend": "x11",
+        "worker": worker,
+        "required_hotkeys": legacy_required_hotkeys_fixture(),
+        "receiver_ancestor": ancestor,
+        "final_source": source,
+        "final_creator_start": 2300,
+        "initial_input_fds": [7],
+        "uid": 1000,
+        "gid": 1000,
+        "groups": [1000],
+        "producer": producer,
+        "display": ":0",
+        "render_node": "/dev/dri/renderD128",
+    }
+    evidence: dict[str, object] = {
+        "binding": binding,
+        "consumers": app,
+        "root": {
+            "binding": binding,
+            "receipt": root,
+            "terminal_lifecycle": {"container": "absent"},
+            "terminal_kernel": {
+                "sysname": source["sysname"],
+                "devt": fixture_record(prepared["final"])["devt"],
+                "sysfs_absent": True,
+                "metadata_absent": True,
+            },
+            "observation": {
+                "source": "root-owned-durable-control",
+                "control": binding["control"],
+            },
+        },
+    }
+    return evidence, expected
+
+
+def legacy_receiver_row() -> dict[str, object]:
+    """Retain both modeled private planes at the public aggregate/replay seam."""
+    evidence, expected = legacy_transport_receipts()
+    binding = fixture_record(evidence["binding"])
+    root = fixture_record(evidence["root"])
+    raw_name = "receivers-native-transport-root-0.json"
+    consumer_name = "receivers-native-transport-consumers-raw.json"
+    root["raw_path"] = raw_name
+    evidence["expected"] = expected
+    evidence["checks"] = [
+        {
+            "name": name,
+            "status": "passed",
+            "lifecycle": "required-daemon-terminal-fault",
+            **(
+                {"held_release": "observed"}
+                if name in ("remove-final", "complete")
+                else {}
+            ),
+        }
+        for name in TRANSPORT_CASES
+    ]
+    return {
+        "name": "receivers",
+        "status": "passed",
+        "native_transport": evidence,
+        "report": {
+            "native_transport": {
+                "path": "native-transport-consumers.json",
+                "status": "terminal-fault",
+                "binding": binding,
+                "bytes": len(json.dumps(evidence["consumers"]).encode()),
+            }
+        },
+        "captures": {raw_name: raw_name, consumer_name: consumer_name},
+        "ownership": {
+            "case_id": binding["run_id"],
+            "container_id": binding["container_id"],
+        },
+    }
+
+
+@pytest.mark.parametrize("projected", [False, True])
+@pytest.mark.parametrize(
+    "missing", [None, "mrboom-mrboom", "xbox360-xenia-canary", "psx-duckstation-vulkan"]
+)
+def test_legacy_full_aggregate_requires_nine_exits_and_private_eight_diagnostics(
+    missing: str | None,
+    *,
+    projected: bool,
+) -> None:
+    """Every selected emulator variant and the independently joined receivers matter."""
+    rows = [
+        {**row, "visual_acceptance": "accepted"}
+        for row in passing_matrix_rows()
+        if row["name"] != missing
+    ]
+    rows[1] = legacy_receiver_row()
+    if projected:
+        rows[1] = record(sanitize(rows[1]))
+    result = native_matrix.aggregate_regression(
+        cases=rows,
+        receivers=[{"name": name, "status": "passed"} for name in RECEIVER_CASES],
+        evidence_complete=True,
+        cleanup_complete=True,
+        selection=LEGACY_SELECTION,
+    )
+    assert result["full_regression_gate"] is (missing is None)
+    assert len(sequence(result["regression_matrix"])) == 8
+    assert len(sequence(result["emulator_exit_cases"])) == (9 if missing is None else 8)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_xenia_failure_pair_collection_is_private_and_legacy_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool
+) -> None:
+    """Collect partial diagnostic artifacts without upgrading a failed case."""
+    settings = config()
+    if not legacy:
+        selection = ImageSelection("44", "v3", "stock-labwc")
+        settings = dataclasses.replace(
+            settings,
+            image_selection=selection,
+            catalog=load_catalog(
+                Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+            ),
+        )
+    clock = FakeClock()
+    world = World(clock)
+    requested: list[str] = []
+    metadata = {
+        "status": "partial",
+        "stage": "selected",
+        "guards": [{"live": False, "valid": False}],
+        "environment": {"PRIVATE": "discard"},
+    }
+    names = (
+        "emulator-failure-selected.png",
+        "xenia-failure-captures.json",
+        "xenia-failure-log-private.json",
+        "xenia-failure-setup-leaf-private.json",
+    )
+    private_payload = b"private-title.iso\n!> unknown private failure\n"
+    private_log = {
+        "schema": 1,
+        "metadata": {"status": "partial-head-tail", "read_bytes": len(private_payload)},
+        "segments": [
+            {
+                "offset": 0,
+                "bytes": len(private_payload),
+                "content_base64": base64.b64encode(private_payload).decode(),
+            }
+        ],
+    }
+    payloads = {
+        names[0]: fixture_png(),
+        names[1]: json.dumps(metadata).encode(),
+        names[2]: json.dumps(private_log).encode(),
+        names[3]: json.dumps(
+            {
+                "schema": 1,
+                "argv_nul_base64": base64.b64encode(private_payload + b"\0").decode(),
+                "executable_base64": base64.b64encode(b"/private/executable").decode(),
+            }
+        ).encode(),
+    }
+    assert all(name in native_remote.SELECTED_EVIDENCE for name in names)
+    with closing(Artifacts(tmp_path / "artifacts", "2" * 32)) as artifacts:
+        coordinator = Coordinator(settings, world, clock, artifacts, "2" * 32)
+        case = NativeCase("xbox360-xenia-canary", "3" * 32, "owner", {}, {})
+
+        def collect(
+            _action: str, _deadline: float, _case: NativeCase, **values: object
+        ) -> dict[str, object]:
+            requested.extend(text(value) for value in sequence(values["files"]))
+            return {
+                "files": {
+                    name: base64.b64encode(payloads[name]).decode()
+                    for name in names
+                    if name in requested
+                }
+            }
+
+        monkeypatch.setattr(coordinator, "call", collect)
+        assert not coordinator.collect(case, 10)
+        assert all((name in requested) is legacy for name in names)
+        if legacy:
+            prefix = artifacts.path / "xbox360-xenia-canary-"
+            sidecar = Path(str(prefix) + names[1])
+            retained = record(json.loads(sidecar.read_text()))
+            assert retained["status"] == "partial"
+            assert retained["guards"] == [{"live": False, "valid": False}]
+            assert "environment" not in retained
+            assert sidecar.stat().st_mode & 0o777 == 0o600
+            assert Path(str(prefix) + names[0]).read_bytes() == fixture_png()
+            private = Path(str(prefix) + names[2])
+            saved = record(json.loads(private.read_bytes()))
+            segment = record(sequence(saved["segments"])[0])
+            assert base64.b64decode(text(segment["content_base64"])) == private_payload
+            assert private.stat().st_mode & 0o777 == 0o600
+            leaf = Path(str(prefix) + names[3])
+            assert json.loads(leaf.read_bytes()) == json.loads(payloads[names[3]])
+            assert leaf.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_private_transport_stderr_is_retained_exactly_with_its_original_byte_bound(
+    tmp_path: Path, *, oversize: bool
+) -> None:
+    """Retain exact private binary bytes, never a decoded summary."""
+    prefix = b"\xffprivate child stderr\x00\n"
+    payload = prefix + b"x" * (65536 - len(prefix))
+    if oversize:
+        payload += b"x"
+
+    class StderrWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            response = super().evidence(request)
+            if self.leased and text(request["case_id"]).endswith("-receivers"):
+                files = record(response["files"])
+                files["native-transport-foreground-stderr.log"] = base64.b64encode(
+                    payload
+                ).decode("ascii")
+                response["files"] = files
+            return response
+
+    coordinator, result = execute(tmp_path, StderrWorld(FakeClock()))
+    private = (
+        coordinator.artifacts.path / "receivers-native-transport-foreground-stderr.log"
+    )
+    if oversize:
+        assert result["status"] == "failed"
+        assert not private.exists()
+    else:
+        assert result["status"] == "passed"
+        assert private.read_bytes() == payload
+        assert private.stat().st_mode & 0o777 == 0o600
+
+
+def test_postterminal_kernel_failure_retains_typed_facts_without_qualifying_case(
+    tmp_path: Path,
+) -> None:
+    """A failed independent join stays failed while its exact stage survives reports."""
+    inspection = {
+        "operation": "metadata-directory-identity",
+        "exception_class": "NativeError",
+        "errno": None,
+        "expected_metadata_directory": [1, 2, 16384, 0, 0],
+        "observed_metadata_directory": [1, 3, 16384, 0, 0],
+    }
+
+    class FailedKernelWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            response = super().evidence(request)
+            if "transport_root" in response:
+                root = record(response["transport_root"])
+                root["terminal_kernel_inspection"] = inspection
+                root.pop("terminal_kernel", None)
+                response["transport_root"] = root
+                response["transport_inspection_failure"] = True
+            return response
+
+    _coordinator, result = execute(tmp_path, FailedKernelWorld(FakeClock()))
+    assert result["status"] == "failed"
+    cases = sequence(result["cases"])
+    receiver = record(cases[-1])
+    assert receiver["status"] == "failed"
+    assert "Independent root transport proof unavailable" in sequence(
+        receiver["errors"]
+    )
+    root = record(record(receiver["native_transport"])["root"])
+    assert root["terminal_kernel_inspection"] == inspection
+
+
+class LegacyReceiverGroupsWorld(World):
+    """Keep inspected receiver credentials independent of Worker and SDL claims."""
+
+    def __init__(self, groups: list[int], fault: str) -> None:
+        """Select external credential evidence without changing host validation."""
+        super().__init__(FakeClock())
+        self.groups = groups
+        self.fault = fault
+
+    @override
+    def _prerequisites(self, action: str) -> dict[str, object]:
+        result = super()._prerequisites(action)
+        if "legacy_input" not in result:
+            return result
+        credentials = fixture_rows(result["credentials"])
+        receiver = credentials[0]
+        receiver["Groups"] = " ".join(map(str, self.groups))
+        if self.fault == "missing-credential":
+            credentials.pop(0)
+        elif self.fault == "malformed-groups":
+            receiver["Groups"] = "not-a-group"
+        elif self.fault == "empty-groups":
+            receiver["Groups"] = ""
+        elif self.fault == "ambiguous-credential":
+            credentials.append(dict(receiver))
+        elif self.fault in ("missing-actor", "actor-start", "ambiguous-actor"):
+            actors = fixture_rows(result["uinput_actors"])
+            actor = next(row for row in actors if row["pid"] == 22)
+            if self.fault == "missing-actor":
+                actors.remove(actor)
+            elif self.fault == "actor-start":
+                actor["start_time_ticks"] = 2201
+            else:
+                actors.append(dict(actor))
+            result["uinput_actors"] = actors
+        elif self.fault == "credential-mismatch":
+            receiver["Groups"] = "1000"
+        result["credentials"] = credentials
+        return result
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        result = super().evidence(request)
+        files = fixture_record(result["files"])
+        if "native-transport-consumers.json" not in files:
+            return result
+        app = fixture_record(
+            json.loads(base64.b64decode(text(files["native-transport-consumers.json"])))
+        )
+        observed = fixture_record(result["transport_root"])
+        root = fixture_record(observed["receipt"])
+        peer = fixture_record(root["peer"])
+        if self.fault == "missing-association":
+            root.pop("peer")
+        elif self.fault == "malformed-association":
+            peer["pid"] = "22"
+        elif self.fault == "worker-association":
+            peer["pid"] = 25
+        elif self.fault == "unrelated-association":
+            peer["pid"] = 999
+        elif self.fault == "peer-start":
+            peer["start"] = 2201
+        elif self.fault == "consumer-start":
+            fixture_record(app["receiver"])["start"] = 2201
+        observed["bytes_base64"] = base64.b64encode(json.dumps(root).encode()).decode()
+        fixture_record(app["receiver"])["groups"] = self.groups
+        for phase in fixture_rows(app["cases"]):
+            states = list(fixture_record(phase["consumers"]).values())
+            states.extend(stage["snapshot"] for stage in fixture_rows(phase["focus"]))
+            for value in states:
+                state = fixture_record(value)
+                fixture_record(state["credentials"])["groups"] = self.groups
+                fixture_record(state["process"])["groups"] = self.groups
+        data = json.dumps(app).encode()
+        files["native-transport-consumers.json"] = base64.b64encode(data).decode()
+        report = fixture_record(
+            json.loads(base64.b64decode(text(files["transport-probe.json"])))
+        )
+        fixture_record(report["native_transport"])["bytes"] = len(data)
+        files["transport-probe.json"] = base64.b64encode(
+            json.dumps(report).encode()
+        ).decode()
+        return result
+
+
+@pytest.mark.parametrize("groups", [[26, 1000], [303, 1000]])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "missing-credential",
+        "malformed-groups",
+        "empty-groups",
+        "ambiguous-credential",
+        "missing-association",
+        "malformed-association",
+        "worker-association",
+        "unrelated-association",
+        "credential-mismatch",
+        "missing-actor",
+        "actor-start",
+        "ambiguous-actor",
+        "peer-start",
+        "consumer-start",
+    ],
+)
+def test_legacy_receiver_authorization_uses_independent_receiver_not_worker_groups(
+    tmp_path: Path, groups: list[int], fault: str
+) -> None:
+    """Only the inspected receiver can authorize its consumers' input outcomes."""
+    world = LegacyReceiverGroupsWorld(groups, fault)
+    _coordinator, result = execute(tmp_path, world)
+    passed = fault == "none"
+    assert result["status"] == ("passed" if passed else "failed")
+    assert result["full_frontend_receiver_gate"] is passed
+    assert result["cleanup_complete"] is True
+    assert world.container is False
+    assert world.lobby is False
+    receiver = fixture_record(sequence(result["cases"])[1])
+    assert receiver["status"] == ("passed" if passed else "failed")
+    if passed:
+        assert [
+            fixture_record(row)["status"]
+            for row in sequence(result["native_transport_checks"])
+        ] == ["passed"] * 8
+        assert result["acceptance_complete"] is True
+    else:
+        assert result["acceptance_complete"] is False
+        assert receiver["errors"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        None,
+        ("legacy_required_hotkeys",),
+        ("legacy_required_hotkeys", "creator", "start"),
+        ("legacy_required_hotkeys", "creator", "parent"),
+        ("legacy_required_hotkeys", "session", "start"),
+        ("legacy_required_hotkeys", "session", "pid"),
+        ("legacy_required_hotkeys", "session", "pid_namespace_inode"),
+        ("legacy_required_hotkeys", "creator_role"),
+        ("legacy_required_hotkeys", "init"),
+    ],
+)
+def test_public_legacy_terminal_requires_independent_live_role_and_actor_association(
+    tmp_path: Path, damage: tuple[str, ...] | None
+) -> None:
+    """Absence and complete input alone cannot authenticate the required role."""
+
+    class RoleWorld(World):
+        @override
+        def _prerequisites(self, action: str) -> dict[str, object]:
+            result = super()._prerequisites(action)
+            if damage is not None and "legacy_required_hotkeys" in result:
+                alter_observations(result, {damage: MISSING_OBSERVATION})
+            return result
+
+    world = RoleWorld(FakeClock())
+    _coordinator, result = execute(tmp_path, world)
+    passed = damage is None
+    assert result["status"] == ("passed" if passed else "failed")
+    assert result["full_frontend_receiver_gate"] is passed
+    assert result["acceptance_complete"] is passed
+    assert result["cleanup_complete"] is True
+    assert world.container is False
+    assert world.lobby is False

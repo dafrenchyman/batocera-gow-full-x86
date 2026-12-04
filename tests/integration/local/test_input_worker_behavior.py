@@ -18,6 +18,7 @@ import pytest
 
 from batocera_gow.runtime import input_transport as transport
 from batocera_gow.runtime import input_worker
+from batocera_gow.runtime import legacy_input as supervision
 from batocera_gow.runtime.x11_input import InputState
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
@@ -163,6 +164,56 @@ def test_partial_records_reset_and_disconnect_preserve_order_and_fd_ownership(
         assert stat.S_ISFIFO(os.fstat(reader).st_mode)
         assert worker.sources == {}
         assert desktop.closes == 0
+
+
+@pytest.mark.parametrize("report_value", [1, -7, -(2**31), 2**31 - 1])
+def test_kernel_sync_values_frame_output_and_disconnect_without_losing_holds(
+    worker_pair: tuple[input_worker.Worker, socket.socket, Desktop], report_value: int
+) -> None:
+    """Forward real record order and kernel release frames regardless of sync value."""
+    worker, parent, desktop = worker_pair
+    with ExitStack() as cleanup:
+        reader, writer = os.pipe()
+        cleanup.callback(os.close, reader)
+        cleanup.callback(os.close, writer)
+        owned = admit(worker, parent, reader)
+        os.write(
+            writer,
+            event(1, 30, 1)
+            + event(1, 0x110, 1)
+            + event(2, 0, 12)
+            + event(2, 1, -4)
+            + event(0, 0, report_value),
+        )
+        assert worker.drain("keyboard")
+        assert desktop.events == [
+            ("key", 30, 1),
+            ("button", 1, 1),
+            ("motion", 12, -4),
+            ("flush", 0, 0),
+        ]
+        # Linux input_disconnect_device emits key releases followed by SYN_REPORT1.
+        os.write(
+            writer,
+            event(1, 30, 0) + event(1, 0x110, 0) + event(0, 0, 1),
+        )
+        assert worker.drain("keyboard")
+        assert desktop.events[-3:] == [
+            ("key", 30, 0),
+            ("button", 1, 0),
+            ("flush", 0, 0),
+        ]
+        os.write(writer, event(1, 31, 1))
+        assert worker.drain("keyboard")
+        transport.send_message(parent, {"op": "remove", "source": "keyboard"})
+        assert worker.message()
+        assert desktop.events[-3:] == [
+            ("key", 31, 1),
+            ("key", 31, 0),
+            ("flush", 0, 0),
+        ]
+        assert worker.sources == {}
+        assert_closed(owned)
 
 
 @pytest.mark.parametrize(
@@ -392,7 +443,7 @@ def test_broker_readiness_failure_publishes_status_and_reaps_both_owned_children
     def paths(value: str | Path) -> Path:
         return uinput if str(value) == "/dev/uinput" else Path(value)
 
-    monkeypatch.setattr(transport, "Path", paths)
+    monkeypatch.setattr(supervision, "Path", paths)
     processes = BrokerProcesses()
     elapsed = 0.0
 
@@ -401,7 +452,7 @@ def test_broker_readiness_failure_publishes_status_and_reaps_both_owned_children
         elapsed += 10
         return elapsed
 
-    owner = transport.Broker(
+    owner = supervision.Broker(
         ["fixture-application"],
         (os.getuid(), os.getgid()),
         processes,
@@ -441,7 +492,7 @@ def test_broker_worker_messages_and_closing_deadline_are_observable(
     status = tmp_path / "status.json"
     monkeypatch.setattr(transport, "STATUS", status)
     clock = Clock()
-    broker = transport.Broker(
+    broker = supervision.Broker(
         ["fixture"], (1234, 2345), BrokerProcesses(), clock.monotonic, clock.sleep
     )
     parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)

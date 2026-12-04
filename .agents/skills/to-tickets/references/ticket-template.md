@@ -22,3 +22,7 @@ For conditional work only, include a distinct `Proceed only if` statement here. 
 - [<NN>: <Prerequisite title>](<NN>-<short-name>.md)
 
 Use `None` when there are no prerequisite tickets. Include every genuine required blocker and identify a missing input if ticket status alone cannot establish it. Do not imply that no blockers authorizes execution.
+
+## Progress
+
+Append timestamped execution updates here under the shared lifecycle's progress rules, oldest first. Leave this section without entries until work produces an observed result or blocker.

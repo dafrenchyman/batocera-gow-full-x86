@@ -16,6 +16,7 @@ from batocera_gow.runtime.duckstation_visual import (
     VisualError,
     select_visual,
 )
+from batocera_gow.runtime.selection import profile_selection
 from batocera_gow.runtime.system_override import install_override
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
@@ -25,6 +26,14 @@ EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 def override_asset(pytestconfig: pytest.Config) -> Path:
     """Provide the declared build input, not a Python-module-adjacent resource."""
     return pytestconfig.rootpath / "build-assets/runtime/es_systems_gow_duckstation.cfg"
+
+
+@pytest.fixture(params=("legacy", "v44"))
+def installation_asset(override_asset: Path, request: pytest.FixtureRequest) -> Path:
+    """Exercise identical conservative ownership for both shipped PSX commands."""
+    if request.param == "v44":
+        return override_asset.with_name("es_systems_gow_duckstation_v44.cfg")
+    return override_asset
 
 
 def invoke(program: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -53,9 +62,10 @@ def profile(tmp_path: Path) -> tuple[Path, Path]:
 
 def test_startup_installs_only_partial_command_and_repeated_install_is_noop(
     profile: tuple[Path, Path],
-    override_asset: Path,
+    installation_asset: Path,
 ) -> None:
     """Install once without replacing unrelated bytes or an existing inode."""
+    override_asset = installation_asset
     home, directory = profile
     before = (directory / "es_systems_other.cfg").read_bytes()
     assert (
@@ -122,10 +132,11 @@ def test_startup_installs_only_partial_command_and_repeated_install_is_noop(
 def test_startup_preserves_modified_or_conflicting_user_commands(
     tmp_path: Path,
     profile: tuple[Path, Path],
-    override_asset: Path,
+    installation_asset: Path,
     conflict: str,
 ) -> None:
     """Refuse unsafe directories and leave foreign commands and targets untouched."""
+    override_asset = installation_asset
     home, directory = profile
     destination = directory / "es_systems_gow_duckstation.cfg"
     outside = tmp_path / "foreign"
@@ -211,6 +222,34 @@ def test_wrapper_exec_preserves_pid_environment_and_non_qt_arguments(
     assert observed["path"] == os.environ["PATH"]
     assert observed["loader"] == os.environ.get("LD_LIBRARY_PATH")
     assert witness.exists() is (renderer == "OpenGL")
+
+
+def test_native_wayland_opengl_never_discovers_an_x11_visual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve the stock native Qt route and its generated OpenGL arguments."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
+    settings = tmp_path / "settings.ini"
+    settings.write_text("[GPU]\nRenderer=OpenGL\n", encoding="utf-8")
+    child = tmp_path / "stock-consumer"
+    shutil.copyfile(EXECUTABLE_FIXTURES / "stock_consumer.py", child)
+    child.chmod(0o755)
+    witness = tmp_path / "discovery"
+    result = invoke(
+        EXECUTABLE_FIXTURES / "duckstation_launch.py",
+        str(settings),
+        str(child),
+        str(witness),
+        "failure",
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["argv"] == [
+        "-batch",
+        "-nogui",
+        "--",
+        "private disc.chd",
+    ]
+    assert not witness.exists()
 
 
 @pytest.mark.parametrize(
@@ -437,6 +476,32 @@ def test_native_launch_prefix_comes_from_the_exact_installed_es_override(
         "LD_LIBRARY_PATH": "/stock/libraries",
         "sentinel": "preserved",
     }
+
+
+def test_v44_native_command_matches_the_stock_launcher_and_preserves_environment(
+    tmp_path: Path, pytestconfig: pytest.Config
+) -> None:
+    """Direct cases validate the same installed44 PSX command as the frontend."""
+    asset = (
+        pytestconfig.rootpath
+        / "build-assets/runtime/es_systems_gow_duckstation_v44.cfg"
+    )
+    installed = tmp_path / "es_systems_gow_duckstation.cfg"
+    installed.write_bytes(asset.read_bytes())
+    original = {"PATH": "/usr/bin", "QT_QPA_PLATFORM": "wayland"}
+    result = launcher_environment(
+        installed=installed,
+        asset=asset,
+        environment=original,
+        selection=profile_selection("batocera-v44-v3"),
+    )
+    assert result == {
+        "PATH": "/opt/gow-full-x86/emulator-wrappers:/usr/bin",
+        "QT_QPA_PLATFORM": "wayland",
+    }
+    assert original == {"PATH": "/usr/bin", "QT_QPA_PLATFORM": "wayland"}
+    with pytest.raises(RuntimeError, match="command contract"):
+        launcher_environment(installed, asset, original)
 
 
 def test_failed_publication_open_removes_only_owned_staging(

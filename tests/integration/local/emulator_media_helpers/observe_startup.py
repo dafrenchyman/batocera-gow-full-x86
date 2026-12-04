@@ -6,15 +6,15 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.emulator_lifecycle import (
     EmulatorLifecycle,
     ExitBudgets,
     PrivateOutput,
     TransitionError,
 )
-from batocera_gow.runtime.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.input_transport import process_stat
-from batocera_gow.runtime.native_diagnostics import publish_json
+from batocera_gow.runtime.resources import publish_json
 
 
 def main() -> None:

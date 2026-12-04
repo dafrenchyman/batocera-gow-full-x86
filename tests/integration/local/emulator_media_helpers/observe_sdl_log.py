@@ -3,14 +3,15 @@
 import ctypes
 import ctypes.util
 import json
+import os
 import sys
 
-from batocera_gow.runtime.emulator_probe import SDLDiscoveryMode
+from batocera_gow.runtime.diagnostics.emulator_probe import SDLDiscoveryMode
 
 
 def main() -> None:
     """Emit real SDL messages while tracking forwarding and restored state."""
-    name = ctypes.util.find_library("SDL2-2.0")
+    name = os.environ.get("GOW_TEST_LIBSDL2", ctypes.util.find_library("SDL2-2.0"))
     if name is None:
         raise SystemExit(77)
     library = ctypes.CDLL(name)

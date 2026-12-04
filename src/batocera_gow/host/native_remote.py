@@ -6,7 +6,6 @@ each invocation independently validates identities before an owned effect.
 """
 
 import base64
-import hashlib
 import json
 import math
 import os
@@ -18,7 +17,8 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from collections.abc import Mapping
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 LINUX_MAX_ERRNO = 4095
@@ -32,6 +32,12 @@ MOUNTINFO_PREFIX_FIELDS = 6
 DEVICE_TABLE_COLUMNS = 2
 INPUT_DEVICE_MAJOR = 13
 IMAGE_CHUNK_BYTES = 64 * 1024**2
+MAX_INIT_COMMAND_BYTES = 4096
+MAX_TRANSPORT_STDERR_BYTES = 65536
+_CURL_HTTP_ERROR = 22
+_LOBBY_STOP_STATUS = "\nGOW_STOP_HTTP_STATUS="
+_MAX_LOBBY_STOP_RESPONSE_BYTES = 65536
+PROC_START_FIELD = 19
 
 
 class NativeError(RuntimeError):
@@ -46,14 +52,21 @@ OPERATION_FAILURES = {
     "Control directory changed before lease update": "lease-control-identity",
     "Remote operation deadline expired": "deadline",
     "Native operation deadline expired": "deadline",
+    "Native owned container init binding failed": "native-init-binding",
+    "Native owned container init changed": "native-init-changed",
+    "Legacy required hotkeys process visibility failed": "legacy-role-visibility",
+    "Legacy required hotkeys process binding failed": "legacy-role-binding",
+    "Legacy required hotkeys process ambiguous": "legacy-role-ambiguous",
+    "Legacy required hotkeys process changed": "legacy-role-changed",
+    "Legacy required hotkeys installed binding failed": "legacy-role-installed-binding",
 }
 
 # Only fixed messages raised by the packaged read-only inspect_runtime path.
 # Unknown DiagnosticError messages must never become public diagnostics.
 INSPECTION_FAILURES = {
     "Diagnostic object missing": "diagnostic-object-missing",
-    "Invalid integrity inspection path": "invalid-integrity-path",
-    "Packaged source/stock integrity mismatch": "integrity-mismatch",
+    "Invalid inventory inspection path": "invalid-inventory-path",
+    "Installed inventory path is not a file": "inventory-path-not-file",
     "Additive package is writable or has ACLs": "package-writable-or-acl",
     "Userdata is not confined to the native disposable home": "userdata-not-confined",
     "App real/effective/saved identity differs": "app-identity-mismatch",
@@ -62,6 +75,24 @@ INSPECTION_FAILURES = {
     "Effective container seccomp filter missing": "seccomp-missing",
     "Native uinput device missing": "uinput-not-character-device",
     "Native app cannot read/write uinput": "app-uinput-access",
+    "Native final source is not unique": "native-final-source-not-unique",
+    "Native display/input roots are not established": "native-roots-not-established",
+    "Native process is outside owned app ancestry": "native-app-ancestry",
+    "Native app retains supplementary root group": "native-root-group",
+    "Native application has raw UInput node authority": "native-uinput-authority",
+    "Native final event node is absent": "native-final-node-missing",
+    "Native compositor has no final input descriptor": "native-final-fd-missing",
+    "Native display/input root identity changed": "native-root-identity-changed",
+    "Native display/input roots are no longer live": "native-roots-not-live",
+    "Native application identity was not pinned": "native-app-unpinned",
+    "Stock service lacks its sole retained creator": "native-creator-missing",
+    "Non-service native process retained UInput": "native-creator-inherited",
+    "Native app identity changed during inspection": "native-app-identity-changed",
+    "Native owned init identity is not established": "native-init-identity",
+    "Native owned init identity changed during inspection": "native-init-changed",
+    "Native owned init source is not established": "native-init-source",
+    "Native keyboard source observation refused": "native-keyboard-source",
+    "Native shortcut creator observation refused": "native-shortcut-creator",
 }
 INSPECTION_EXCEPTION_CLASSES = (
     "OSError",
@@ -97,6 +128,10 @@ STARTUP_FAILURES = {
         "gow-full-x86: hotkeygen reload-handler readiness timed out"
     ): "runtime-hotkeys-timeout",
     (
+        "gow-full-x86: required process exited: "
+        "['/usr/bin/python3', '/opt/gow-full-x86/runtime.py', 'hotkeys']"
+    ): "runtime-required-hotkeys-exited",
+    (
         "gow-input-transport: input transport readiness timed out"
     ): "transport-readiness-timeout",
     (
@@ -110,6 +145,9 @@ STARTUP_ROLES = (
     "runtime-session",
     "runtime-hotkeys",
     "runtime-frontend",
+    "runtime-native-client",
+    "stock-hotkeys",
+    "stock-udev",
     "frontend-observer",
     "receiver-probe",
     "emulator-probe",
@@ -133,6 +171,10 @@ EMULATOR_BOUNDARY_FILES = (
     "emulator-cleanup-start.json",
     "emulator-cleanup-returned.json",
 )
+TRANSPORT_STDERR_FILES = tuple(
+    f"native-transport-{role}-stderr.log"
+    for role in ("foreground", "cover", "wayland", "x11")
+)
 SELECTED_EVIDENCE = frozenset(
     (
         "startup.json",
@@ -140,16 +182,50 @@ SELECTED_EVIDENCE = frozenset(
         "selected.log",
         "frontend-probe.json",
         "transport-probe.json",
+        "native-transport-consumers.json",
+        *TRANSPORT_STDERR_FILES,
         "emulator-probe.json",
+        "xenia-fresh-windows-observer.json",
+        "xenia-cold-windows-observer.json",
+        "xenia-fresh-launcher-private.json",
+        "xenia-cold-launcher-private.json",
+        "xenia-first-use-private.json",
+        "xenia-failure-captures.json",
+        "xenia-failure-log-private.json",
+        "xenia-failure-setup-leaf-private.json",
+        "mrboom-launcher-private.json",
         *EMULATOR_BOUNDARY_FILES,
+        *(
+            f"xenia-{phase}-{name}"
+            for phase in ("fresh", "cold")
+            for name in EMULATOR_BOUNDARY_FILES
+        ),
         "frontend-ready.png",
+        "frontend-returned.png",
+        "frontend-keyboard-before.png",
+        "frontend-keyboard-after-1.png",
+        "frontend-keyboard-after-2.png",
         "frontend-failure.png",
+        "retroarch-wayland.png",
+        "retroarch-wayland.log",
+        "retroarch-x11.png",
+        "retroarch-x11.log",
         "emulator-before-exit.png",
         "emulator-failure.png",
+        "emulator-failure-selected.png",
+        "xenia-fresh-before-input.png",
+        "xenia-fresh-after-input.png",
+        "xenia-cold-before-input.png",
+        "xenia-cold-after-input.png",
+        "xenia-cold-emulator-before-exit.png",
+        "mrboom-title.png",
+        "mrboom-menu-open-1.png",
+        "mrboom-menu-open-2.png",
+        "mrboom-menu-closed.png",
         "receiver-failure.png",
         "stock_combo_exit_held_and_pointer_reset.png",
         "stock_context_pointer_button.png",
-        "context_switch_without_semantic_leakage.png",
+        "context_switch_without_shortcut_leakage.png",
         "held_graceful_source_removal_and_recreation.png",
         "stock_command_once_per_stock_release.png",
     )
@@ -352,7 +428,7 @@ def _startup_role(
     """Classify only approved executable or exact installed script roles."""
     executable = Path(arguments[0]).name
     role = executables.get(executable)
-    if re.fullmatch(r"python(?:3(?:\.12)?)?", executable) and len(arguments) > 1:
+    if re.fullmatch(r"python(?:3(?:\.(?:12|14))?)?", executable) and len(arguments) > 1:
         role = scripts.get(arguments[1])
         if len(arguments) > SCRIPT_ACTION_INDEX:
             if arguments[1] == "/opt/gow-full-x86/runtime.py" and arguments[2] in (
@@ -360,6 +436,7 @@ def _startup_role(
                 "session",
                 "hotkeys",
                 "frontend",
+                "native-client",
             ):
                 role = "runtime-" + arguments[2]
             elif arguments[1:3] == [
@@ -379,18 +456,24 @@ def startup_processes(output: bytes, status: str) -> dict[str, object]:
     if not lines or lines[0].split() != ["PID", "PPID", "UID", "COMMAND"]:
         return unavailable
     scripts = {
-        "/opt/gow-full-x86/input_transport.py": "supervisor",
+        "/opt/gow-full-x86/startup.py": "supervisor",
         "/opt/gow-full-x86/input_worker.py": "input-worker",
         "/opt/gow-full-x86/transport_probe.py": "receiver-probe",
         "/opt/gow-full-x86/emulator_probe.py": "emulator-probe",
+        "/opt/gow-full-x86/stock_hotkeys.py": "stock-hotkeys",
+        "/opt/gow-full-x86/native_frontend.py": "frontend-observer",
         "/usr/bin/emulatorlauncher": "stock-launcher",
+        "/usr/bin/batocera-launch": "stock-launcher",
     }
     executables = {
         "Xwayland": "xwayland",
         "dbus-daemon": "session-bus",
         "openbox": "window-manager",
+        "labwc": "window-manager",
+        "udevd": "stock-udev",
         "emulationstation": "emulationstation",
         "emulatorlauncher": "stock-launcher",
+        "batocera-launch": "stock-launcher",
         "retroarch": "retroarch",
         "duckstation-qt": "duckstation-qt",
         "xemu": "xemu",
@@ -795,6 +878,37 @@ class Operations:
         """Use root Docker privileges inherited from the authorized SSH entry."""
         return self.command(["docker", *args])
 
+    def _stop_lobby_response(
+        self, argv: list[str], payload: dict[str, object] | None
+    ) -> dict[str, object]:
+        """Distinguish only Wolf's documented missing-ID response from stop errors."""
+        argv[1] = "--fail-with-body"
+        argv.extend(["--write-out", _LOBBY_STOP_STATUS + "%{http_code}\n"])
+        completed = self._command_result(
+            argv, json.dumps(payload) if payload is not None else None
+        )
+        body, marker, status = completed.stdout.rpartition(_LOBBY_STOP_STATUS)
+        if not marker or len(body.encode()) > _MAX_LOBBY_STOP_RESPONSE_BYTES:
+            msg = "Invalid lobby stop HTTP response"
+            raise NativeError(msg)
+        value = record(json.loads(body))
+        if (
+            completed.returncode == 0
+            and status == "200\n"
+            and value.get("success") is True
+        ):
+            return value
+        if (
+            completed.returncode == _CURL_HTTP_ERROR
+            and status == "500\n"
+            and set(value) == {"success", "error"}
+            and value.get("success") is False
+            and value.get("error") == "Invalid lobby ID"
+        ):
+            return value
+        msg = "External operation failed: curl"
+        raise NativeError(msg)
+
     def api(
         self, endpoint: str, payload: dict[str, object] | None = None
     ) -> dict[str, object]:
@@ -814,6 +928,8 @@ class Operations:
             argv.extend(
                 ["--header", "Content-Type: application/json", "--data-binary", "@-"]
             )
+        if endpoint == "lobbies/stop":
+            return self._stop_lobby_response(argv, payload)
         value = record(
             json.loads(
                 self.command(argv, json.dumps(payload) if payload is not None else None)
@@ -997,7 +1113,28 @@ class Operations:
             raise NativeError(msg)
         return True
 
-    def owned_container(self, *, allow_absent: bool = False) -> dict[str, object]:
+    def completed_lease_inspection(self, expected: str) -> str | None:
+        """Distinguish exact owned withdrawal from a failed Docker observation."""
+        result = self._command_result(["docker", "inspect", expected])
+        if result.returncode == 0:
+            return result.stdout
+        if (
+            result.returncode != 1
+            or result.stdout.strip() != "[]"
+            or result.stderr.splitlines() != ["Error: No such object: " + expected]
+            or self.request.get("action") != "lease"
+            or self.request.get("startup_resolved") is not True
+            or self.exact_container_present(expected)
+        ):
+            msg = "External operation failed: docker"
+            raise NativeError(msg)
+        home = self.state().checked(record(self.request.get("pin")))
+        os.close(home)
+        return None
+
+    def owned_container(
+        self, *, allow_absent: bool = False, completed_lease: bool = False
+    ) -> dict[str, object]:
         """Revalidate exact Docker ID, image, marker and native home before effects."""
         expected = text(self.request.get("container_id"))
         if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
@@ -1005,12 +1142,17 @@ class Operations:
             raise NativeError(msg)
         if allow_absent and not self.exact_container_present(expected):
             return {}
-        try:
-            observed = self.docker("inspect", expected)
-        except NativeError:
-            if allow_absent and not self.exact_container_present(expected):
+        if completed_lease:
+            observed = self.completed_lease_inspection(expected)
+            if observed is None:
                 return {}
-            raise
+        else:
+            try:
+                observed = self.docker("inspect", expected)
+            except NativeError:
+                if allow_absent and not self.exact_container_present(expected):
+                    return {}
+                raise
         containers = [record(v) for v in sequence(json.loads(observed))]
         if len(containers) != 1 or containers[0].get("Id") != expected:
             msg = "Owned container is absent or ambiguous"
@@ -1034,6 +1176,47 @@ class Operations:
             raise NativeError(msg)
         return container
 
+    def service_health(self, observed: list[dict[str, object]]) -> dict[str, object]:
+        """Query the pinned running Wolf and its real embedded Pulse protocol."""
+        wolves = [
+            c
+            for c in observed
+            if c.get("Id") == self.wolf or c.get("Name") == "/" + self.wolf
+        ]
+        if len(wolves) != 1:
+            msg = "Expected one independently observed Wolf service"
+            raise NativeError(msg)
+        wolf = wolves[0]
+        state = record(wolf.get("State"))
+        environment = sequence(record(wolf.get("Config")).get("Env"))
+        env = dict(text(v).split("=", 1) for v in environment if "=" in text(v))
+        local, host, _driver = self._runtime_mounts(
+            env, [record(m) for m in sequence(wolf.get("Mounts"))]
+        )
+        identifier = text(wolf.get("Id"))
+        healthy: dict[str, object] = {
+            "wolf_id": identifier,
+            "wolf_started": state.get("StartedAt"),
+            "wolf_running": state.get("Running") is True
+            and state.get("Paused") is not True
+            and state.get("Restarting") is not True,
+            "pulse_socket": (host / "pulse-socket").is_socket(),
+        }
+        for kind in ("sinks", "sources"):
+            output = self.docker(
+                "exec",
+                identifier,
+                "timeout",
+                "5",
+                "pactl",
+                "--server=unix:" + str(local / "pulse-socket"),
+                "list",
+                "short",
+                kind,
+            )
+            healthy["pulse_" + kind] = len(output.splitlines())
+        return healthy
+
     def snapshot(self) -> dict[str, object]:
         """Return minimal discovery fields, never raw session/config/env records."""
         sessions = sequence(self.api("sessions").get("sessions"))
@@ -1041,8 +1224,7 @@ class Operations:
         selected = []
         for lobby in lobbies:
             runner = record(lobby.get("runner"))
-            # Runner contains only suite-selected values when owned. Return a digest
-            # for comparison, not private env or the PIN.
+            # Keep the exact runner for owned-lobby comparisons.
             selected.append(
                 {
                     "id": text(lobby.get("id")),
@@ -1050,15 +1232,12 @@ class Operations:
                     "profile": text(lobby.get("started_by_profile_id")),
                     "pin_required": lobby.get("pin_required"),
                     "connected": len(sequence(lobby.get("connected_sessions"))),
-                    "runner_hash": hashlib.sha256(
-                        json.dumps(
-                            runner, sort_keys=True, separators=(",", ":")
-                        ).encode()
-                    ).hexdigest(),
+                    "runner": runner,
                 }
             )
         containers = []
-        for container in self.inspect_all():
+        observed = self.inspect_all()
+        for container in observed:
             config = record(container.get("Config"))
             state = record(container.get("State"))
             mounts = [record(v) for v in sequence(container.get("Mounts"))]
@@ -1091,13 +1270,528 @@ class Operations:
                 }
             )
         return {
+            "health": self.service_health(observed),
             "session_count": len(sessions),
             "lobbies": selected,
             "containers": containers,
         }
 
     def docker_inspect_runtime(self) -> dict[str, object]:
-        """Execute packaged read-only inspection, never an app/probe launcher."""
+        """Bind native inspection to the actual owned init, not a PID1 assumption."""
+        if (
+            self.request.get("display_backend") == "xwayland-openbox"
+            and self.request.get("transport_diagnostic") is True
+        ):
+            return self._legacy_required_hotkeys()
+        if self.request.get("display_backend") != "stock-labwc":
+            return self._inspect_installed(
+                {
+                    "transport_diagnostic": self.request.get("transport_diagnostic")
+                    is True
+                }
+            )
+        with ExitStack() as handles:
+            container = self.owned_container()
+            pid = record(container.get("State")).get("Pid")
+            if type(pid) is not int or pid <= 1:
+                msg = "Native owned container init binding failed"
+                raise NativeError(msg)
+            descriptor = os.pidfd_open(pid)
+            handles.callback(os.close, descriptor)
+            expected = self._native_init_snapshot(container)
+            if select.select([descriptor], [], [], 0)[0]:
+                msg = "Native owned container init changed"
+                raise NativeError(msg)
+            try:
+                binding: dict[str, object] = {"native_init": expected}
+                keyboard = self._diagnostic_binding(expected, kind="keyboard")
+                if keyboard is not None:
+                    binding["keyboard_source"] = keyboard
+                return self._inspect_installed(binding)
+            finally:
+                current = self.owned_container()
+                if (
+                    record(current.get("State")).get("Pid") != pid
+                    or select.select([descriptor], [], [], 0)[0]
+                    or self._native_init_snapshot(current) != expected
+                ):
+                    msg = "Native owned container init changed"
+                    raise NativeError(msg)
+
+    @staticmethod
+    def _legacy_namespace_ids(host_pid: int) -> list[int]:
+        """Read host-to-container PID mapping without repeating init authority."""
+        process = Path("/proc") / str(host_pid)
+        status = (process / "status").read_text(encoding="utf-8").splitlines()
+        mappings = [line.split()[1:] for line in status if line.startswith("NSpid:")]
+        msg = "Legacy required hotkeys process binding failed"
+        if len(mappings) != 1 or len(mappings[0]) <= 1:
+            raise NativeError(msg)
+        pids = [int(value) for value in mappings[0]]
+        if pids[0] != host_pid or any(pid <= 0 for pid in pids):
+            raise NativeError(msg)
+        return pids
+
+    def _legacy_role_process(
+        self, host_pid: int
+    ) -> tuple[dict[str, int], bytes, int, list[int]]:
+        """Read root proc authority, keeping raw argv local to this invocation."""
+        process = Path("/proc") / str(host_pid)
+        with (process / "cmdline").open("rb") as stream:
+            arguments = stream.read(MAX_INIT_COMMAND_BYTES + 1)
+        stat_value = (process / "stat").read_text(encoding="utf-8")
+        fields = stat_value.rsplit(") ", 1)[1].split()
+        pids = self._legacy_namespace_ids(host_pid)
+        if len(arguments) > MAX_INIT_COMMAND_BYTES or fields[0] in ("Z", "X", "x"):
+            msg = "Legacy required hotkeys process binding failed"
+            raise NativeError(msg)
+        parent, start = int(fields[1]), int(fields[PROC_START_FIELD])
+        if start <= 0:
+            msg = "Legacy required hotkeys process binding failed"
+            raise NativeError(msg)
+        namespace, executable = (process / "ns/pid").stat(), (process / "exe").stat()
+        return (
+            {
+                "pid": pids[-1],
+                "parent": 0,
+                "start": start,
+                "pid_namespace_device": namespace.st_dev,
+                "pid_namespace_inode": namespace.st_ino,
+                "executable_device": executable.st_dev,
+                "executable_inode": executable.st_ino,
+                "host_pid": host_pid,
+            },
+            arguments,
+            parent,
+            pids,
+        )
+
+    def _legacy_role_candidates(self, container: dict[str, object]) -> list[int]:
+        """Resolve bounded host PID locators without trusting Docker role text."""
+        output, status = self.bounded_startup_output(
+            "top",
+            text(container.get("Id")),
+            "-eo",
+            "pid,ppid,uid,args",
+            max_lines=65,
+        )
+        lines = output.decode("utf-8", errors="strict").splitlines()
+        msg = "Legacy required hotkeys process visibility failed"
+        if (
+            status != "complete"
+            or not lines
+            or lines[0].split() != ["PID", "PPID", "UID", "COMMAND"]
+            or len(lines) > STARTUP_PROCESS_LIMIT + 1
+        ):
+            raise NativeError(msg)
+        candidates: list[int] = []
+        for line in lines[1:]:
+            fields = line.split(None, 3)
+            if len(fields) != PROCESS_TABLE_COLUMNS or not fields[0].isdigit():
+                raise NativeError(msg)
+            pid = int(fields[0])
+            if not 1 < pid <= MAX_PROCESS_ID or pid in candidates:
+                raise NativeError(msg)
+            candidates.append(pid)
+        return candidates
+
+    def _legacy_pin_roles(
+        self, container: dict[str, object], handles: ExitStack, descriptors: list[int]
+    ) -> dict[str, tuple[dict[str, int], bytes, int, list[int]]]:
+        """Authenticate exact installed commands and pin their actual processes."""
+        prefix = ["/usr/bin/python3", "/opt/gow-full-x86/runtime.py"]
+        command = sequence(record(container.get("Config")).get("Cmd"))
+        commands = {
+            "creator": [*prefix, "hotkeys"],
+            "session": [*prefix, "session", *[text(value) for value in command]],
+        }
+        encoded_commands: dict[str, tuple[bytes, ...]] = {
+            role: (b"\0".join(value.encode() for value in arguments) + b"\0",)
+            for role, arguments in commands.items()
+        }
+        # session.sh execs the command word python3; hotkeys uses sys.executable.
+        # Both session spellings still require the exact immutable command tail
+        # and the independently observed installed Python executable identity.
+        encoded_commands["session"] += (
+            b"python3" + encoded_commands["session"][0][len(b"/usr/bin/python3") :],
+        )
+        roles: dict[str, tuple[dict[str, int], bytes, int, list[int]]] = {}
+        for host_pid in self._legacy_role_candidates(container):
+            if host_pid == record(container.get("State")).get("Pid"):
+                continue
+            observed = self._legacy_role_process(host_pid)
+            for role, arguments in encoded_commands.items():
+                if observed[1] not in arguments:
+                    continue
+                if role in roles:
+                    msg = "Legacy required hotkeys process ambiguous"
+                    raise NativeError(msg)
+                descriptor = os.pidfd_open(host_pid)
+                handles.callback(os.close, descriptor)
+                descriptors.append(descriptor)
+                if self._legacy_role_process(host_pid) != observed:
+                    msg = "Legacy required hotkeys process changed"
+                    raise NativeError(msg)
+                roles[role] = observed
+        if set(roles) != {"creator", "session"}:
+            msg = "Legacy required hotkeys process binding failed"
+            raise NativeError(msg)
+        return roles
+
+    @staticmethod
+    def _legacy_join_roles(
+        *,
+        roles: dict[str, tuple[dict[str, int], bytes, int, list[int]]],
+        init: dict[str, int],
+        init_pids: list[int],
+        init_pid: int,
+        python: os.stat_result,
+    ) -> None:
+        """Join role namespace/executable identities and real host parent chain."""
+        msg = "Legacy required hotkeys process binding failed"
+        for observed in roles.values():
+            receipt = observed[0]
+            if (
+                len(observed[3]) != len(init_pids)
+                or any(
+                    receipt[key] != init[key]
+                    for key in ("pid_namespace_device", "pid_namespace_inode")
+                )
+                or (receipt["executable_device"], receipt["executable_inode"])
+                != (python.st_dev, python.st_ino)
+            ):
+                raise NativeError(msg)
+        if (
+            roles["creator"][2] != roles["session"][0]["host_pid"]
+            or roles["session"][2] != init_pid
+        ):
+            raise NativeError(msg)
+
+    @staticmethod
+    def _legacy_join_installed(
+        result: dict[str, object], creator: dict[str, int], session: dict[str, int]
+    ) -> None:
+        """Join the installed final source and actual uinput application root."""
+        legacy = record(result.get("legacy_input"))
+        finals = [
+            record(value)
+            for value in sequence(legacy.get("sources"))
+            if record(value).get("role") == "final"
+        ]
+        actors = [record(value) for value in sequence(result.get("uinput_actors"))]
+        if (
+            len(finals) != 1
+            or type(finals[0].get("source_pid")) is not int
+            or finals[0].get("source_pid") != creator["pid"]
+            or type(legacy.get("final_source_start")) is not int
+            or legacy.get("final_source_start") != creator["start"]
+            or not actors
+            or any(
+                actor.get("application_root_pid") != session["pid"] for actor in actors
+            )
+            or not any(
+                actor.get("pid") == creator["pid"]
+                and actor.get("parent_pid") == session["pid"]
+                and actor.get("start_time_ticks") == creator["start"]
+                for actor in actors
+            )
+        ):
+            msg = "Legacy required hotkeys installed binding failed"
+            raise NativeError(msg)
+
+    def _legacy_required_hotkeys(self) -> dict[str, object]:
+        """Bind installed legacy source to the maintained required child role.
+
+        Docker top supplies bounded locators only. Root proc and live pidfds
+        authenticate the exact runtime commands and parent relation. LegacySession
+        spawns hotkeys and checks that same child throughout its frontend loop.
+        """
+        with ExitStack() as handles:
+            container = self.owned_container()
+            init_pid = record(container.get("State")).get("Pid")
+            if type(init_pid) is not int or init_pid <= 1:
+                msg = "Native owned container init binding failed"
+                raise NativeError(msg)
+            init_handle = os.pidfd_open(init_pid)
+            handles.callback(os.close, init_handle)
+            init = self._native_init_snapshot(container)
+            init_pids = self._legacy_namespace_ids(init_pid)
+            if init_pids[-1] != 1:
+                msg = "Legacy required hotkeys process binding failed"
+                raise NativeError(msg)
+            python = (Path("/proc") / str(init_pid) / "root/usr/bin/python3").stat()
+            descriptors = [init_handle]
+            roles = self._legacy_pin_roles(
+                container=container, handles=handles, descriptors=descriptors
+            )
+            self._legacy_join_roles(
+                roles=roles,
+                init=init,
+                init_pids=init_pids,
+                init_pid=init_pid,
+                python=python,
+            )
+            creator, session = roles["creator"][0], roles["session"][0]
+            if select.select(descriptors, [], [], 0)[0]:
+                msg = "Legacy required hotkeys process changed"
+                raise NativeError(msg)
+            result = self._inspect_installed({"transport_diagnostic": True})
+            self._legacy_join_installed(result=result, creator=creator, session=session)
+            current = self.owned_container()
+            if (
+                record(current.get("State")).get("Pid") != init_pid
+                or self._native_init_snapshot(current) != init
+                or self._legacy_namespace_ids(init_pid) != init_pids
+                or any(
+                    self._legacy_role_process(observed[0]["host_pid"]) != observed
+                    for observed in roles.values()
+                )
+                or select.select(descriptors, [], [], 0)[0]
+            ):
+                msg = "Legacy required hotkeys process changed"
+                raise NativeError(msg)
+            creator["parent"], session["parent"] = session["pid"], 1
+            result["legacy_required_hotkeys"] = {
+                "source": "root-host-proc-inspection",
+                "init": init,
+                "creator": creator,
+                "session": session,
+                "creator_role": "runtime-hotkeys",
+                "session_role": "runtime-session",
+                "required_relation": "LegacySession-required-hotkeys",
+            }
+            return result
+
+    def _diagnostic_binding(
+        self, native_init: dict[str, int], *, kind: str
+    ) -> dict[str, object] | None:
+        """Recover only the exact host-seeded diagnostic request, never app JSON."""
+        if kind not in ("keyboard", "transport"):
+            msg = "Unknown native diagnostic binding"
+            raise NativeError(msg)
+        if self.request.get(kind + "_diagnostic") is not True:
+            return None
+        state = self.state()
+        pin = record(self.request.get("pin"))
+        home = state.checked(pin)
+        os.close(home)
+        control = open_directory(state.path / ".native-control")
+        try:
+            info = os.fstat(control)
+            if (
+                identity(info) != pin.get("control")
+                or info.st_uid != 0
+                or info.st_mode & 0o022
+            ):
+                msg = "Native diagnostic control is not pinned root state"
+                raise NativeError(msg)
+            try:
+                data = read_at(control, kind + "-request.json", 16384)
+            except FileNotFoundError:
+                return None
+            expected = self.diagnostic_request(state, pin, native_init)
+            if record(json.loads(data)) != expected:
+                msg = "Native diagnostic request binding changed"
+                raise NativeError(msg)
+            return expected
+        finally:
+            os.close(control)
+
+    def diagnostic_request(
+        self,
+        state: OwnedState,
+        pin: dict[str, object],
+        native_init: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Build the single closed build binding from independently checked pins."""
+        build_id = text(self.request.get("build_id"))
+        if not re.fullmatch(r"[a-f0-9]{32}", build_id):
+            msg = "Native diagnostic build identity is missing"
+            raise NativeError(msg)
+        return {
+            "schema": 1,
+            "run_id": state.run_id,
+            "image": self.request.get("image"),
+            "build_id": build_id,
+            "container_id": self.request.get("container_id"),
+            "token": state.token,
+            "home": pin.get("home"),
+            "control": pin.get("control"),
+            "init": native_init,
+        }
+
+    def seed_keyboard(
+        self, state: OwnedState, pin: dict[str, object]
+    ) -> dict[str, object]:
+        """Arm only the original exact owned frontend keyboard challenge."""
+        return self._seed_diagnostic(state, pin, kind="keyboard")
+
+    def seed_transport(
+        self, state: OwnedState, pin: dict[str, object]
+    ) -> dict[str, object]:
+        """Arm the exact owned native receiver's finite eight-case transaction."""
+        return self._seed_diagnostic(state, pin, kind="transport")
+
+    def _seed_diagnostic(
+        self, state: OwnedState, pin: dict[str, object], *, kind: str
+    ) -> dict[str, object]:
+        """Publish one fixed diagnostic request without creating a kernel device."""
+        if kind not in ("keyboard", "transport"):
+            msg = "Unknown native diagnostic binding"
+            raise NativeError(msg)
+        suffix = "-frontend" if kind == "keyboard" else "-receivers"
+        prefix = "GOW_NATIVE_" + kind.upper()
+        if (
+            self.request.get(kind + "_diagnostic") is not True
+            or self.request.get("display_backend")
+            not in (
+                ("stock-labwc", "xwayland-openbox")
+                if kind == "transport"
+                else ("stock-labwc",)
+            )
+            or not state.run_id.endswith(suffix)
+            or os.geteuid() != 0
+        ):
+            msg = "Native diagnostic is not the exact owned selected case"
+            raise NativeError(msg)
+        with ExitStack() as resources:
+            container = self.owned_container()
+            pid = record(container.get("State")).get("Pid")
+            if type(pid) is not int or pid <= 1:
+                msg = "Native owned container init binding failed"
+                raise NativeError(msg)
+            handle = os.pidfd_open(pid)
+            resources.callback(os.close, handle)
+            native_init = self._native_init_snapshot(container)
+            expected_env = {
+                prefix: "key-menu-once" if kind == "keyboard" else "stock-eight",
+                prefix + "_RUN": state.run_id,
+                prefix + "_IMAGE": text(self.request.get("image")),
+                prefix + "_BUILD_ID": text(self.request.get("build_id")),
+                prefix + "_OWNER": state.token,
+            }
+            env = sequence(record(container.get("Config")).get("Env"))
+            if any(
+                [
+                    item
+                    for item in env
+                    if isinstance(item, str) and item.startswith(key + "=")
+                ]
+                != [key + "=" + value]
+                for key, value in expected_env.items()
+            ):
+                msg = "Native diagnostic environment differs from its owner"
+                raise NativeError(msg)
+            checked = state.checked(pin)
+            resources.callback(os.close, checked)
+            control = open_directory(state.path / ".native-control")
+            resources.callback(os.close, control)
+            info = os.fstat(control)
+            if (
+                identity(info) != pin.get("control")
+                or info.st_uid != 0
+                or info.st_mode & 0o022
+            ):
+                msg = "Native diagnostic control is not pinned root state"
+                raise NativeError(msg)
+            binding = self.diagnostic_request(state, pin, native_init)
+            if select.select([handle], [], [], 0)[0]:
+                msg = "Native owned container init changed"
+                raise NativeError(msg)
+            write_at(
+                directory=control,
+                name=kind + "-request.json",
+                data=json.dumps(binding, sort_keys=True).encode(),
+                mode=0o600,
+            )
+            current = self.owned_container()
+            if (
+                record(current.get("State")).get("Pid") != pid
+                or select.select([handle], [], [], 0)[0]
+                or self._native_init_snapshot(current) != native_init
+            ):
+                msg = "Native owned container init changed"
+                raise NativeError(msg)
+            return {"seeded": True, "binding": binding}
+
+    def _native_init_snapshot(self, container: dict[str, object]) -> dict[str, int]:
+        """Recheck immutable source/startup/private namespace and real init files."""
+        image = self.verified_image()
+        config, host, state = (
+            record(container.get("Config")),
+            record(container.get("HostConfig")),
+            record(container.get("State")),
+        )
+        command = config.get("Cmd")
+        pid = state.get("Pid")
+        legacy = (
+            record(record(image.get("Config")).get("Labels")).get(
+                "io.gow.full-x86.display-backend"
+            )
+            == "xwayland-openbox"
+        )
+        if (
+            config.get("Entrypoint") != record(image.get("Config")).get("Entrypoint")
+            or command
+            not in (
+                ["/opt/gow-full-x86/frontend.sh"],
+                ["/usr/bin/python3", "/opt/gow-full-x86/transport_probe.py"],
+                ["/usr/bin/python3", "/opt/gow-full-x86/emulator_probe.py"],
+            )
+            or (
+                legacy
+                and command
+                != ["/usr/bin/python3", "/opt/gow-full-x86/transport_probe.py"]
+            )
+            or host.get("Privileged") is not False
+            or host.get("PidMode") not in ("", "private")
+            or state.get("Running") is not True
+            or type(pid) is not int
+            or pid <= 1
+        ):
+            msg = "Native owned container init binding failed"
+            raise NativeError(msg)
+        prefix = (
+            [
+                text(item).encode()
+                for item in sequence(record(image.get("Config")).get("Entrypoint"))[1:]
+            ]
+            if legacy
+            else [b"/opt/gow-full-x86/runtime.py", b"entrypoint"]
+        )
+        process = Path("/proc") / str(pid)
+        with (process / "cmdline").open("rb") as stream:
+            arguments = stream.read(MAX_INIT_COMMAND_BYTES + 1)
+        stat_value = (process / "stat").read_text(encoding="utf-8")
+        try:
+            fields = stat_value[stat_value.rindex(")") + 2 :].split()
+            start = int(fields[PROC_START_FIELD])
+            valid = fields[0] not in ("Z", "X", "x") and start > 0
+        except (IndexError, ValueError):
+            valid, start = False, 0
+        if (
+            not valid
+            or len(arguments) > MAX_INIT_COMMAND_BYTES
+            or arguments.split(b"\0")[1:]
+            != [
+                *prefix,
+                *[text(item).encode() for item in sequence(command)],
+                b"",
+            ]
+        ):
+            msg = "Native owned container init binding failed"
+            raise NativeError(msg)
+        namespace, executable = (process / "ns/pid").stat(), (process / "exe").stat()
+        return {
+            "start_time_ticks": start,
+            "pid_namespace_device": namespace.st_dev,
+            "pid_namespace_inode": namespace.st_ino,
+            "executable_device": executable.st_dev,
+            "executable_inode": executable.st_ino,
+        }
+
+    def _inspect_installed(self, binding: dict[str, object]) -> dict[str, object]:
+        """Execute the checked reader with its bounded native binding, if selected."""
         argv = [
             "docker",
             "exec",
@@ -1112,9 +1806,10 @@ class Operations:
             argv,
             json.dumps(
                 {
-                    "hashes": self.request.get("hashes"),
+                    "inventory": self.request.get("inventory"),
                     "uid": self.request.get("uid"),
                     "gid": self.request.get("gid"),
+                    **binding,
                 }
             ),
         )
@@ -1136,18 +1831,32 @@ class Operations:
         labels = record(config.get("Labels") or {})
         if (
             image.get("Id") != self.request.get("image")
+            or not re.fullmatch(r"[a-f0-9]{32}", text(self.request.get("build_id")))
             or labels.get("org.opencontainers.image.revision")
             != self.request.get("source")
-            or labels.get("io.gow.full-x86.input.sha256")
-            != self.request.get("stock_sha256")
-            or labels.get("org.opencontainers.image.version") != "43.1"
+            or labels.get("io.gow.full-x86.build-id") != self.request.get("build_id")
+            or (
+                self.request.get("release"),
+                self.request.get("cpu_variant"),
+                self.request.get("display_backend"),
+            )
+            not in (
+                ("43.1", "generic", "xwayland-openbox"),
+                ("44", "v3", "stock-labwc"),
+            )
+            or labels.get("org.opencontainers.image.version")
+            != self.request.get("release")
+            or labels.get("io.gow.full-x86.cpu-variant")
+            != self.request.get("cpu_variant")
+            or labels.get("io.gow.full-x86.display-backend")
+            != self.request.get("display_backend")
             or labels.get("io.gow.full-x86.experimental") != "true"
         ):
-            msg = "Image/source/stock provenance mismatch"
+            msg = "Image/build metadata mismatch"
             raise NativeError(msg)
         entry = [
             "/usr/bin/python3",
-            "/opt/gow-full-x86/input_transport.py",
+            "/opt/gow-full-x86/startup.py",
             "--",
             "/opt/gow-full-x86/entrypoint.sh",
         ]
@@ -1157,14 +1866,11 @@ class Operations:
             msg = "Packaged supervisor/default frontend ancestry mismatch"
             raise NativeError(msg)
         selected_source = text(self.request.get("source"))
-        source_kind = (
-            "worktree" if selected_source.startswith("worktree-sha256:") else "git"
-        )
-        if labels.get("io.gow.full-x86.source.kind") != source_kind or (
-            source_kind == "worktree"
-            and labels.get("io.gow.full-x86.source.sha256")
-            != selected_source.removeprefix("worktree-sha256:")
-        ):
+        source_kind = "worktree" if selected_source == "worktree" else "git"
+        if (
+            selected_source != "worktree"
+            and not re.fullmatch(r"[a-f0-9]{40}", selected_source)
+        ) or labels.get("io.gow.full-x86.source.kind") != source_kind:
             msg = "Image source-kind identity is inconsistent"
             raise NativeError(msg)
         return image
@@ -1241,11 +1947,12 @@ class Operations:
         if env.get("HOST_APPS_STATE_FOLDER", "/etc/wolf") != local_root:
             msg = "Configured Wolf local state root disagrees with request"
             raise NativeError(msg)
-        content_roots = record(self.request.get("content_roots"))
-        for key in ("roms", "bios"):
-            if not Path(text(content_roots.get(key))).resolve(strict=True).is_dir():
-                msg = "Authorized content source is not a directory"
-                raise NativeError(msg)
+        if self.request.get("content_roots") is not None:
+            content_roots = record(self.request.get("content_roots"))
+            for key in ("roms", "bios"):
+                if not Path(text(content_roots.get(key))).resolve(strict=True).is_dir():
+                    msg = "Authorized content source is not a directory"
+                    raise NativeError(msg)
         render_node = Path(text(self.request.get("render_node")))
         if not stat.S_ISCHR(render_node.stat().st_mode):
             msg = "Selected native render node is not available"
@@ -1274,7 +1981,7 @@ class Operations:
         ).get("org.opencontainers.image.revision")
         if (
             # pragma: allowlist nextline secret
-            wolf_revision != "ee271038da2b81c9e54c28c9daa7558692d415d6"
+            wolf_revision != "2438f657400a304fd4d3ac485399d568a99d9975"
             or record(wolf.get("State")).get("Running") is not True
         ):
             msg = "Installed Wolf lifecycle/API revision is not qualified"
@@ -1304,7 +2011,7 @@ class Operations:
             "stop_container_on_exit": env.get("WOLF_STOP_CONTAINER_ON_EXIT") == "TRUE",
             "image": image.get("Id"),
             "source": self.request.get("source"),
-            "stock_sha256": self.request.get("stock_sha256"),
+            "build_id": self.request.get("build_id"),
             "snapshot": self.snapshot(),
             "automatic_pull_race": (
                 "Exact local image exists now; concurrent external removal can "
@@ -1372,10 +2079,6 @@ class Operations:
                     archive.flush()
                     os.fsync(archive.fileno())
                     return {"offset": archive.tell()}
-                expected = text(self.request.get("sha256"))
-                if hashlib.file_digest(archive, "sha256").hexdigest() != expected:
-                    msg = "Transferred image archive integrity mismatch"
-                    raise NativeError(msg)
                 archive.seek(0)
                 completed = subprocess.run(
                     ["docker", "image", "load"],  # noqa: S607 - installed Docker binary; immutable archive is supplied on stdin.
@@ -1411,14 +2114,17 @@ class Operations:
     ) -> dict[str, object]:
         """Inspect the owned container and canonicalize actual bind sources."""
         container = self.owned_container()
-        roots = record(self.request.get("content_roots"))
-        canonical_roots: dict[str, object] = {}
-        for key in ("roms", "bios"):
-            canonical = Path(text(roots.get(key))).resolve(strict=True)
-            if not canonical.is_dir():
-                msg = "Authorized content source is not a directory"
-                raise NativeError(msg)
-            canonical_roots[key] = str(canonical)
+        roots_value = self.request.get("content_roots")
+        canonical_roots: dict[str, object] | None = None
+        if roots_value is not None:
+            roots = record(roots_value)
+            canonical_roots = {}
+            for key in ("roms", "bios"):
+                canonical = Path(text(roots.get(key))).resolve(strict=True)
+                if not canonical.is_dir():
+                    msg = "Authorized content source is not a directory"
+                    raise NativeError(msg)
+                canonical_roots[key] = str(canonical)
         observed_mounts = [record(v) for v in sequence(container.get("Mounts"))]
         for mount in observed_mounts:
             if mount.get("Type") == "bind":
@@ -1434,6 +2140,39 @@ class Operations:
         """Invoke the checked installed read-only integrity inspector."""
         self.owned_container()
         return self.docker_inspect_runtime()
+
+    def seed_windows_observer(
+        self, state: OwnedState, pin: dict[str, object]
+    ) -> dict[str, object]:
+        """Stage only the explicit finite PE into this pinned diagnostic control."""
+        self.owned_container()
+        data = base64.b64decode(text(self.request.get("executable")), validate=True)
+        first_use = base64.b64decode(text(self.request.get("first_use")), validate=True)
+        if (
+            not state.run_id.endswith("-xbox360-xenia-canary")
+            or not data.startswith(b"MZ")
+            or len(data) > 4 * 1024 * 1024
+            or not first_use.startswith(b"MZ")
+            or len(first_use) > 1024 * 1024
+        ):
+            msg = "Invalid selected-case Windows observer"
+            raise NativeError(msg)
+        control = open_directory(state.path / ".native-control")
+        try:
+            if identity(os.fstat(control)) != pin.get("control"):
+                msg = "Control identity changed before Windows observer seed"
+                raise NativeError(msg)
+            write_at(control, "windows-sdl-probe.exe", data)
+            os.chmod(
+                "windows-sdl-probe.exe", 0o444, dir_fd=control, follow_symlinks=False
+            )
+            write_at(control, "xenia-first-use.exe", first_use)
+            os.chmod(
+                "xenia-first-use.exe", 0o444, dir_fd=control, follow_symlinks=False
+            )
+        finally:
+            os.close(control)
+        return {"seeded": True}
 
     def seed_selection(
         self, state: OwnedState, pin: dict[str, object]
@@ -1517,14 +2256,13 @@ class Operations:
     ) -> dict[str, object]:
         """Publish or revoke only the pinned owned control lease."""
         action = text(self.request.get("action"))
-        if action == "lease":
-            self.owned_container()
+        completed = action == "lease" and not self.owned_container(completed_lease=True)
         control = open_directory(state.path / ".native-control")
         try:
             if identity(os.fstat(control)) != pin.get("control"):
                 msg = "Control directory changed before lease update"
                 raise NativeError(msg)
-            if action == "revoke":
+            if action == "revoke" or completed:
                 with suppress(FileNotFoundError):
                     os.unlink("lease", dir_fd=control)
             else:
@@ -1540,9 +2278,264 @@ class Operations:
                 )
         finally:
             os.close(control)
+        if completed:
+            # Withdrawal revokes the old grant; it does not qualify completion.
+            # The host still needs the final report and independent cleanup.
+            return {"confirmed": False, "completed": True}
         return {"confirmed": True}
 
-    def collect_evidence(
+    def _transport_observation(
+        self, state: OwnedState, pin: dict[str, object]
+    ) -> dict[str, object]:
+        """Read exact root-private proof without extending the app's lifetime."""
+        if (
+            self.request.get("transport_diagnostic") is not True
+            or self.request.get("display_backend")
+            not in ("stock-labwc", "xwayland-openbox")
+            or not state.run_id.endswith("-receivers")
+        ):
+            msg = "Transport proof is not an owned native receiver"
+            raise NativeError(msg)
+        binding = record(self.request.get("transport_binding"))
+        expected = self.diagnostic_request(state, pin, record(binding.get("init")))
+        if binding != expected:
+            msg = "Transport proof differs from its independently seeded owner"
+            raise NativeError(msg)
+        with ExitStack() as handles:
+            home = state.checked(pin)
+            handles.callback(os.close, home)
+            control = open_directory(state.path / ".native-control")
+            handles.callback(os.close, control)
+            info = os.fstat(control)
+            if (
+                identity(info) != pin.get("control")
+                or (info.st_uid, info.st_gid) != (0, 0)
+                or info.st_mode & 0o022
+            ):
+                msg = "Transport proof control directory identity changed"
+                raise NativeError(msg)
+            seeded = read_at(control, "transport-request.json", 16384, owner=(0, 0))
+            if record(json.loads(seeded)) != binding:
+                msg = "Transport proof seed changed before collection"
+                raise NativeError(msg)
+            data = read_at(control, "transport-result.json", 65536, owner=(0, 0))
+            try:
+                receipt: object = json.loads(data)
+            except ValueError:
+                # Retain bounded root bytes even when their JSON is malformed.
+                receipt = None
+            if identity(os.fstat(control)) != identity(info) or identity(
+                os.stat(".native-control", dir_fd=home, follow_symlinks=False)
+            ) != identity(info):
+                msg = "Transport proof control directory changed during collection"
+                raise NativeError(msg)
+            return {
+                "binding": binding,
+                "receipt": receipt,
+                "bytes_base64": base64.b64encode(data).decode("ascii"),
+                "observation": {
+                    "source": "root-owned-durable-control",
+                    "control": identity(info),
+                    "current_compositor": "unobserved",
+                    "live_fd_inspection": "phase-time root facts, not fresh host facts",
+                },
+            }
+
+    def _collect_transport_evidence(
+        self,
+        state: OwnedState,
+        pin: dict[str, object],
+        files: dict[str, object],
+        result: dict[str, object],
+    ) -> None:
+        """Keep the root-plane refusal separate from retained application files."""
+        if (
+            self.request.get("transport_diagnostic") is True
+            and self.request.get("transport_full") is True
+            and (
+                "transport-probe.json" in files
+                or (
+                    self.request.get("display_backend") == "xwayland-openbox"
+                    and self.request.get("transport_binding") is not None
+                )
+            )
+        ):
+            try:
+                observed = self._transport_observation(state, pin)
+                result["transport_root"] = observed
+                if (
+                    self.request.get("display_backend") == "xwayland-openbox"
+                    and record(observed.get("receipt")).get("status")
+                    == "terminal-fault"
+                ):
+                    observed["terminal_lifecycle"] = self.observe_startup()
+                    self._legacy_terminal_kernel(
+                        state=state, pin=pin, observed=observed
+                    )
+            except FileNotFoundError:
+                if "transport-probe.json" in files:
+                    result["transport_inspection_failure"] = True
+            except (NativeError, OSError, ValueError):
+                # Application files remain useful even when root collection fails.
+                result["transport_inspection_failure"] = True
+
+    @staticmethod
+    def _legacy_retired_publication(
+        state: OwnedState,
+        pin: dict[str, object],
+        observed: dict[str, object],
+        inspection: dict[str, object],
+        home: int,
+    ) -> bool:
+        """Prove whole-udev path absence through the unchanged owned home."""
+        if record(observed.get("terminal_lifecycle")).get("container") != "absent":
+            msg = "Legacy publication retirement requires container absence"
+            raise NativeError(msg)
+        inspection["operation"] = "owned-home-recheck"
+        checked = state.checked(pin)
+        try:
+            if identity(os.fstat(home)) != identity(os.fstat(checked)):
+                msg = "Legacy terminal home changed"
+                raise NativeError(msg)
+            inspection["home_rechecked"] = True
+            try:
+                os.stat("udev", dir_fd=checked, follow_symlinks=False)
+            except FileNotFoundError:
+                inspection["metadata_absence"] = {
+                    "publication": "retired-udev",
+                    "parent": inspection["observed_home"],
+                }
+                return True
+        finally:
+            os.close(checked)
+        msg = "Legacy terminal publication reappeared"
+        raise NativeError(msg)
+
+    @staticmethod
+    def _legacy_terminal_metadata(
+        state: OwnedState,
+        pin: dict[str, object],
+        observed: dict[str, object],
+        inspection: dict[str, object],
+        metadata: str,
+    ) -> bool:
+        """Keep live-directory identity strict; recognize Wolf's whole-tree teardown."""
+        with ExitStack() as handles:
+            inspection["operation"] = "owned-home"
+            inspection["expected_home"] = pin.get("home")
+            home = state.checked(pin)
+            handles.callback(os.close, home)
+            inspection["observed_home"] = identity(os.fstat(home))
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            inspection["operation"] = "udev-directory-open"
+            try:
+                udev = os.open("udev", flags, dir_fd=home)
+            except FileNotFoundError:
+                return Operations._legacy_retired_publication(
+                    state, pin, observed, inspection, home
+                )
+            handles.callback(os.close, udev)
+            inspection["operation"] = "metadata-directory-open"
+            # DATA alone disappearing lacks an original udev-parent pin.
+            directory = os.open("data", flags, dir_fd=udev)
+            handles.callback(os.close, directory)
+            inspection["operation"] = "metadata-directory-identity"
+            receipt = record(observed.get("receipt"))
+            removal = record(record(receipt.get("removals")).get("final"))
+            expected = removal.get("metadata_directory")
+            inspection["expected_metadata_directory"] = expected
+            actual = identity(os.fstat(directory))
+            inspection["observed_metadata_directory"] = actual
+            if actual != expected:
+                msg = "Legacy terminal metadata directory changed"
+                raise NativeError(msg)
+            inspection["operation"] = "metadata-entry-stat"
+            try:
+                os.stat(metadata, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            else:
+                return False
+
+    @staticmethod
+    def _legacy_terminal_source(observed: dict[str, object]) -> tuple[str, int]:
+        """Validate the independently retained final device before kernel queries."""
+        receipt = record(observed.get("receipt"))
+        final = record(record(receipt.get("preparation")).get("final"))
+        name = text(record(final.get("source")).get("sysname"))
+        devt = final.get("devt")
+        if re.fullmatch(r"input[0-9]+", name) is None or type(devt) is not int:
+            msg = "Invalid legacy terminal kernel pin"
+            raise NativeError(msg)
+        return name, devt
+
+    @staticmethod
+    def _legacy_terminal_kernel(
+        *, state: OwnedState, pin: dict[str, object], observed: dict[str, object]
+    ) -> None:
+        """Join the same publication, retaining only actually reached failure facts."""
+        inspection: dict[str, object] = {"operation": "source-pin"}
+        observed["terminal_kernel_inspection"] = inspection
+        try:
+            name, devt = Operations._legacy_terminal_source(observed)
+            metadata = f"c{os.major(devt)}:{os.minor(devt)}"
+            metadata_absent = Operations._legacy_terminal_metadata(
+                state, pin, observed, inspection, metadata
+            )
+            inspection["operation"] = "sysfs-observation"
+            try:
+                os.lstat(Path("/sys/devices/virtual/input") / name)
+            except FileNotFoundError:
+                sysfs_absent = True
+            else:
+                sysfs_absent = False
+            observed["terminal_kernel"] = {
+                "sysname": name,
+                "devt": devt,
+                "sysfs_absent": sysfs_absent,
+                "metadata_absent": metadata_absent,
+            }
+            inspection["operation"] = "complete"
+        except (NativeError, OSError, ValueError) as error:
+            inspection["exception_class"] = type(error).__name__
+            inspection["errno"] = error.errno if isinstance(error, OSError) else None
+            raise
+
+    def _stock_game_receipt(
+        self, state: OwnedState, pin: dict[str, object]
+    ) -> dict[str, object]:
+        """Read independent root evidence after normal container disappearance."""
+        with ExitStack() as handles:
+            home = state.checked(pin)
+            handles.callback(os.close, home)
+            control = open_directory(state.path / ".native-control")
+            handles.callback(os.close, control)
+            info = os.fstat(control)
+            if (
+                identity(info) != pin.get("control")
+                or (info.st_uid, info.st_gid) != (0, 0)
+                or info.st_mode & 0o022
+            ):
+                msg = "Stock receipt control directory identity changed"
+                raise NativeError(msg)
+            data = read_at(control, "stock-game-stop.json", 65536, owner=(0, 0))
+            result: dict[str, object] = record(json.loads(data))
+            if state.run_id.endswith("-xbox360-xenia-canary"):
+                try:
+                    cold = read_at(
+                        control, "stock-game-stop-cold.json", 65536, owner=(0, 0)
+                    )
+                except FileNotFoundError:
+                    cold = b"null"
+                result = {"fresh": result, "cold": record(json.loads(cold))}
+            if identity(
+                os.stat(".native-control", dir_fd=home, follow_symlinks=False)
+            ) != identity(info):
+                msg = "Stock receipt control directory changed during collection"
+                raise NativeError(msg)
+            return result
+
+    def collect_evidence(  # noqa: C901 - retain independently collected partial artifacts even when a later observer refuses.
         self, state: OwnedState, pin: dict[str, object]
     ) -> dict[str, object]:
         """Read independently completed allowlisted owned evidence files."""
@@ -1565,6 +2558,11 @@ class Operations:
                     data = read_at(
                         evidence,
                         name,
+                        maximum=(
+                            MAX_TRANSPORT_STDERR_BYTES
+                            if name in TRANSPORT_STDERR_FILES
+                            else 16 * 1024 * 1024
+                        ),
                         owner=(info.st_uid, info.st_gid),
                     )
                 except FileNotFoundError:
@@ -1576,6 +2574,35 @@ class Operations:
         finally:
             os.close(evidence)
         result: dict[str, object] = {"files": files, "unavailable": unavailable}
+        if (
+            self.request.get("keyboard_diagnostic") is True
+            and "frontend-probe.json" in files
+        ):
+            try:
+                result["keyboard_source"] = self.docker_inspect_runtime().get(
+                    "keyboard_source"
+                )
+            except InspectionError as error:
+                result["keyboard_inspection_failure"] = error.failure
+        self._collect_transport_evidence(state, pin, files, result)
+        if (
+            self.request.get("display_backend") == "stock-labwc"
+            and state.run_id.endswith(
+                (
+                    "-mrboom-mrboom",
+                    "-psx-duckstation",
+                    "-psx-duckstation-vulkan",
+                    "-xbox360-xenia-canary",
+                    "-xbox-xemu",
+                )
+            )
+            and "emulator-probe.json" in files
+        ):
+            try:
+                result["stock_game_stop_receipt"] = self._stock_game_receipt(state, pin)
+            except (NativeError, OSError, ValueError):
+                # Preserve already-collected application files on root-plane loss.
+                result["stock_game_stop_receipt_failure"] = True
         if ("startup.json" in selected and "startup.json" not in files) or (
             self.request.get("observe_incomplete") is True
             and not any(
@@ -1585,30 +2612,111 @@ class Operations:
             result["startup_observation"] = self.observe_startup()
         return result
 
+    @staticmethod
+    def _require_revoked_lease(state: OwnedState, pin: dict[str, object]) -> None:
+        """Recheck the original home/control capability and require no input grant."""
+        home = state.checked(pin)
+        os.close(home)
+        control = open_directory(state.path / ".native-control")
+        try:
+            if identity(os.fstat(control)) != pin.get("control"):
+                msg = "Control directory changed before lobby completion"
+                raise NativeError(msg)
+            try:
+                os.stat("lease", dir_fd=control, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            msg = "Input lease remains before lobby completion"
+            raise NativeError(msg)
+        finally:
+            os.close(control)
+
+    def _require_unused_state(
+        self, state: OwnedState, snapshot: dict[str, object]
+    ) -> None:
+        """Keep resource absence identical for cleanup and concurrent completion."""
+        for container_value in sequence(snapshot.get("containers")):
+            container = record(container_value)
+            if container.get("owner") == self.request.get("token") or str(
+                state.path
+            ) in sequence(container.get("home")):
+                msg = "Container may still use disposable state"
+                raise NativeError(msg)
+        for lobby_value in sequence(snapshot.get("lobbies")):
+            lobby = record(lobby_value)
+            if lobby.get("name") == self.request.get("case_id") or lobby.get(
+                "runner"
+            ) == self.request.get("runner"):
+                msg = "Lobby may still use disposable state"
+                raise NativeError(msg)
+
+    def _confirm_lobby_disappearance(
+        self, state: OwnedState, pin: dict[str, object], initial: dict[str, object]
+    ) -> dict[str, object]:
+        """Withdraw no authority: independently prove absence after the exact error."""
+        if self.request.get("startup_resolved") is not True:
+            msg = "Unresolved startup forbids lobby completion"
+            raise NativeError(msg)
+        fresh = self.snapshot()
+        before = record(initial.get("health"))
+        after = record(fresh.get("health"))
+        if (
+            any(
+                not text(before.get(key)) or after.get(key) != before[key]
+                for key in ("wolf_id", "wolf_started")
+            )
+            or any(
+                row.get("wolf_running") is not True
+                or row.get("pulse_socket") is not True
+                for row in (before, after)
+            )
+            or not all(
+                type(count) is int and count > 0
+                for row in (before, after)
+                for count in (row.get("pulse_sinks"), row.get("pulse_sources"))
+            )
+        ):
+            msg = "Independent service health changed during lobby completion"
+            raise NativeError(msg)
+        self._require_unused_state(state, fresh)
+        if any(
+            record(row).get("id") == self.request.get("lobby_id")
+            for row in sequence(fresh.get("lobbies"))
+        ):
+            msg = "Original lobby remains after its missing-ID response"
+            raise NativeError(msg)
+        if self.exact_container_present(text(self.request.get("container_id"))):
+            msg = "Original container remains after lobby completion"
+            raise NativeError(msg)
+        self._require_revoked_lease(state, pin)
+        return {"already_absent": True}
+
     def stop_lobby(
         self, _state: OwnedState, _pin: dict[str, object]
     ) -> dict[str, object]:
         """Stop only the exact observed lobby identity."""
         wanted = text(self.request.get("lobby_id"))
+        initial = self.snapshot()
         matches = [
-            v
-            for v in sequence(self.snapshot().get("lobbies"))
-            if record(v).get("id") == wanted
+            v for v in sequence(initial.get("lobbies")) if record(v).get("id") == wanted
         ]
         if not matches:
             return {"already_absent": True}
         if (
             len(matches) != 1
-            or record(matches[0]).get("runner_hash") != self.request.get("runner_hash")
+            or record(matches[0]).get("runner") != self.request.get("runner")
             or record(matches[0]).get("name") != self.request.get("case_id")
             or record(matches[0]).get("profile") != self.request.get("profile")
         ):
             msg = "Lobby identity changed before stop"
             raise NativeError(msg)
-        return self.api(
+        result = self.api(
             "lobbies/stop",
             {"lobby_id": wanted, "pin": self.request.get("lobby_pin")},
         )
+        if result.get("success") is True:
+            return result
+        return self._confirm_lobby_disappearance(_state, _pin, initial)
 
     def stop_container(
         self, _state: OwnedState, _pin: dict[str, object]
@@ -1651,20 +2759,7 @@ class Operations:
             msg = "Unresolved startup forbids state removal"
             raise NativeError(msg)
         snapshot = self.snapshot()
-        for container_value in sequence(snapshot.get("containers")):
-            container = record(container_value)
-            if container.get("owner") == self.request.get("token") or str(
-                state.path
-            ) in sequence(container.get("home")):
-                msg = "Container may still use disposable state"
-                raise NativeError(msg)
-        for lobby_value in sequence(snapshot.get("lobbies")):
-            lobby = record(lobby_value)
-            if lobby.get("name") == self.request.get("case_id") or lobby.get(
-                "runner_hash"
-            ) == self.request.get("runner_hash"):
-                msg = "Lobby may still use disposable state"
-                raise NativeError(msg)
+        self._require_unused_state(state, snapshot)
         state.remove(pin)
         return {"removed": True}
 
@@ -1691,6 +2786,9 @@ class Operations:
             "inspect": self.inspect_container,
             "integrity": self.inspect_integrity,
             "seed_selection": self.seed_selection,
+            "seed_windows_observer": self.seed_windows_observer,
+            "seed_keyboard": self.seed_keyboard,
+            "seed_transport": self.seed_transport,
             "verify_qualified": self.verify_qualified,
             "lease": self.update_lease,
             "revoke": self.update_lease,

@@ -8,7 +8,6 @@ from collections.abc import Sequence
 import tomlkit
 from tomlkit.items import AoT, Table
 
-from batocera_gow.host.remote_payload.activation import source_hash
 from batocera_gow.host.remote_payload.contracts import (
     PROFILE,
     REPOSITORY,
@@ -127,7 +126,7 @@ def transform_config(
     *,
     mounts: Sequence[str],
     owned: bool = False,
-    expected_hash: str | None = None,
+    expected_config: str | None = None,
 ) -> str:
     """Insert or replace one owned app, preserving unrelated TOML bytes and values.
 
@@ -135,7 +134,7 @@ def transform_config(
         RegistrationError: If source, profile or reserved identities are unsafe.
         ValueError: If input TOML is malformed.
     """
-    if expected_hash is not None and source_hash(text) != expected_hash:
+    if expected_config is not None and text != expected_config:
         message = "source config changed; refusing overwrite"
         raise RegistrationError(message)
     original = record(tomllib.loads(text))

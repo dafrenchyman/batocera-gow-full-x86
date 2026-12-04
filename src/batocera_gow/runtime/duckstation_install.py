@@ -5,14 +5,30 @@ import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from pathlib import Path
 
+from .selection import LEGACY_SELECTION, ImageSelection
+from .stock_contract import StockContract
 from .system_override import validate_override
 
 OVERRIDE_NAME = "es_systems_gow_duckstation.cfg"
 MIN_COMMAND_WORDS = 2
 
 
+def command_asset(root: Path, selection: ImageSelection) -> Path:
+    """Select the packaged PSX command without installing another release's CLI."""
+    name = (
+        "es_systems_gow_duckstation_v44.cfg"
+        if selection.display_backend == "stock-labwc"
+        else OVERRIDE_NAME
+    )
+    return root / name
+
+
 def launcher_environment(
-    installed: Path, asset: Path, environment: Mapping[str, str]
+    installed: Path,
+    asset: Path,
+    environment: Mapping[str, str],
+    *,
+    selection: ImageSelection = LEGACY_SELECTION,
 ) -> dict[str, str]:
     """Apply the installed PSX command's PATH prefix at the direct native seam.
 
@@ -24,6 +40,7 @@ def launcher_environment(
         installed: Expected installed override inside the selected userdata.
         asset: Explicit packaged reference catalog.
         environment: Borrowed launch environment, left unchanged.
+        selection: Immutable packaged release/display contract selecting the stock CLI.
 
     Returns:
         A copied environment with only the installed wrapper PATH prefix added.
@@ -38,7 +55,7 @@ def launcher_environment(
     )
     if (
         len(command) < MIN_COMMAND_WORDS
-        or command[1] != "/usr/bin/emulatorlauncher"
+        or command[1] != StockContract(selection).launcher
         or not command[0].endswith(":$PATH")
         or not command[0].startswith("PATH=/opt/gow-full-x86/emulator-wrappers")
     ):

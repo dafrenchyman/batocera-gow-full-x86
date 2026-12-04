@@ -18,7 +18,7 @@ This review complements each ticket's pre-code review in `implement`; it does no
 
 ## Map the graph and real inputs
 
-Build a working graph from actual ticket links, not numerical order. For every ticket identify its permanent identity, status, required prerequisite outcomes and artifacts, distinct execution condition, current owner/resume point, edits/resources, and observable acceptance. Read linked external-spec inputs rather than assuming another workspace's status supplies them. Keep the graph in working context and authoritative ticket fields; do not create a second ledger or new ticket sections.
+Build a working graph from actual ticket links, not numerical order. For every ticket identify its permanent identity, status, required prerequisite outcomes and artifacts, distinct execution condition, current owner/resume point, edits/resources, and observable acceptance. Read linked external-spec inputs rather than assuming another workspace's status supplies them. Keep the graph in working context and authoritative ticket fields; use the lifecycle's Progress section for execution history, not a second ledger or ad hoc ticket sections.
 
 Check for missing or ambiguous links, absent required inputs, contradictory conditions, cycles, and unowned deliverables. A cycle has no executable frontier: retain the affected blockers and resolve the approved breakdown rather than inventing a scheduling order or erasing an edge. Report the cycle and the required decision. Other authorized, genuinely independent eligible work may proceed if it does not depend on that resolution.
 
@@ -42,7 +42,9 @@ For parallel slices, let workers implement and preserve truthful resume state, b
 
 ## Execute and reassess after outcomes
 
-Each ticket worker uses `implement` for its ticket's reviewed tranches, agreed meaningful TDD seams, real smoke behavior, applicable contract checks, post-verification correctness/security/maintainability review, and durable evidence. Preserve its final all-files and stable-rerun gates. Targeted tranche verification and final integration verification have different purposes; neither replaces the other.
+Each ticket worker uses `implement` for its ticket's reviewed tranches, agreed meaningful TDD seams, real smoke behavior, applicable contract checks, post-verification correctness/security/maintainability review, and durable evidence. Enforce the lifecycle's core-first order, research-on-stall rule and progress/chat reporting. Preserve final all-files and stable-rerun gates. Targeted tranche verification and final integration verification have different purposes; neither replaces the other.
+
+At a worker handoff, check the ticket against the [lifecycle progress rules](../_shared/lifecycle.md#ticket-progress-and-chat-updates) before relying on the handoff. The ticket and its linked evidence must make the verified outcome, current blocker or remaining work, and next action clear without worker chat. Resolve gaps against the evidence before reassigning work or treating the outcome as a prerequisite.
 
 After any prerequisite outcome, changed input, or condition finding:
 

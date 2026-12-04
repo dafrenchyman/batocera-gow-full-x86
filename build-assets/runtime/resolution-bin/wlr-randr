@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keep stock /usr/bin/wlr-randr unchanged and use the installed package launcher.
+exec /usr/bin/python3 /opt/gow-full-x86/resolution_adapter.py "$@"

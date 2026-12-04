@@ -7,15 +7,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import patch
 
-from batocera_gow.runtime import runtime
+from batocera_gow.runtime import runtime, session_process
 
 
 def fixture_environments(
-    environment: Mapping[str, str], runtime_directory: Path
+    *, env: Mapping[str, str], runtime: Path, role: str
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Keep loader setup independent of unavailable NVIDIA fixture hardware."""
-    del runtime_directory
-    return dict(environment), dict(environment)
+    del runtime
+    assert role == "legacy-x11"
+    return dict(env), dict(env)
 
 
 def fixture_alsa_pulse() -> None:
@@ -28,14 +29,14 @@ def main() -> int:
     try:
         if sys.argv[1] == "frontend":
             return runtime.Frontend(
-                runtime.launch_process, time.monotonic, time.sleep
+                session_process.launch_process, time.monotonic, time.sleep
             ).run(dict(os.environ), Path(os.environ["FIXTURE"]))
         with (
             patch.object(runtime, "nvidia_environments", fixture_environments),
             patch.object(runtime, "require_alsa_pulse", fixture_alsa_pulse),
         ):
-            return runtime.Session(
-                runtime.launch_process, time.monotonic, time.sleep
+            return runtime.LegacySession(
+                session_process.launch_process, time.monotonic, time.sleep
             ).run([os.environ["FRONTEND"]], dict(os.environ))
     except InterruptedError:
         return 143

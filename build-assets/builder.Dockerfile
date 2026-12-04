@@ -10,7 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN mkdir -p /work/tmp && apt-get update && apt-get install -y --no-install-recommends \
     fdisk mtools squashfs-tools rsync python3 tar acl attr libguestfs-tools \
     qemu-system-x86 qemu-utils linux-image-amd64 e2fsprogs dosfstools util-linux dbus-bin dbus-daemon \
-    ca-certificates curl \
+    ca-certificates curl gcc libc6-dev pkg-config libwayland-dev libpixman-1-dev \
     && rm -rf /var/lib/apt/lists/* \
     && dpkg-query -W -f='${Package}\t${Version}\n' > /builder-packages.tsv \
     && mkdir -p /work/tmp /inputs

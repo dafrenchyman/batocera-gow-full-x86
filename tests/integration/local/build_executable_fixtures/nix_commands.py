@@ -14,11 +14,9 @@ def main() -> None:
     elif name == "nix":
         sys.stdout.write((root / "sizes.json").read_text(encoding="utf-8") + "\n")
     elif name == "nix-store":
-        if "--requisites" in sys.argv:
-            sys.stdout.write(str(root / "store with space") + "\n")
-            sys.stdout.write(str(root / "store with space") + "\n")
-        else:
-            sys.stdout.write("sha256:fixture-closure-hash\n")
+        assert "--requisites" in sys.argv
+        sys.stdout.write(str(root / "store with space") + "\n")
+        sys.stdout.write(str(root / "store with space") + "\n")
 
 
 if __name__ == "__main__":

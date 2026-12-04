@@ -12,7 +12,7 @@ Owner: [repository maturation exploration](../explore.md#available-multi-backend
 
 ## Method
 
-Statically inspected the retained stock-root tar with Python tarfile after the generic archive reader's memory limit prevented opening this large archive. Parsed the original /usr/share/emulationstation/es_systems.cfg using ElementTree, retained its original-byte SHA-256, and saved every system, extension and emulator/core entry in [the packaged inventory](artifacts/packaged-system-inventory.json). The retained assembly manifest identifies upstream revision 155c2d8d304cbb53db52e9479dcf683392821d5c. The inventory was partitioned into disjoint research families covering every advertised entry.
+Statically inspected the selected stock-root tar with Python tarfile after the generic archive reader's memory limit prevented opening it. Parsed `/usr/share/emulationstation/es_systems.cfg` using ElementTree and enumerated systems, extensions and emulator/core entries. The selected input was Batocera 43.1 at upstream revision `155c2d8d304cbb53db52e9479dcf683392821d5c`. The committed [packaged inventory](artifacts/packaged-system-inventory.json) records that enumeration; research families partitioned its entries without overlap.
 
 Read-only research used official emulator/framework documentation, project source and file-level licenses, release listings and source-build recipes. No ROM/firmware binary download, installation, cross-compilation, emulator launch, SSH operation, screenshot capture or test ran. Published binaries and source candidates below are upstream evidence, not locally qualified fixtures.
 
@@ -29,7 +29,7 @@ Read-only research used official emulator/framework documentation, project sourc
 
 These are declarations in the packaged ES catalog, not verified installed executables or successful launches. Three categories have no emulator declaration: imageviewer, library and recordings. Other entries include ports, package managers and streaming tools that do not naturally take a console ROM. Do not present 253 as the number of independent emulators or count one RetroArch launch as coverage of every core.
 
-Original catalog SHA-256: 401638d6cbc26e574456f36a4b59007b823b576b35422f519640be9bfd3efc23. The inventory preserves the source path, release/revision and exact extensions/emulator/core alternatives. Grouping is for research ownership only, not an accepted test-tier design.
+The committed inventory preserves the release/revision and exact system/extensions/emulator/core alternatives. Grouping assigned research ownership; it was not an accepted test-tier design.
 
 ### Full candidate ledger
 

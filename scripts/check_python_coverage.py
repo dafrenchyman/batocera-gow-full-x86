@@ -5,20 +5,32 @@ this application never accepts empty source or an absent measurement.
 """
 
 import argparse
-import hashlib
 import json
 import math
+import sqlite3
 import sys
+import tempfile
 import tomllib
+from contextlib import closing
 from pathlib import Path
+from uuid import UUID
 
-from coverage import Coverage
+from coverage import Coverage, CoverageData
 from coverage.data import combinable_files
 from coverage.exceptions import CoverageException
+from coverage.sqldata import SCHEMA_VERSION
 
 PERCENT_SCALE = 100
 MINIMUM_LINES = 80
-RECEIPT_VERSION = 2
+RECEIPT_VERSION = 3
+
+
+class Arguments(argparse.Namespace):
+    """Typed paths selected by the standalone coverage gate."""
+
+    report: Path = Path("coverage.json")
+    receipt: Path = Path("coverage-run.json")
+    data: Path = Path(".coverage")
 
 
 class InvalidReportError(ValueError):
@@ -53,40 +65,40 @@ def line_numbers(value: object) -> set[int]:
     return result
 
 
-def digest(path: Path) -> str:
-    """Hash the exact bytes consumed by a test run or its report."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def measurement_record(path: Path) -> dict[str, object]:
+    """Read actual lines, arcs and contexts without modifying selected evidence."""
+    with tempfile.NamedTemporaryFile() as snapshot:
+        snapshot.write(path.read_bytes())
+        snapshot.flush()
+        uri = Path(snapshot.name).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as database:
+            if database.execute("SELECT version FROM coverage_schema").fetchall() != [
+                (SCHEMA_VERSION,)
+            ]:
+                message = "Invalid coverage data schema."
+                raise InvalidReportError(message)
+        data = CoverageData(snapshot.name)
+        try:
+            data.read()
+            if not data.has_arcs():
+                message = "Coverage data must retain branch measurement."
+                raise InvalidReportError(message)
+            return {
+                "contexts": sorted(data.measured_contexts()),
+                "files": {
+                    name: {
+                        "lines": sorted(data.lines(name) or []),
+                        "arcs": [list(arc) for arc in sorted(data.arcs(name) or [])],
+                    }
+                    for name in sorted(data.measured_files())
+                },
+            }
+        finally:
+            data.close(force=True)
 
 
-def input_paths(root: Path) -> list[Path]:
-    """List application and measurement inputs, including unimported modules."""
-    files = [
-        path
-        for directory in ("src", "tests", "scripts", "build-assets")
-        for path in (root / directory).rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
-    ]
-    files.extend(
-        root / name
-        for name in ("pyproject.toml", "uv.lock", ".python-version", "conftest.py")
-        if (root / name).is_file()
-    )
-    return sorted(files)
-
-
-def input_identity(root: Path) -> dict[str, str]:
-    """Fingerprint source and test/configuration inputs without timestamps."""
-    return {
-        path.relative_to(root).as_posix(): digest(path) for path in input_paths(root)
-    }
-
-
-def validate_receipt(root: Path, report: Path, receipt: Path, data: Path) -> None:
-    """Bind a successful test invocation to current inputs and exact report/data.
-
-    This detects accidental stale/replaced evidence, not malicious forgery by a
-    user who can rewrite both the report and receipt.
-    """
+def validate_receipt(report: Path, receipt: Path, data: Path) -> dict[str, object]:
+    """Match a successful run's ID and actual measurement, not source fingerprints."""
     record = object_value(json.loads(receipt.read_text(encoding="utf-8")))
     if (
         integer(record["version"]) != RECEIPT_VERSION
@@ -119,14 +131,20 @@ def validate_receipt(root: Path, report: Path, receipt: Path, data: Path) -> Non
     ):
         message = "Coverage report/data is stale or outside its recorded run."
         raise InvalidReportError(message)
-    if record["inputs"] != input_identity(root):
-        message = "Source, tests or measurement configuration changed after the run."
-        raise InvalidReportError(message)
-    if record["report_sha256"] != digest(report) or record["data_sha256"] != digest(
-        data
+    run_id = record["run_id"]
+    document = object_value(json.loads(report.read_text(encoding="utf-8")))
+    if (
+        not isinstance(run_id, str)
+        or UUID(run_id).hex != run_id
+        or object_value(document["meta"])["coverage_run_id"] != run_id
     ):
-        message = "Coverage report/data does not match the contributing run."
+        message = "Coverage report does not match the contributing run."
         raise InvalidReportError(message)
+    measurement = measurement_record(data)
+    if record["measurement"] != measurement:
+        message = "Coverage data does not match the recorded actual measurement."
+        raise InvalidReportError(message)
+    return measurement
 
 
 def validate_percentages(summary: dict[str, object]) -> None:
@@ -171,7 +189,9 @@ def validate_counts(summary: dict[str, object], covered: int, statements: int) -
         raise InvalidReportError(message)
 
 
-def application_counts(root: Path, report: Path) -> tuple[int, int]:
+def application_counts(
+    root: Path, report: Path, measurement: dict[str, object]
+) -> tuple[int, int]:
     """Check every source file and its executable denominator against Coverage.py."""
     document = object_value(json.loads(report.read_text(encoding="utf-8")))
     if object_value(document["meta"])["branch_coverage"] is not True:
@@ -183,6 +203,10 @@ def application_counts(root: Path, report: Path) -> tuple[int, int]:
     files = object_value(document["files"])
     measured = {
         Path(name).resolve(): object_value(value) for name, value in files.items()
+    }
+    actual = {
+        Path(name).resolve(): object_value(value)
+        for name, value in object_value(measurement["files"]).items()
     }
     if not expected or measured.keys() != expected or len(measured) != len(files):
         message = "The report must include exactly every installed application module."
@@ -208,6 +232,7 @@ def application_counts(root: Path, report: Path) -> tuple[int, int]:
             executed & missing
             or executed | missing != statements
             or value["excluded_lines"] != []
+            or executed != line_numbers(actual[path]["lines"]) & statements
         ):
             message = (
                 "Incomplete or changed executable denominator: "
@@ -237,16 +262,9 @@ def main() -> int:
     parser.add_argument("--report", type=Path, default=Path("coverage.json"))
     parser.add_argument("--receipt", type=Path, default=Path("coverage-run.json"))
     parser.add_argument("--data", type=Path, default=Path(".coverage"))
-    parser.add_argument(
-        "--snapshot-inputs",
-        action="store_true",
-        help="Print receipt-adapter input identities, not a gate result.",
-    )
-    args = parser.parse_args()
+    args = Arguments()
+    parser.parse_args(namespace=args)
     root = Path.cwd()
-    if args.snapshot_inputs:
-        sys.stdout.write(json.dumps(input_identity(root)) + "\n")
-        return 0
     try:
         config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
         minimum = float(config["tool"]["batocera-gow"]["coverage"]["minimum"])
@@ -255,10 +273,11 @@ def main() -> int:
                 "The application line floor must be finite and between 80 and 100."
             )
             raise InvalidReportError(message)
-        validate_receipt(root, args.report, args.receipt, args.data)
-        covered, statements = application_counts(root, args.report)
+        measurement = validate_receipt(args.report, args.receipt, args.data)
+        covered, statements = application_counts(root, args.report, measurement)
     except (
         OSError,
+        sqlite3.DatabaseError,
         ValueError,
         OverflowError,
         TypeError,

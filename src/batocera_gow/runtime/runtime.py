@@ -1,6 +1,7 @@
 """Stock Batocera state and single-container Wolf session adapter."""
 
 import argparse
+import errno
 import filecmp
 import grp
 import json
@@ -18,17 +19,30 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
-from types import FrameType, new_class
+from types import new_class
 from typing import ClassVar, Never, Protocol, TextIO, runtime_checkable
 
+from .duckstation_install import command_asset
+from .labwc_session import NativeSession
+from .native_frontend import NativeFrontend
+from .resolution_adapter import ProducerMode, ResolutionAdapter, load_producer_mode
 from .resources import RUNTIME_ROOT
+from .selection import ImageSelection
+from .session_environment import (
+    normalize_audio,
+    nvidia_environments,
+    require_alsa_pulse,
+)
+from .session_process import ProcessSupervisor, launch_process
 from .system_override import install_override
+from .timing_default import supply_timing_default
+from .xenia_install import command_asset as xenia_command_asset
 
 HERE = RUNTIME_ROOT
-RELEASE = "43.1"
 HOME = Path("/home/retro")
 MAX_ID = 4_294_967_294
 
@@ -110,12 +124,15 @@ def chown_tree(path: Path, uid: int, gid: int) -> None:
 class StateInitializer:
     """Populate owned userdata once while retaining interrupted-state refusals."""
 
-    def __init__(self, uid: int, gid: int, home: Path = HOME) -> None:
+    def __init__(
+        self, uid: int, gid: int, home: Path = HOME, *, selection: ImageSelection
+    ) -> None:
         """Configure the mounted home and identities without changing state."""
         self.uid: int
         self.gid: int
         self.home: Path
         self.uid, self.gid, self.home = uid, gid, home
+        self.selection: ImageSelection = selection
         self.final: Path = home / "userdata"
         self.work: Path = home / ".gow-full-x86-init"
         self.stage: Path = self.work / "userdata"
@@ -318,15 +335,26 @@ class StateInitializer:
 
     def install_emulator_overrides(self) -> None:
         """Install absent project catalog additions before ES reads its systems."""
-        for system, filename, label in (
-            ("psx", "es_systems_gow_duckstation.cfg", "DuckStation PSX"),
-            ("xbox360", "es_systems_gow_xenia.cfg", "Xenia Xbox360"),
-        ):
+        overrides = [
+            (
+                "psx",
+                "es_systems_gow_duckstation.cfg",
+                "DuckStation PSX",
+                command_asset(HERE, self.selection),
+            ),
+            (
+                "xbox360",
+                "es_systems_gow_xenia.cfg",
+                "Xenia Xbox360",
+                xenia_command_asset(HERE, self.selection),
+            ),
+        ]
+        for system, filename, label, asset in overrides:
             disposition = install_override(
                 self.home,
                 self.uid,
                 self.gid,
-                HERE / filename,
+                asset,
                 system_name=system,
                 override_name=filename,
             )
@@ -388,7 +416,7 @@ class StateInitializer:
         real_directory(self.final)
         Path("/var/lib/dbus").mkdir(parents=True, exist_ok=True)
         expected: dict[str, str | int] = {
-            "release": RELEASE,
+            "release": self.selection.release,
             "puid": self.uid,
             "pgid": self.gid,
         }
@@ -505,310 +533,6 @@ class StateInitializer:
         temporary.replace(self.marker)
 
 
-def normalize_audio(env: dict[str, str]) -> dict[str, str]:
-    """Route both SDL versions through ALSA to the required Wolf Pulse session.
-
-    The supplied environment is updated in place and returned.
-    """
-    server = env.get("PULSE_SERVER")
-    if not server or not env.get("PULSE_SINK") or not env.get("PULSE_SOURCE"):
-        fail("Wolf session Pulse server, sink and source are required")
-    if server.startswith("/"):
-        env["PULSE_SERVER"] = "unix:" + server
-    # Stock SDL2 lacks a Pulse backend; route both SDL versions through the
-    # session's ALSA Pulse plugin rather than the appliance's PipeWire server.
-    for variable in ("SDL_AUDIODRIVER", "SDL_AUDIO_DRIVER"):
-        env[variable] = "alsa"
-    env["ALSA_CONFIG_PATH"] = str(HERE / "alsa.conf")
-    return env
-
-
-def require_alsa_pulse() -> None:
-    """Refuse startup unless both stock ALSA Pulse plugins are present."""
-    for module in ("pcm", "ctl"):
-        if not any(
-            Path("/usr").glob(f"lib*/alsa-lib/libasound_module_{module}_pulse.so")
-        ) and not any(
-            Path("/usr/lib").glob(f"*/alsa-lib/libasound_module_{module}_pulse.so")
-        ):
-            fail("stock ALSA Pulse " + module + " module is missing")
-
-
-def _driver_manifest(path: Path) -> tuple[dict[str, object], dict[str, object]]:
-    """Decode vendor JSON while retaining fields unrelated to the library path."""
-    raw: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        fail("invalid NVIDIA driver manifest: " + str(path))
-    document: dict[str, object] = {}
-    for key, value in raw.items():
-        if not isinstance(key, str):
-            fail("invalid NVIDIA driver manifest key")
-        document[key] = value
-    raw_icd = document.get("ICD")
-    if not isinstance(raw_icd, dict):
-        fail("missing NVIDIA driver manifest ICD")
-    icd: dict[str, object] = {}
-    for key, value in raw_icd.items():
-        if not isinstance(key, str):
-            fail("invalid NVIDIA driver manifest ICD key")
-        icd[key] = value
-    if not isinstance(icd.get("library_path"), str):
-        fail("missing NVIDIA driver manifest library_path")
-    document["ICD"] = icd
-    return document, icd
-
-
-def nvidia_environments(
-    env: Mapping[str, str], runtime: Path
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Write private vendor selectors and separate bridge/application loaders.
-
-    Injected NVIDIA files and stock loader symlinks remain unchanged. The caller
-    owns the private runtime directory and removes it after failed startup.
-    """
-    payload = Path("/usr/nvidia")
-    glx = sorted(p for p in payload.glob("lib/libGLX_nvidia.so*") if p.is_file())
-    egl = sorted(p for p in payload.glob("lib/libEGL_nvidia.so*") if p.is_file())
-    if not glx or not egl or not Path("/dev/nvidiactl").exists():
-        fail("NVIDIA device or injected /usr/nvidia/lib GLX/EGL payload is missing")
-    driver_dirs = [str(payload / "lib"), str(payload / "lib32")]
-    # Preserve the injected ICD API version and point each vendor loader at the
-    # injected implementation, not the appliance's potentially older driver.
-    egl_data, egl_icd = _driver_manifest(
-        payload / "share/glvnd/egl_vendor.d/10_nvidia.json"
-    )
-    vk_data, vk_icd = _driver_manifest(payload / "share/vulkan/icd.d/nvidia_icd.json")
-    egl_icd["library_path"] = str(egl[0])
-    vk_icd["library_path"] = str(glx[0])
-    egl_json = runtime / "nvidia-egl.json"
-    egl_json.write_text(json.dumps(egl_data), encoding="utf-8")
-    vk_json = runtime / "nvidia-vulkan.json"
-    vk_json.write_text(json.dumps(vk_data), encoding="utf-8")
-    common = {
-        "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
-        "__EGL_VENDOR_LIBRARY_FILENAMES": str(egl_json),
-        "VK_ICD_FILENAMES": str(vk_json),
-        "VK_DRIVER_FILES": str(vk_json),
-        "GBM_BACKEND": "nvidia-drm",
-        "GBM_BACKENDS_PATH": str(payload / "lib/gbm"),
-    }
-    external = []
-    for source in sorted(
-        (payload / "share/egl/egl_external_platform.d").glob("*.json")
-    ):
-        data, icd = _driver_manifest(source)
-        library_path = icd["library_path"]
-        if not isinstance(library_path, str):
-            fail("invalid NVIDIA EGL platform library path")
-        library = payload / "lib" / Path(library_path).name
-        if not library.is_file():
-            fail("missing injected NVIDIA EGL platform library: " + str(library))
-        icd["library_path"] = str(library)
-        destination = runtime / source.name
-        destination.write_text(json.dumps(data), encoding="utf-8")
-        external.append(str(destination))
-    if external:
-        common["__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES"] = ":".join(external)
-    app = dict(env, **common)
-    app["LD_LIBRARY_PATH"] = ":".join(
-        driver_dirs + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
-    )
-    # Wine and stock configgen replace LD_LIBRARY_PATH. Preload the injected
-    # CUDA and GLX sonames before their later bare-name dlopen calls.
-    cuda = runtime / "injected-cuda"
-    for token, directory in (("lib64", "lib"), ("lib", "lib32")):
-        destination = cuda / token
-        destination.mkdir(mode=0o700, parents=True)
-        for name, label in (("libcuda.so.1", "CUDA"), ("libGLX_nvidia.so.0", "GLX")):
-            library = payload / directory / name
-            if not library.is_file():
-                fail(f"missing injected NVIDIA {label} library: {library}")
-            (destination / name).symlink_to(library)
-    preload = ":".join(
-        str(cuda / "$LIB" / name) for name in ("libcuda.so.1", "libGLX_nvidia.so.0")
-    )
-    app["LD_PRELOAD"] = preload + (
-        ":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else ""
-    )
-    bridge = dict(env, **common)
-    bridge["LD_LIBRARY_PATH"] = ":".join(
-        driver_dirs
-        + (
-            [env["GOW_BRIDGE_LIBRARY_PATH"]]
-            if env.get("GOW_BRIDGE_LIBRARY_PATH")
-            else []
-        )
-    )
-    if env.get("GOW_MESA_DRIVERS"):
-        bridge["LIBGL_DRIVERS_PATH"] = env["GOW_MESA_DRIVERS"]
-    return bridge, app
-
-
-class ProcessFactory(Protocol):
-    """Create a new owned binary-mode process group without owning its streams."""
-
-    def __call__(
-        self,
-        command: Sequence[str],
-        *,
-        env: Mapping[str, str] | None,
-        stdout: TextIO | int | None,
-        stderr: int | None,
-        pass_fds: Sequence[int],
-    ) -> subprocess.Popen[bytes]:
-        """Start the supplied argv with explicit descriptor inheritance."""
-        ...
-
-
-def launch_process(
-    command: Sequence[str],
-    *,
-    env: Mapping[str, str] | None,
-    stdout: TextIO | int | None,
-    stderr: int | None,
-    pass_fds: Sequence[int],
-) -> subprocess.Popen[bytes]:
-    """Launch approved runtime argv in its own group, borrowing passed streams."""
-    return subprocess.Popen(  # noqa: S603  # Runtime command selection is explicit.
-        command,
-        env=env,
-        start_new_session=True,
-        stdout=stdout,
-        stderr=stderr,
-        pass_fds=pass_fds,
-    )
-
-
-class ProcessSupervisor:
-    """Own only processes it starts and borrow its factory, clock and sleeper."""
-
-    def __init__(
-        self,
-        process_factory: ProcessFactory,
-        monotonic: Callable[[], float],
-        sleep: Callable[[float], None],
-    ) -> None:
-        """Configure process creation and timing without allocating resources."""
-        self.children: list[subprocess.Popen[bytes]] = []
-        self.stopping: bool = False
-        self.signal_number: int | None = None
-        self._process_factory: ProcessFactory = process_factory
-        self._monotonic: Callable[[], float] = monotonic
-        self._sleep: Callable[[float], None] = sleep
-        self._handlers: dict[
-            signal.Signals, Callable[[int, FrameType | None], object] | int | None
-        ] = {}
-
-    def signal(self, number: int, frame: FrameType | None) -> None:
-        """Record a termination request for the normal owned-child cleanup."""
-        del frame
-        self.stopping = True
-        self.signal_number = number
-
-    def install_signals(self) -> None:
-        """Temporarily handle TERM/INT, retaining the caller's handlers."""
-        for number in (signal.SIGTERM, signal.SIGINT):
-            if number not in self._handlers:
-                self._handlers[number] = signal.getsignal(number)
-            signal.signal(number, self.signal)
-
-    def spawn(
-        self,
-        command: Sequence[str],
-        env: Mapping[str, str] | None = None,
-        *,
-        stdout: TextIO | int | None = None,
-        stderr: int | None = None,
-        pass_fds: Sequence[int] = (),
-    ) -> subprocess.Popen[bytes]:
-        """Start and own one process group; supplied file objects stay borrowed."""
-        child = self._process_factory(
-            command,
-            env=env,
-            stdout=stdout,
-            stderr=stderr,
-            pass_fds=pass_fds,
-        )
-        self.children.append(child)
-        return child
-
-    def check(self, children: Sequence[subprocess.Popen[bytes]]) -> None:
-        """Refuse cancellation or an exited required session dependency."""
-        if self.stopping:
-            raise InterruptedError(128 + (self.signal_number or signal.SIGTERM))
-        for child in children:
-            if child.poll() is not None:
-                fail("required process exited: " + str(child.args))
-
-    def close(self, grace: float = 3) -> None:
-        """Stop every owned group, reap it and restore borrowed signal handlers.
-
-        Cleanup continues across individual process failures. Only container PID
-        one reaps adopted descendants; ordinary callers retain unrelated children.
-        """
-        errors: list[Exception] = []
-        try:
-            self._signal_groups(self.signal_number or signal.SIGTERM, errors)
-            deadline = self._monotonic() + grace
-            while self._monotonic() < deadline:
-                if all(child.poll() is not None for child in self.children):
-                    break
-                self._sleep(0.05)
-            self._signal_groups(signal.SIGKILL, errors)
-            self._wait_owned(errors)
-            self._reap_adopted()
-        finally:
-            for number, handler in self._handlers.items():
-                signal.signal(number, handler)
-            self._handlers.clear()
-        if errors:
-            message = "owned process cleanup failed"
-            raise ExceptionGroup(message, errors)
-
-    def _signal_groups(self, number: int, errors: list[Exception]) -> None:
-        """Attempt every owned group even if one signal operation fails."""
-        for child in self.children:
-            try:
-                os.killpg(child.pid, number)
-            except ProcessLookupError:
-                pass
-            except OSError as error:
-                errors.append(error)
-
-    def _wait_owned(self, errors: list[Exception]) -> None:
-        """Reap owned leaders without abandoning siblings after a wait failure."""
-        for child in self.children:
-            try:
-                child.wait()
-            except (OSError, subprocess.SubprocessError) as error:
-                errors.append(error)
-        self.children.clear()
-
-    @staticmethod
-    def _reap_adopted() -> None:
-        """Reap adopted descendants only when acting as container PID one."""
-        if os.getpid() != 1:
-            return
-        while True:
-            try:
-                pid, _ = os.waitpid(-1, os.WNOHANG)
-                if pid == 0:
-                    break
-            except ChildProcessError:
-                break
-
-    def run_child(
-        self, command: Sequence[str], env: Mapping[str, str] | None = None
-    ) -> int:
-        """Wait for one owned child while honoring termination requests."""
-        child = self.spawn(command, env)
-        while child.poll() is None:
-            if self.stopping:
-                raise InterruptedError(128 + (self.signal_number or signal.SIGTERM))
-            self._sleep(0.05)
-        return child.wait()
-
-
 def connect_wayland(env: Mapping[str, str]) -> socket.socket:
     """Return an owned connection before privilege drop without chmodding Wolf."""
     display = env.get("WAYLAND_DISPLAY")
@@ -834,8 +558,8 @@ def _write_session_log(log: TextIO, path: Path) -> None:
     sys.stderr.write(path.read_text(encoding="utf-8") + "\n")
 
 
-class Session(ProcessSupervisor):
-    """Own an authenticated app-user display session and all its child groups."""
+class LegacySession(ProcessSupervisor):
+    """Own the legacy stock-hotkey/Xwayland/Openbox session and child teardown."""
 
     def run(self, command: Sequence[str], env: Mapping[str, str]) -> int:
         """Run the frontend and clean up even when display setup fails.
@@ -866,10 +590,13 @@ class Session(ProcessSupervisor):
     ) -> int:
         self.install_signals()
         runtime = Path(env["GOW_CHILD_RUNTIME"])
-        bridge_env, app_env = nvidia_environments(env, runtime)
+        bridge_env, app_env = nvidia_environments(
+            env=env, runtime=runtime, role="legacy-x11"
+        )
         require_alsa_pulse()
         normalize_audio(app_env)
         resolution = _session_resolution(env)
+        mode = ProducerMode.from_environment(env)
         cookie = runtime / "Xauthority"
         cookie.touch(mode=0o600, exist_ok=False)
         cleanup.callback(cookie.unlink, missing_ok=True)
@@ -932,6 +659,13 @@ class Session(ProcessSupervisor):
                 check=True,
                 timeout=10,
             )
+            timing = supply_timing_default(home=HOME, producer_refresh=mode.refresh)
+            sys.stderr.write(
+                f"gow-full-x86: timing default {timing.disposition}, "
+                f"producer nominal {mode.refresh} Hz\n"
+            )
+            for problem in timing.problems:
+                sys.stderr.write(f"gow-full-x86: {problem}\n")
             bus = runtime / "bus"
             app_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bus)
             dbus = self.spawn(
@@ -955,19 +689,7 @@ class Session(ProcessSupervisor):
             hotkeys = self.spawn(
                 [sys.executable, str(HERE / "runtime.py"), "hotkeys"], app_env
             )
-            deadline = self._monotonic() + 5
-            while True:
-                self.check([bridge, dbus, openbox, hotkeys])
-                status = Path(f"/proc/{hotkeys.pid}/status").read_text(encoding="utf-8")
-                if any(
-                    line.startswith("SigCgt:")
-                    and int(line.split()[1], 16) & (1 << (signal.SIGHUP - 1))
-                    for line in status.splitlines()
-                ):
-                    break
-                if self._monotonic() >= deadline:
-                    fail("hotkeygen reload-handler readiness timed out")
-                self._sleep(0.05)
+            self._wait_for_hotkeys([bridge, dbus, openbox, hotkeys], hotkeys)
             # Keep the stock hotkey context command and its unchanged arguments.
             subprocess.run(  # noqa: S603
                 [_executable("hotkeygen"), "--default-context"],
@@ -983,6 +705,26 @@ class Session(ProcessSupervisor):
         finally:
             log.flush()
             # The cleanup stack emits the complete log after owned children stop.
+
+    def _wait_for_hotkeys(
+        self,
+        roles: Sequence[subprocess.Popen[bytes]],
+        hotkeys: subprocess.Popen[bytes],
+    ) -> None:
+        """Require the stock reload handler while all original roles remain alive."""
+        deadline = self._monotonic() + 5
+        while True:
+            self.check(roles)
+            status = Path(f"/proc/{hotkeys.pid}/status").read_text(encoding="utf-8")
+            if any(
+                line.startswith("SigCgt:")
+                and int(line.split()[1], 16) & (1 << (signal.SIGHUP - 1))
+                for line in status.splitlines()
+            ):
+                break
+            if self._monotonic() >= deadline:
+                fail("hotkeygen reload-handler readiness timed out")
+            self._sleep(0.05)
 
     def _wait_for_display(
         self, bridge: subprocess.Popen[bytes], app_env: Mapping[str, str]
@@ -1159,14 +901,14 @@ def initialize_library_cache() -> None:
     )
 
 
-def entrypoint(command: Sequence[str]) -> None:
+def entrypoint(command: Sequence[str], selection: ImageSelection) -> None:
     """Prepare root-owned startup and transfer the session to the app identity.
 
     Private transients are removed if preparation or exec fails. Successful exec
     transfers them to the disposable session container, not persistent userdata.
     """
     with ExitStack() as cleanup:
-        _entrypoint(command, dict(os.environ), cleanup)
+        _entrypoint(command, dict(os.environ), cleanup, selection)
 
 
 def _unlink_owned(path: Path, device: int, inode: int) -> None:
@@ -1192,26 +934,85 @@ def _remove_owned_directory(path: Path, device: int, inode: int) -> None:
         shutil.rmtree(path)
 
 
+def _supplementary_groups(gid: int, selection: ImageSelection) -> list[int]:
+    """Derive only the selected branch's actual exposed device groups."""
+    groups = {gid}
+    for pattern in (
+        "input/*",
+        "hidraw*",
+        "dri/*",
+        "nvidia*",
+        *(("uinput",) if selection.display_backend == "xwayland-openbox" else ()),
+    ):
+        for node in Path("/dev").glob(pattern):
+            info = node.stat()
+            if stat.S_ISCHR(info.st_mode) and (
+                info.st_gid != 0 or selection.display_backend == "xwayland-openbox"
+            ):
+                groups.add(info.st_gid)
+    return sorted(groups)
+
+
+def _native_mode(
+    env: dict[str, str],
+    runtime: Path,
+    cleanup: ExitStack,
+    *,
+    uid: int,
+    gid: int,
+) -> None:
+    """Publish producer-lifetime authority before starting any unprivileged actor."""
+    mode = ProducerMode.from_environment(env)
+    mode_file = Path("/run/gow-full-x86-producer.json")
+    with mode_file.open("x", encoding="utf-8") as stream:
+        created = os.fstat(stream.fileno())
+        cleanup.callback(_unlink_owned, mode_file, created.st_dev, created.st_ino)
+        json.dump(
+            {"width": mode.width, "height": mode.height, "refresh": mode.refresh},
+            stream,
+        )
+    mode_file.chmod(0o644)
+    receipts = runtime / "resolution-adapter"
+    receipts.mkdir(mode=0o700)
+    os.chown(receipts, uid, gid)
+    env.update(
+        GOW_SESSION_MODE_FILE=str(mode_file),
+        GOW_RESOLUTION_RECEIPT_DIR=str(receipts),
+    )
+
+
+def _prepare_x11_socket_directory() -> None:
+    """Keep the shared stock/project X11 socket directory root-controlled."""
+    x11 = Path("/tmp/.X11-unix")  # noqa: S108 - X11's standard private-container socket directory.
+    x11.mkdir(mode=0o1777, exist_ok=True)
+    real_directory(x11)
+    if x11.stat().st_uid != 0:
+        fail("X11 socket directory must belong to root")
+    x11.chmod(0o1777)
+
+
 def _entrypoint(
-    command: Sequence[str], env: dict[str, str], cleanup: ExitStack
+    command: Sequence[str],
+    env: dict[str, str],
+    cleanup: ExitStack,
+    selection: ImageSelection,
 ) -> None:
     uid, gid = identity(env)
     user = account(uid, gid)
     initialize_library_cache()
-    # Stock mode selection otherwise promotes Xwayland's synthetic 5K mode.
-    # This boot setting lives only in the container, never Wolf's saved home.
-    # This boot preference is disposable container state, never mounted userdata.
-    subprocess.run(  # noqa: S603
-        [
-            _executable("batocera-settings-set"),
-            "-f",
-            "/boot/batocera-boot.conf",
-            "es.resolution",
-            _session_resolution(env),
-        ],
-        check=True,
-        timeout=10,
-    )
+    if selection.display_backend == "xwayland-openbox":
+        # Only the old Xwayland synthetic mode list needs this container limit.
+        subprocess.run(  # noqa: S603
+            [
+                _executable("batocera-settings-set"),
+                "-f",
+                "/boot/batocera-boot.conf",
+                "es.resolution",
+                _session_resolution(env),
+            ],
+            check=True,
+            timeout=10,
+        )
     # The immutable staged launcher invokes only the maintained state initializer.
     subprocess.run([str(HERE / "init-state.sh")], env=env, check=True)  # noqa: S603
     # Wolf's shared socket runtime is never chmod/chowned. Application and bus
@@ -1233,10 +1034,19 @@ def _entrypoint(
         json.dump(
             {
                 "runtime": str(runtime),
-                "display": ":0",
-                "xauthority": str(runtime / "Xauthority"),
+                "display": ":0"
+                if selection.display_backend == "xwayland-openbox"
+                else "",
+                "xauthority": str(runtime / "Xauthority")
+                if selection.display_backend == "xwayland-openbox"
+                else "",
                 "puid": uid,
                 "pgid": gid,
+                **(
+                    {"display_backend": selection.display_backend}
+                    if selection.display_backend == "stock-labwc"
+                    else {}
+                ),
             },
             stream,
             sort_keys=True,
@@ -1246,22 +1056,15 @@ def _entrypoint(
     env.update(
         GOW_CHILD_RUNTIME=str(runtime), USER=user, LOGNAME=user, HOME="/userdata/system"
     )
-    groups = {gid}
-    for pattern in (
-        "input/*",
-        "hidraw*",
-        "dri/*",
-        "nvidia*",
-        "uinput",
-    ):
-        for node in Path("/dev").glob(pattern):
-            info = node.stat()
-            if stat.S_ISCHR(info.st_mode):
-                groups.add(info.st_gid)
+    groups = _supplementary_groups(gid, selection)
     stock_run = Path("/var/run")
     stock_run.mkdir(parents=True, exist_ok=True)
     real_directory(stock_run)
-    os.chown(stock_run, uid, gid)
+    if selection.display_backend == "stock-labwc":
+        # Confined stock services persist contexts here; evmapy has its own dir.
+        stock_run.chmod(0o1777)
+    else:
+        os.chown(stock_run, uid, gid)
     for path in (
         Path("/var/run/evmapy"),
         Path("/var/run/batocera-overlays"),
@@ -1275,15 +1078,26 @@ def _entrypoint(
             fail("unexpected transient symlink: " + str(path))
         path.touch(exist_ok=True)
         os.chown(path, uid, gid)
-    x11 = Path("/tmp/.X11-unix")  # noqa: S108  # X11's standard socket directory.
-    x11.mkdir(mode=0o1777, exist_ok=True)
-    real_directory(x11)
-    if x11.stat().st_uid != 0:
-        fail("X11 socket directory must belong to root")
-    x11.chmod(0o1777)
+    _prepare_x11_socket_directory()
     # Wolf's socket can be root-owned without write access for the app UID.
     # Pass a connected descriptor to Xwayland, never loosen the shared socket.
     with connect_wayland(env) as connection:
+        if selection.display_backend == "stock-labwc":
+            _native_mode(env, runtime, cleanup, uid=uid, gid=gid)
+            status = NativeSession(
+                process_factory=launch_process,
+                monotonic=time.monotonic,
+                sleep=time.sleep,
+            ).run(
+                command=command,
+                env=env,
+                selection=selection,
+                uid=uid,
+                gid=gid,
+                groups=sorted(groups),
+                parent=connection,
+            )
+            raise SystemExit(status)
         connection.set_inheritable(True)
         env["WAYLAND_SOCKET"] = str(connection.fileno())
         # Exec the configured privilege-drop tool, preserving argv without a shell.
@@ -1315,9 +1129,38 @@ class StockInputDevice(Protocol):
         ...
 
 
+class StockEventDevice(Protocol):
+    """Open stock input descriptor whose registration belongs to this daemon."""
+
+    def fileno(self) -> int:
+        """Return the stock-owned open event descriptor."""
+        ...
+
+    def capabilities(self) -> object:
+        """Require the kernel device to remain responsive."""
+        ...
+
+    def close(self) -> None:
+        """Close only this stock-owned event descriptor."""
+        ...
+
+
+class StockInputPoll(Protocol):
+    """Stock poll registration boundary used when a node generation changes."""
+
+    def unregister(self, device: StockEventDevice) -> None:
+        """Remove exactly the superseded device's readiness registration."""
+        ...
+
+
 @runtime_checkable
 class StockDaemon(Protocol):
     """Stock hotkey daemon lifecycle exposed by the approved loader boundary."""
+
+    input_devices: dict[str, StockEventDevice]
+    input_devices_by_fd: dict[int, StockEventDevice]
+    mappings_by_fd: dict[int, dict[int, str]]
+    poll: StockInputPoll
 
     def run(self) -> None:
         """Process stock mappings and contexts until shutdown."""
@@ -1335,15 +1178,72 @@ class StockDaemonFactory(Protocol):
 
 @runtime_checkable
 class StockActionHandler(Protocol):
-    """Unbound stock callback, retained unchanged except missing-node refusal."""
+    """Unbound stock callback, preserving its mappings and context behavior."""
 
-    def __call__(self, daemon: object, action: str, device: StockInputDevice) -> object:
+    def __call__(
+        self, daemon: StockDaemon, action: str, device: StockInputDevice
+    ) -> object:
         """Process one native device action."""
         ...
 
 
+def _stock_add_is_current(daemon: StockDaemon, device: StockInputDevice) -> bool:
+    """Keep one registration per live node generation before stock handles add."""
+    existing = daemon.input_devices.get(device.device_node)
+    if existing is None:
+        return False
+    descriptor = existing.fileno()
+    if (
+        daemon.input_devices_by_fd[descriptor] is not existing
+        or descriptor not in daemon.mappings_by_fd
+    ):
+        fail("stock input registration is inconsistent")
+    opened = os.fstat(descriptor)
+    current = Path(device.device_node).stat()
+    if not stat.S_ISCHR(opened.st_mode) or not stat.S_ISCHR(current.st_mode):
+        fail("stock input registration is not an event device")
+    identity = opened.st_dev, opened.st_ino, opened.st_rdev
+    if identity == (current.st_dev, current.st_ino, current.st_rdev):
+        try:
+            existing.capabilities()
+        except OSError as error:
+            if error.errno != errno.ENODEV:
+                raise
+        else:
+            current = Path(device.device_node).stat()
+            if identity == (current.st_dev, current.st_ino, current.st_rdev):
+                return True
+    daemon.poll.unregister(existing)
+    del daemon.input_devices_by_fd[descriptor]
+    del daemon.mappings_by_fd[descriptor]
+    del daemon.input_devices[device.device_node]
+    existing.close()
+    return False
+
+
+def _stock_input_action(
+    handler: StockActionHandler,
+    daemon: StockDaemon,
+    action: str,
+    device: StockInputDevice,
+) -> object:
+    """Admit one generation before delegating unchanged stock input behavior."""
+    try:
+        if action == "add" and _stock_add_is_current(daemon, device):
+            return None
+        return handler(daemon, action, device)
+    except FileNotFoundError as error:
+        if action != "add" or error.filename != device.device_node:
+            raise
+        sys.stdout.write(
+            "gow-full-x86: ignoring unmounted input node " + device.device_node + "\n"
+        )
+        sys.stdout.flush()
+        return None
+
+
 def run_hotkeys() -> None:
-    """Load stock hotkeygen and ignore only absent forwarded input-node opens."""
+    """Load stock legacy hotkeys with generation-safe input-node admission."""
     executable = shutil.which("hotkeygen")
     if executable is None:
         fail("missing stock hotkeygen executable")
@@ -1356,19 +1256,10 @@ def run_hotkeys() -> None:
     if not isinstance(handler, StockActionHandler):
         fail("stock hotkeygen has no device action callback")
 
-    def handle_actions(daemon: object, action: str, device: StockInputDevice) -> object:
-        try:
-            return handler(daemon, action, device)
-        except FileNotFoundError as error:
-            if action != "add" or error.filename != device.device_node:
-                raise
-            sys.stdout.write(
-                "gow-full-x86: ignoring unmounted input node "
-                + device.device_node
-                + "\n"
-            )
-            sys.stdout.flush()
-            return None
+    def handle_actions(
+        daemon: StockDaemon, action: str, device: StockInputDevice
+    ) -> object:
+        return _stock_input_action(handler, daemon, action, device)
 
     def namespace(values: dict[str, object]) -> None:
         values["_Daemon__handle_actions"] = handle_actions
@@ -1384,7 +1275,7 @@ def run_hotkeys() -> None:
     daemon.run()
 
 
-def _check_runtime(env: Mapping[str, str]) -> None:
+def _check_runtime(env: Mapping[str, str], selection: ImageSelection) -> None:
     """Check stock executables, the configured bridge and staged seed support."""
     for binary in (
         "python3",
@@ -1392,15 +1283,21 @@ def _check_runtime(env: Mapping[str, str]) -> None:
         "tar",
         "dbus-daemon",
         "dbus-uuidgen",
-        "xset",
-        "openbox",
+        *(
+            ("xset", "openbox")
+            if selection.display_backend == "xwayland-openbox"
+            else ("labwc", "Xwayland", "wlr-randr", "batocera-launch", "dbus-send")
+        ),
         "hotkeygen",
         "emulationstation",
         "batocera-settings-get",
     ):
         _executable(binary)
-    for name in ("GOW_XWAYLAND", "GOW_XAUTH", "GOW_SETPRIV"):
-        if not os.access(env[name], os.X_OK):
+    names: tuple[str, ...] = ("GOW_SETPRIV",)
+    if selection.display_backend == "xwayland-openbox":
+        names += ("GOW_XWAYLAND", "GOW_XAUTH")
+    for name in names:
+        if not os.access(env.get(name, ""), os.X_OK):
             fail("missing bridge executable: " + name)
     require_alsa_pulse()
     if not (HERE / "stock-share.tar").is_file():
@@ -1413,46 +1310,133 @@ def _check_runtime(env: Mapping[str, str]) -> None:
     )
 
 
+def _require_legacy_display(selection: ImageSelection) -> None:
+    """Refuse an unimplemented display path rather than launch the wrong stack."""
+    if selection.display_backend != "xwayland-openbox":
+        fail("Configured stock LabWC cannot use the Xwayland/Openbox session path")
+
+
+def _native_client(
+    command: Sequence[str],
+    env: Mapping[str, str],
+    selection: ImageSelection,
+) -> int:
+    """Require the independent inner connection and supported producer mode."""
+    if selection.display_backend != "stock-labwc":
+        fail("Native client requires stock LabWC")
+    if not env.get("WAYLAND_DISPLAY") or "WAYLAND_SOCKET" in env:
+        fail("Native client requires LabWC's independent inner connection")
+    mode_file = env.get("GOW_SESSION_MODE_FILE")
+    if not mode_file:
+        fail("Native client requires the immutable producer mode receipt")
+    mode = load_producer_mode(Path(mode_file))
+    synchronized = ResolutionAdapter(mode=mode, environment=env).synchronize_startup()
+    if synchronized.returncode:
+        fail(f"Native output synchronization failed: {synchronized.stderr.strip()}")
+    timing = supply_timing_default(home=HOME, producer_refresh=mode.refresh)
+    sys.stderr.write(
+        f"gow-full-x86: timing default {timing.disposition}, "
+        f"producer nominal {mode.refresh} Hz\n"
+    )
+    for problem in timing.problems:
+        sys.stderr.write(f"gow-full-x86: {problem}\n")
+    # Stock LabWC -S closes stdin; application descendants need a deliberate EOF stream.
+    client = ProcessSupervisor(
+        partial(launch_process, stdin=subprocess.DEVNULL), time.monotonic, time.sleep
+    )
+    client.install_signals()
+    try:
+        return client.run_child(command, env)
+    finally:
+        client.close()
+
+
+def _frontend(env: Mapping[str, str], selection: ImageSelection) -> int:
+    """Let the selected stock display branch own its required frontend lifecycle."""
+    if selection.display_backend == "stock-labwc":
+        return NativeFrontend(launch_process, time.monotonic, time.sleep).run(env)
+    return Frontend(launch_process, time.monotonic, time.sleep).run(env)
+
+
+def _dispatch(
+    action: str,
+    command: Sequence[str],
+    selection: ImageSelection,
+) -> int:
+    """Pass one validated immutable selection to each explicit runtime consumer."""
+    if action == "session":
+        _require_legacy_display(selection)
+        return LegacySession(launch_process, time.monotonic, time.sleep).run(
+            command,
+            dict(os.environ),
+        )
+    if action == "native-client":
+        return _native_client(command, os.environ, selection)
+    if action == "frontend":
+        return _frontend(os.environ, selection)
+    if action == "entrypoint":
+        _check_runtime(os.environ, selection)
+        entrypoint(command, selection)
+    elif action == "init-state":
+        StateInitializer(*identity(os.environ), selection=selection).run()
+    elif action == "hotkeys":
+        run_hotkeys()
+    else:
+        _check_runtime(os.environ, selection)
+    return 0
+
+
+class RuntimeArguments(argparse.Namespace):
+    """Typed action and remaining application command arguments."""
+
+    # argparse populates required action and remainder before returning.
+    action: str  # pyright: ignore[reportUninitializedInstanceVariable]
+    command: list[str]  # pyright: ignore[reportUninitializedInstanceVariable]
+
+
 def main() -> int:
     """Assemble runtime dependencies and translate startup failures to status."""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
-        choices=("entrypoint", "init-state", "session", "frontend", "hotkeys", "check"),
+        choices=(
+            "entrypoint",
+            "init-state",
+            "session",
+            "frontend",
+            "native-client",
+            "hotkeys",
+            "check",
+        ),
     )
     parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=RuntimeArguments())
     command: list[str] = args.command or [str(HERE / "frontend.sh")]
     try:
-        if args.action == "entrypoint":
-            entrypoint(command)
-        elif args.action == "init-state":
-            StateInitializer(*identity(os.environ)).run()
-        elif args.action == "session":
-            return Session(launch_process, time.monotonic, time.sleep).run(
-                command, dict(os.environ)
-            )
-        elif args.action == "frontend":
-            return Frontend(launch_process, time.monotonic, time.sleep).run(
-                dict(os.environ)
-            )
-        elif args.action == "hotkeys":
-            run_hotkeys()
-        else:
-            _check_runtime(os.environ)
+        selection = ImageSelection.load(HERE / "image-selection.json")
+        stock_version = (
+            Path("/usr/share/batocera/batocera.version")
+            .read_text(encoding="utf-8")
+            .split()[0]
+        )
+        if (
+            stock_version != selection.release
+            or sys.version_info[:2] != selection.python_minor
+        ):
+            fail("Packaged selection disagrees with stock release/interpreter")
+        return _dispatch(args.action, command, selection)
     except InterruptedError as error:
         return error.args[0] if error.args and isinstance(error.args[0], int) else 143
     except (
         RuntimeError,
         OSError,
         ValueError,
+        TypeError,
         subprocess.SubprocessError,
         ExceptionGroup,
     ) as error:
         sys.stderr.write("gow-full-x86: " + str(error) + "\n")
         return 1
-    else:
-        return 0
 
 
 if __name__ == "__main__":

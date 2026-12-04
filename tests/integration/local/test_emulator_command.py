@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from batocera_gow.runtime.emulator_probe import EmulatorProbe
-from batocera_gow.runtime.transport_probe import ProbeError
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
+from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
+from batocera_gow.runtime.media_catalog import emulator_case, emulator_cases
+from batocera_gow.runtime.selection import ImageSelection
 
 
 @pytest.mark.parametrize(
@@ -51,3 +53,47 @@ def test_stock_libretro_command_is_admitted_without_pinning(tmp_path: Path) -> N
     assert probe.emulator_identity is None
     assert probe.emulator_fd is None
     assert probe.result["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("selected", "generator", "wine", "preloader"),
+    [
+        (
+            ImageSelection("43.1", "generic", "xwayland-openbox"),
+            (
+                "/usr/lib/python3.12/site-packages/configgen/generators/xenia/"
+                "xeniaGenerator.py"
+            ),
+            "/usr/wine/wine-proton/bin/wine64",
+            "/usr/wine/wine-proton/bin/wine64-preloader",
+        ),
+        (
+            ImageSelection("44", "v3", "stock-labwc"),
+            "/usr/lib/python3.14/site-packages/batocera_launch/emulators/xenia.py",
+            "/usr/wine/wine-proton/bin/wine",
+            "/usr/wine/wine-proton/lib/wine/x86_64-unix/wine64-preloader",
+        ),
+    ],
+)
+def test_selected_canary_case_preserves_release_specific_wine_route(
+    selected: ImageSelection, generator: str, wine: str, preloader: str
+) -> None:
+    """Both required Canary cases retain their own stock generator and Wine route."""
+    case = emulator_case("xbox360-xenia-canary")
+    assert (case.system, case.backend, case.core) == (
+        "xbox360",
+        "xenia-canary",
+        "xenia-canary",
+    )
+    assert case in emulator_cases(selected)
+    assert case.executable == "/usr/xenia-canary/xenia_canary.exe"
+    inventory = case.inventory_paths(selected)
+    assert generator in inventory
+    assert wine in inventory
+    assert preloader in inventory
+    other_wine = (
+        "/usr/wine/wine-proton/bin/wine"
+        if selected.display_backend == "xwayland-openbox"
+        else "/usr/wine/wine-proton/bin/wine64"
+    )
+    assert other_wine not in inventory

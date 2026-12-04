@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from batocera_gow.host.native_matrix import RECEIVER_CASES
 from batocera_gow.host.native_preparation import NativeSession, open_native_session
 from batocera_gow.host.settings import HostSettings
 
@@ -18,6 +19,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--native-authorized-root", default=None)
     group.addoption("--native-project-root", type=Path, default=None)
     group.addoption("--native-env-file", type=Path, default=None)
+    group.addoption(
+        "--native-receiver-case",
+        choices=RECEIVER_CASES,
+        default=None,
+        help="Run only this receiver case instead of the complete receiver selection",
+    )
 
 
 @pytest.fixture(scope="session")

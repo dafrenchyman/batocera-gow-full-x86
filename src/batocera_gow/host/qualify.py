@@ -7,18 +7,20 @@ import sys
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import NoReturn
 
 from batocera_gow.host.common import docker_command
+from batocera_gow.host.native_artifacts import Artifacts
 from batocera_gow.host.native_freshness import BuildSnapshot, DockerImages
-from batocera_gow.host.native_integration import Artifacts
 from batocera_gow.host.native_preparation import (
     open_native_session,
     require_authorization,
 )
-from batocera_gow.host.native_remote import NativeError
+from batocera_gow.host.native_remote import NativeError, record
+from batocera_gow.host.output_retention import evidence_directory
 from batocera_gow.host.qualification import Qualification, preservation_evidence
 from batocera_gow.host.qualification_checks import (
     LocalChecks,
@@ -27,6 +29,25 @@ from batocera_gow.host.qualification_checks import (
 )
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.host.ssh_config import SettingsError
+from batocera_gow.runtime.selection import ImageSelection
+
+
+@dataclass
+class Arguments(argparse.Namespace):
+    """Typed invocation inputs, including the effect-free review-resumption mode."""
+
+    project_root: Path
+    env_file: Path | None = None
+    build_manifest: Path | None = None
+    stock_manifest: Path | None = None
+    runtime_root: Path | None = None
+    output: Path | None = None
+    image: str | None = None
+    authorize_native: bool = False
+    native_authorized_target: str | None = None
+    native_authorized_root: str | None = None
+    resume_review: Path | None = None
+    reviewed_native: list[Path] | None = None
 
 
 def _interrupt(_number: int, _frame: FrameType | None) -> NoReturn:
@@ -48,10 +69,10 @@ def _signals() -> Iterator[None]:
             signal.signal(number, handler)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Resolve settings once, refuse missing consent, then run the complete scope."""
+def parse_arguments(argv: Sequence[str] | None = None) -> Arguments:
+    """Parse ordinary execution or paired local review-resumption arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, default=Path.cwd())
+    parser.add_argument("--project-root", type=Path)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--build-manifest", type=Path)
     parser.add_argument("--stock-manifest", type=Path)
@@ -61,7 +82,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--authorize-native", action="store_true")
     parser.add_argument("--native-authorized-target")
     parser.add_argument("--native-authorized-root")
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--resume-review",
+        type=Path,
+        help="Original qualification-report.json; local-only resumption",
+    )
+    parser.add_argument(
+        "--reviewed-native",
+        type=Path,
+        action="append",
+        help="Accepted native review report.json; repeat for each reviewed case",
+    )
+    args = Arguments(project_root=Path.cwd())
+    _ = parser.parse_args(args=argv, namespace=args)
+    if (args.resume_review is None) != (args.reviewed_native is None):
+        parser.error("--resume-review and --reviewed-native are required together")
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Resolve settings once, then execute or locally resume the explicit scope."""
+    args = parse_arguments(argv)
     artifacts: Artifacts | None = None
     snapshot: BuildSnapshot | None = None
     try:
@@ -78,6 +119,48 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if value is not None
             },
         )
+        root = args.project_root.resolve()
+        build = Path(
+            settings.get("BATOCERA_GOW_BUILD_MANIFEST")
+            or root / "output/gow-full-x86/build-manifest.json"
+        )
+        evidence = evidence_directory(root, build)
+        stock = Path(
+            settings.get("BATOCERA_GOW_STOCK_MANIFEST")
+            or evidence / "stock-manifest.json"
+        )
+        runtime = Path(
+            settings.get("BATOCERA_GOW_RUNTIME_ROOT") or evidence / "runtime"
+        )
+        artifacts = Artifacts(
+            Path(settings.get("BATOCERA_GOW_OUTPUT") or root / "output/qualification"),
+            uuid.uuid4().hex,
+        )
+        docker = docker_command(settings.values)
+        snapshot = BuildSnapshot.verify(root, build, runtime, DockerImages(docker))
+        if args.image is not None and args.image != snapshot.image:
+            message = "Selected image conflicts with verified immutable build"
+            raise NativeError(message)  # noqa: TRY301 - command-level refusal report.
+        if args.resume_review is not None and args.reviewed_native is not None:
+            build_record = record(json.loads(build.read_bytes()))
+            report = Qualification.resume_review(
+                snapshot=snapshot,
+                report_path=args.resume_review,
+                reviewed_paths=args.reviewed_native,
+                stock_manifest=stock,
+                preservation=preservation_evidence(snapshot, build, stock),
+                build_id=snapshot.build_id,
+                selection=ImageSelection.from_record(build_record),
+                artifacts=artifacts,
+            )
+            sys.stdout.write(
+                "Local review qualification "
+                + str(report["status"])
+                + "; private run "
+                + artifacts.path.name
+                + "\n"
+            )
+            return int(report["full_qualification"] is not True)
         ssh = settings.ssh()
         require_authorization(
             enabled=args.authorize_native,
@@ -89,28 +172,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers=None,
             worker_environment=settings.values,
         )
-        root = args.project_root.resolve()
-        build = Path(
-            settings.get("BATOCERA_GOW_BUILD_MANIFEST")
-            or root / "output/gow-full-x86/build-manifest.json"
-        )
-        stock = Path(
-            settings.get("BATOCERA_GOW_STOCK_MANIFEST")
-            or root / "output/gow-full-x86/stock-manifest.json"
-        )
-        runtime = Path(
-            settings.get("BATOCERA_GOW_RUNTIME_ROOT")
-            or root / "output/gow-full-x86/runtime"
-        )
-        artifacts = Artifacts(
-            Path(settings.get("BATOCERA_GOW_OUTPUT") or root / "output/qualification"),
-            uuid.uuid4().hex,
-        )
-        docker = docker_command(settings.values)
-        snapshot = BuildSnapshot.verify(root, build, runtime, DockerImages(docker))
-        if args.image is not None and args.image != snapshot.image:
-            message = "Selected image conflicts with verified immutable build"
-            raise NativeError(message)  # noqa: TRY301 - command-level refusal report.
         # Derive only evidence/artifact selections, never reread configuration.
         native_settings = HostSettings(
             {
@@ -156,17 +217,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "qualification-report.json",
                 json.dumps(
                     {
-                        "schema": 1,
+                        "schema": 2,
                         "status": "failed",
                         "full_qualification": False,
                         "image": snapshot.image if snapshot is not None else None,
-                        "declared_inputs": snapshot.inputs
-                        if snapshot is not None
-                        else None,
-                        "runtime_inputs": snapshot.runtime_inputs
-                        if snapshot is not None
-                        else None,
-                        "drift": "not-checked",
+                        "build_id": snapshot.build_id if snapshot is not None else None,
                         "cleanup_complete": True,
                         "phases": {
                             "preservation": {"status": "failed"},

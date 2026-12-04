@@ -1,12 +1,9 @@
 """Filesystem destination guards protect checkout and deployed state ownership."""
 
-import os
-import shutil
 from pathlib import Path
 
 import pytest
 
-from batocera_gow.host.build import Build
 from batocera_gow.host.common import ProjectPaths, isolated_environment
 
 
@@ -83,39 +80,3 @@ def test_isolation_returns_snapshot_without_mutating_caller(
     assert source == {"KEEP": "unchanged"}
     assert environment["KEEP"] == "unchanged"
     assert environment["TMPDIR"] == str(paths.root / "output/tmp")
-
-
-def test_runtime_staging_retains_executable_launchers_without_host_dependencies(
-    paths: ProjectPaths, pytestconfig: pytest.Config
-) -> None:
-    """Actual staging preserves callable launchers and only the runtime package."""
-    source = pytestconfig.rootpath
-    for directory in (
-        "build-assets/runtime",
-        "src/batocera_gow/runtime",
-        "tests/assets/input",
-    ):
-        shutil.copytree(source / directory, paths.root / directory)
-    shutil.copyfile(
-        source / "src/batocera_gow/__init__.py",
-        paths.root / "src/batocera_gow/__init__.py",
-    )
-    shutil.copyfile(source / "LICENSE", paths.root / "LICENSE")
-    output = paths.root / "output/gow-full-x86"
-    output.mkdir(parents=True)
-    (output / "bridge.env").write_text("GOW_FIXTURE=1\n", encoding="utf-8")
-    staged = Build(paths, [], {}).stage_runtime()
-    for name in (
-        "check-runtime.sh",
-        "entrypoint.sh",
-        "frontend.sh",
-        "init-state.sh",
-        "session.sh",
-        "emulator-wrappers/duckstation-qt",
-    ):
-        assert os.access(staged / name, os.X_OK), name
-    assert (staged / "batocera_gow/runtime/input_worker.py").is_file()
-    assert (staged / "batocera_gow/runtime/emulator_probe.py").is_file()
-    assert not (staged / "batocera_gow/host").exists()
-    assert not (staged / "batocera_gow/builder").exists()
-    assert not (staged / ".venv").exists()

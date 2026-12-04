@@ -22,10 +22,10 @@ The general archive reader rejected the retained 15.6 GB stock-root tar because 
 - experiments/gow-full-x86/runtime/transport_probe.py imports evdev inside Probe.setup for real input-device creation and observation.
 - experiments/gow-full-x86/runtime/runtime.py uses runpy.run_path on stock hotkeygen in run_hotkeys. Its top-level imports do not describe all Python dependencies executed by the session.
 - The core adapter/input modules directly import standard-library and project-local modules. Native X11/XTEST/libc access through ctypes is also a system-library dependency, although ctypes itself is standard library. Do not describe this as a dependency-free runtime.
-- output/gow-full-x86/stock-manifest.json lists /usr/bin/python3.12, /usr/lib/python3.12/site-packages and the following installed distribution metadata: pillow-11.0.0, evdev-1.7.1, pyudev-0.24.3, PyYAML-6.0.2, requests-2.32.3 and typing_extensions-4.15.0. It also lists configgen and evmapy. These are observed stock inventory paths, not merely optional package definitions.
-- Querying all retained stock paths for dependency_injector or dependency-injector returned no entries. It is not present under those names in this retained inventory; this is not a universal claim about every Batocera release.
-- output/gow-full-x86/assembly/assembly-manifest.json identifies release 43.1 and upstream revision 155c2d8d304cbb53db52e9479dcf683392821d5c.
-- Static inspection of usr/lib/python3.12/_sysconfigdata__linux_x86_64-linux-gnu.py in output/gow-full-x86/assembly/stock-root.tar yielded VERSION=3.12, LDVERSION=3.12, SOABI=cpython-312-x86_64-linux-gnu, SIZEOF_VOID_P=8 and HOST_GNU_TYPE=x86_64-buildroot-linux-gnu. This member did not establish the Python patch version. The stock inventory also contains /lib/libc.so.6; its path alone does not establish the glibc version.
+- Static stock inventory showed `/usr/bin/python3.12`, `/usr/lib/python3.12/site-packages`, Pillow 11.0.0, evdev 1.7.1, pyudev 0.24.3, PyYAML 6.0.2, requests 2.32.3, typing_extensions 4.15.0, configgen and evmapy. These were installed-file observations, not merely optional source definitions.
+- Querying the stock inventory for `dependency_injector` and `dependency-injector` found no entries. This applies to the selected inventory, not every Batocera release.
+- The selected input was Batocera 43.1 at upstream revision `155c2d8d304cbb53db52e9479dcf683392821d5c`, also identified by the [pinned source tag](https://api.github.com/repos/batocera-linux/batocera.linux/git/ref/tags/batocera-43.1).
+- Static parsing of stock `usr/lib/python3.12/_sysconfigdata__linux_x86_64-linux-gnu.py` yielded VERSION=3.12, LDVERSION=3.12, SOABI=cpython-312-x86_64-linux-gnu, SIZEOF_VOID_P=8 and HOST_GNU_TYPE=x86_64-buildroot-linux-gnu. This did not establish the patch version. Stock `/lib/libc.so.6` presence did not establish glibc's version.
 
 ### Official Batocera Python and package declarations
 
@@ -35,7 +35,7 @@ Stock components explicitly use third-party Python libraries. [Configgen's proje
 
 The pinned Python recipe configures --without-ensurepip. Do not assume a stock pip development environment; private build-time staging avoids needing one in the runtime.
 
-The retained output/gow-full-x86/builder-manifest.json reports Debian Python 3.13.5 packages. The existing builder therefore does not already match the stock Python minor. The interpreter plan must account for project-owned builder execution as well as host development, without replacing an unrelated OS system interpreter or treating a builder import as runtime compatibility proof.
+Builder package metadata showed Debian Python 3.13.5, not the stock minor version. Project-owned builder execution therefore needed a separately aligned interpreter, without replacing the OS interpreter or treating builder imports as stock compatibility proof.
 
 ### dependency-injector distribution
 
@@ -80,7 +80,7 @@ Do not infer all executed imports from module-level import statements. Do not eq
 
 ## Reusable artifacts
 
-Current runtime/probe files, stock-manifest.json, assembly/assembly-manifest.json and the stock-root tar above provide concrete import/inventory/ABI evidence. Upstream versioned package metadata provides candidate artifact identities. No test scaffold or generated image was created.
+The runtime/probe code and static inventory/ABI findings above identify the dependencies and environment limits without requiring generated manifests or archives. Versioned upstream metadata supplies the candidate distribution and ABI contract. No test scaffold or generated image was created.
 
 ## Decision impact
 

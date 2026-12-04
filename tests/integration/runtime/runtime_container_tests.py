@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from batocera_gow.runtime import runtime
+from batocera_gow.runtime.selection import ImageSelection
 
 pytestmark = pytest.mark.runtime
 SOURCE = Path("/project")
@@ -229,7 +230,11 @@ class TestState:
 
     def initializer(self) -> runtime.StateInitializer:
         """Create the initializer for the fixture's selected app identity."""
-        return runtime.StateInitializer(self.uid, self.gid)
+        return runtime.StateInitializer(
+            self.uid,
+            self.gid,
+            selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+        )
 
     def unchanged_external(self) -> None:
         """Verify external library and Wolf-owned udev state remain untouched."""
@@ -875,7 +880,11 @@ exec /usr/bin/cp "$@"
         """Marker identity change refused without reseeding."""
         self.initializer().run()
         with pytest.raises(RuntimeError):
-            runtime.StateInitializer(self.uid + 1, self.gid).run()
+            runtime.StateInitializer(
+                self.uid + 1,
+                self.gid,
+                selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
+            ).run()
         self.unchanged_external()
 
     def test_seed_symlink_escape_is_refused_before_stock_population(self) -> None:

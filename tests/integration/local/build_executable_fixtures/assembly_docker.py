@@ -9,6 +9,8 @@ from batocera_gow.builder.assemble import clean_failed_assembly
 def main() -> None:
     """Resolve the Docker work mount without altering unrelated products."""
     args = sys.argv[1:]
+    if args == ["container", "ls", "--all", "--quiet", "--no-trunc"]:
+        return
     mount = next(
         arg
         for arg in args

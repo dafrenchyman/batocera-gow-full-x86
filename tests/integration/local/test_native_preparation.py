@@ -1,4 +1,4 @@
-"""Exercise native freshness before any transport effects using local fixtures."""
+"""Exercise selected native image validation before any transport effects."""
 
 import json
 import os
@@ -13,27 +13,30 @@ from batocera_gow.host.native_freshness import BuildSnapshot
 from batocera_gow.host.native_preparation import open_native_session
 from batocera_gow.host.native_remote import NativeError
 from batocera_gow.host.settings import HostSettings
-from batocera_gow.provenance import INPUT_FILES, declared_inputs, tree_source
+from batocera_gow.provenance import INPUT_FILES
 from tests.integration.local.build_executable_fixtures import FIXTURES
 
 
 class LocalImage:
     """Observe immutable local image checks without contacting a Docker daemon."""
 
-    def __init__(self, image: str, *, inputs: str = "", source: str = "b" * 40) -> None:
+    def __init__(
+        self, image: str, *, build_id: str = "f" * 32, source: str = "worktree"
+    ) -> None:
         """Retain the supplied actual image identity and all inspection requests."""
         self.image: str = image
         self.calls: list[str] = []
         self.labels: dict[str, object] = {
             "org.opencontainers.image.revision": source,
             "org.opencontainers.image.version": "43.1",
+            "io.gow.full-x86.cpu-variant": "generic",
+            "io.gow.full-x86.display-backend": "xwayland-openbox",
             "io.gow.full-x86.experimental": "true",
             "io.gow.full-x86.input.sha256": "c" * 64,
-            "io.gow.full-x86.source.kind": (
-                "worktree" if source.startswith("worktree-sha256:") else "git"
-            ),
-            "io.gow.full-x86.source.sha256": inputs,
-            "io.gow.full-x86.declared-inputs.sha256": inputs,
+            "io.gow.full-x86.source.kind": "worktree"
+            if source == "worktree"
+            else "git",
+            "io.gow.full-x86.build-id": build_id,
         }
 
     def inspect(self, image: str) -> dict[str, object]:
@@ -69,14 +72,21 @@ def built_checkout(tmp_path: Path) -> tuple[Path, Path, Path]:
     manifest.write_text(
         json.dumps(
             {
+                "schema": 2,
+                "build_id": "f" * 32,
+                "source_kind": "worktree",
                 "status": "success",
                 "inventory_verified": True,
                 "release": "43.1",
+                "cpu_variant": "generic",
+                "display_backend": "xwayland-openbox",
+                "local_image": (
+                    "batocera-gow-full-experiment:batocera-v43.1-generic-build-"
+                    + "f" * 32
+                ),
                 "image_id": "sha256:" + "a" * 64,
-                "adapter_revision": "b" * 40,
+                "adapter_revision": "worktree",
                 "input_sha256": "c" * 64,
-                "declared_inputs": declared_inputs(root),
-                "runtime_inputs": tree_source(stage),
             }
         ),
         encoding="utf-8",
@@ -84,37 +94,21 @@ def built_checkout(tmp_path: Path) -> tuple[Path, Path, Path]:
     return root, manifest, stage
 
 
-def test_matching_committed_and_dirty_inputs_accept_exact_local_image(
+@pytest.mark.parametrize("source", ["b" * 40, "worktree"])
+def test_selected_image_accepts_descriptive_source(
     built_checkout: tuple[Path, Path, Path],
+    source: str,
 ) -> None:
-    """Both source modes compare the same full canonical current-input record."""
+    """Source describes the selected build rather than the current checkout."""
     root, manifest, stage = built_checkout
-    inputs = declared_inputs(root)["sha256"]
-    for source in ("b" * 40, "worktree-sha256:" + inputs):
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-        document["adapter_revision"] = source
-        manifest.write_text(json.dumps(document), encoding="utf-8")
-        local = LocalImage("sha256:" + "a" * 64, inputs=inputs, source=source)
-        snapshot = BuildSnapshot.verify(root, manifest, stage, local)
-        assert snapshot.image == "sha256:" + "a" * 64
-        assert local.calls == [snapshot.image]
-
-
-def _damage_manifest(manifest: Path, damage: str) -> None:
-    """Exercise missing, malformed and incomplete success evidence separately."""
-    if damage == "missing":
-        manifest.unlink()
-    elif damage == "invalid":
-        manifest.write_text("not JSON", encoding="utf-8")
-    else:
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-        if damage == "worktree":
-            document["adapter_revision"] = "worktree-sha256:" + "e" * 64
-        elif damage == "unverified":
-            document["inventory_verified"] = False
-        else:
-            del document["declared_inputs"]["entries"]
-        manifest.write_text(json.dumps(document), encoding="utf-8")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["adapter_revision"] = source
+    document["source_kind"] = "worktree" if source == "worktree" else "git"
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    local = LocalImage("sha256:" + "a" * 64, source=source)
+    snapshot = BuildSnapshot.verify(root, manifest, stage, local)
+    assert snapshot == BuildSnapshot(root, stage, "sha256:" + "a" * 64, "f" * 32)
+    assert local.calls == [snapshot.image]
 
 
 @pytest.mark.parametrize(
@@ -122,67 +116,79 @@ def _damage_manifest(manifest: Path, damage: str) -> None:
     [
         "missing",
         "invalid",
+        "schema",
         "unverified",
-        "worktree",
-        "incomplete",
-        "module",
-        "added",
-        "deleted",
-        "mode",
-        "asset",
-        "dependency",
-        "stage",
+        "build_id",
+        "source",
+        "local_image",
+        "image_id",
     ],
 )
-def test_stale_build_refuses_before_local_image_or_transport(
+def test_malformed_selection_refuses_before_local_image_or_transport(
     built_checkout: tuple[Path, Path, Path],
     damage: str,
 ) -> None:
-    """No native preparation can repair, relabel or fall back from stale inputs."""
+    """Invalid selected build records cannot authorize remote activity."""
     root, manifest, stage = built_checkout
-    if damage in ("missing", "invalid", "unverified", "incomplete", "worktree"):
-        _damage_manifest(manifest, damage)
-    elif damage == "module":
-        (root / "src/batocera_gow/runtime/example.py").write_bytes(b"changed")
-    elif damage == "added":
-        (root / "src/added.py").write_bytes(b"added")
-    elif damage == "deleted":
-        (root / "src/batocera_gow/runtime/example.py").unlink()
-    elif damage == "mode":
-        (root / "src/batocera_gow/runtime/example.py").chmod(0o700)
-    elif damage == "asset":
-        (root / "build-assets/runtime/new.conf").write_bytes(b"new")
-    elif damage == "dependency":
-        (root / "uv.lock").write_bytes(b"changed")
+    if damage == "missing":
+        manifest.unlink()
+    elif damage == "invalid":
+        manifest.write_text("not JSON", encoding="utf-8")
     else:
-        (stage / "batocera_gow/runtime/example.py").write_bytes(b"swapped")
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        key, value = {
+            "schema": ("schema", 1),
+            "unverified": ("inventory_verified", False),
+            "build_id": ("build_id", "invalid"),
+            "source": ("adapter_revision", "invalid"),
+            "local_image": ("local_image", "unselected:latest"),
+            "image_id": ("image_id", "unselected:latest"),
+        }[damage]
+        document[key] = value
+        manifest.write_text(json.dumps(document), encoding="utf-8")
     local = LocalImage("sha256:" + "a" * 64)
     with pytest.raises(NativeError, match=r"explicit.*build|build.*explicit"):
         BuildSnapshot.verify(root, manifest, stage, local)
     assert local.calls == []
 
 
-def test_wrong_local_image_and_mid_run_drift_cannot_pass(
+@pytest.mark.parametrize(
+    "edit", ["module", "added", "deleted", "mode", "asset", "dependency", "stage"]
+)
+def test_selected_image_remains_testable_after_checkout_and_stage_edits(
+    built_checkout: tuple[Path, Path, Path],
+    edit: str,
+) -> None:
+    """Reopening the public selection seam keeps the existing immutable image."""
+    root, manifest, stage = built_checkout
+    local = LocalImage("sha256:" + "a" * 64)
+    selected = BuildSnapshot.verify(root, manifest, stage, local)
+    module = root / "src/batocera_gow/runtime/example.py"
+    if edit == "module":
+        module.write_bytes(b"changed")
+    elif edit == "added":
+        (root / "src/added.py").write_bytes(b"added")
+    elif edit == "deleted":
+        module.unlink()
+    elif edit == "mode":
+        module.chmod(0o700)
+    elif edit == "asset":
+        (root / "build-assets/runtime/new.conf").write_bytes(b"new")
+    elif edit == "dependency":
+        (root / "uv.lock").write_bytes(b"changed")
+    else:
+        (stage / "batocera_gow/runtime/example.py").write_bytes(b"swapped")
+    assert BuildSnapshot.verify(root, manifest, stage, local) == selected
+    assert local.calls == [selected.image, selected.image]
+
+
+def test_wrong_local_image_is_rejected(
     built_checkout: tuple[Path, Path, Path],
 ) -> None:
-    """A matching tag or old snapshot cannot establish current-checkout evidence."""
+    """A mutable tag cannot substitute a different Docker image ID."""
     root, manifest, stage = built_checkout
     with pytest.raises(NativeError, match=r"explicit.*build|build.*explicit"):
-        BuildSnapshot.verify(
-            root,
-            manifest,
-            stage,
-            LocalImage("sha256:" + "e" * 64, inputs=declared_inputs(root)["sha256"]),
-        )
-    snapshot = BuildSnapshot.verify(
-        root,
-        manifest,
-        stage,
-        LocalImage("sha256:" + "a" * 64, inputs=declared_inputs(root)["sha256"]),
-    )
-    (root / "uv.lock").write_bytes(b"changed after setup")
-    with pytest.raises(NativeError, match="drift"):
-        snapshot.assert_current()
+        BuildSnapshot.verify(root, manifest, stage, LocalImage("sha256:" + "e" * 64))
 
 
 @pytest.mark.parametrize(
@@ -190,44 +196,28 @@ def test_wrong_local_image_and_mid_run_drift_cannot_pass(
     [
         "org.opencontainers.image.revision",
         "org.opencontainers.image.version",
+        "io.gow.full-x86.cpu-variant",
+        "io.gow.full-x86.display-backend",
         "io.gow.full-x86.experimental",
         "io.gow.full-x86.input.sha256",
         "io.gow.full-x86.source.kind",
-        "io.gow.full-x86.declared-inputs.sha256",
+        "io.gow.full-x86.build-id",
     ],
 )
 @pytest.mark.parametrize("disposition", ["missing", "mismatched"])
-def test_local_image_metadata_must_bind_exact_canonical_inputs(
+def test_local_image_metadata_must_bind_selected_build(
     built_checkout: tuple[Path, Path, Path],
     label: str,
     disposition: str,
 ) -> None:
-    """An exact image ID cannot replace canonical source/stock metadata."""
+    """Exact Docker identity also requires the selected build's labels."""
     root, manifest, stage = built_checkout
     image = "sha256:" + "a" * 64
-    local = LocalImage(image, inputs=declared_inputs(root)["sha256"])
+    local = LocalImage(image)
     if disposition == "missing":
         del local.labels[label]
     else:
         local.labels[label] = "unrelated"
-    with pytest.raises(NativeError, match=r"explicit.*build|build.*explicit"):
-        BuildSnapshot.verify(root, manifest, stage, local)
-    assert local.calls == [image]
-
-
-def test_dirty_image_label_must_match_the_same_canonical_input_digest(
-    built_checkout: tuple[Path, Path, Path],
-) -> None:
-    """Dirty image metadata cannot bind an unrelated historical worktree."""
-    root, manifest, stage = built_checkout
-    inputs = declared_inputs(root)["sha256"]
-    source = "worktree-sha256:" + inputs
-    document = json.loads(manifest.read_text(encoding="utf-8"))
-    document["adapter_revision"] = source
-    manifest.write_text(json.dumps(document), encoding="utf-8")
-    image = "sha256:" + "a" * 64
-    local = LocalImage(image, inputs=inputs, source=source)
-    local.labels["io.gow.full-x86.source.sha256"] = "e" * 64
     with pytest.raises(NativeError, match=r"explicit.*build|build.*explicit"):
         BuildSnapshot.verify(root, manifest, stage, local)
     assert local.calls == [image]

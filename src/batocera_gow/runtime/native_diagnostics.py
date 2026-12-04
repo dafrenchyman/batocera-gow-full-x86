@@ -6,33 +6,54 @@ an app-UID child of the ordinary frontend, never by Docker exec.
 
 import contextlib
 import ctypes
-import hashlib
+import fcntl
 import json
 import math
 import os
+import re
 import select
+import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
+from . import resources
+from .diagnostics import xenia_bootstrap
+from .input_transport import (
+    INPUT_DEVICE_MAJOR,
+    OwnedProcess,
+    device_identity,
+    final_input_descriptors,
+    node_identity,
+    sysname,
+)
+from .input_worker import open_authority
+from .native_ordinary import ROOT as ORDINARY_ROOT
+from .native_ordinary import ROUTE_NAME, load_route
+from .resolution_adapter import ProducerMode
 from .resources import RUNTIME_ROOT
+from .selection import ImageSelection
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     # ctypes exposes no public generic pointer annotation for its ABI pointers.
-    from ctypes import _CDataType, _Pointer
+    from ctypes import _CDataType, _Pointer  # pyright: ignore[reportPrivateUsage]
 
     _XErrorCallback = Callable[[int, _Pointer["XErrorEvent"]], int]
 
 
 _MAX_LEASE_BYTES = 4096
 _MAX_DISPLAY_DIMENSION = 8192
+_NATIVE_PEER_CREDENTIAL_BYTES = struct.calcsize("iII")
 _MAX_STRIDE_PADDING = 4096
 _PROPERTY_LONG_BITS = 32
 _PROPERTY_BYTE_BITS = 8
@@ -59,15 +80,72 @@ _CREDENTIAL_KEYS = (
 _ID_SLOTS = 4
 _OWNER_PERMISSION_SHIFT = 6
 _GROUP_PERMISSION_SHIFT = 3
+_PAIR_SIZE = 2
+_ROOT_PUBLICATION_MODE = 0o644
 _READ_WRITE_PERMISSION = 0o6
 _SESSION_ARGUMENTS = [b"/opt/gow-full-x86/runtime.py", b"session"]
 _SESSION_ARGUMENT_COUNT = len(_SESSION_ARGUMENTS)
 _ZPIXMAP = 2
 _RGB_MASKS = (0xFF0000, 0xFF00, 0xFF)
 _CAPTURE_ARGUMENT_COUNT = 2
+_FAILURE_CAPTURE_ARGUMENT_COUNT = 5
+_BOOTSTRAP_CAPTURE_ARGUMENT_COUNT = 7
 # Stock ES publishes this fixed flag inside the disposable session's private /tmp.
 # frontend_ready_flag requires an app-owned regular file before accepting it.
+_NATIVE_INIT_KEYS = (
+    "start_time_ticks",
+    "pid_namespace_device",
+    "pid_namespace_inode",
+    "executable_device",
+    "executable_inode",
+)
+_NATIVE_INIT_ARGUMENTS = [b"/opt/gow-full-x86/runtime.py", b"entrypoint"]
+_MAX_INIT_COMMAND_BYTES = 4096
 _FRONTEND_READY_NAME = "/tmp/emulationstation.ready"  # noqa: S108
+_KEYBOARD_RECEIPT = "/run/gow-full-x86-native/keyboard.json"
+_KEYBOARD_REQUEST = "/home/retro/.native-control/keyboard-request.json"
+_KEYBOARD_INSPECTION_LOCK = "/run/gow-full-x86-native/keyboard-inspection.lock"
+_KEYBOARD_LOCK_TIMEOUT = 3.0
+_KEYBOARD_PRIVATE_MODE = 0o600
+_KEYBOARD_LIMIT = 65536
+_MAX_TRANSPORT_ENVIRONMENT = 65536
+_KEYBOARD_ERROR = "Native keyboard source observation refused"
+_KEYBOARD_HOLDER_ARGC = 5
+_KEYBOARD_IDENTITY_FIELDS = 5
+_KEYBOARD_CREATOR_COUNTS = (2, 3, 4)
+_KEYBOARD_BINDING_KEYS = {
+    "schema",
+    "run_id",
+    "image",
+    "build_id",
+    "container_id",
+    "token",
+    "home",
+    "control",
+    "init",
+}
+
+_SHORTCUT_STATE = "/run/gow-full-x86-native/shortcut-state.json"
+_SHORTCUT_INSPECTION_LOCK = "/run/gow-full-x86-native/shortcut-inspection.lock"
+_SHORTCUT_ERROR = "Native shortcut creator observation refused"
+_SHORTCUT_BASE_KEYS = {"schema", "generation", "phase", "uid", "gid"}
+_SHORTCUT_RUNNING_KEYS = {
+    "child",
+    "creator",
+    "grant_identity",
+    "grant_path",
+    "sysname",
+    "event",
+    "devt",
+    "node_identity",
+    "events",
+    "output",
+}
+_SHORTCUT_ARGC = 10
+_SHORTCUT_PUBLIC_MODE = 0o644
+_SHORTCUT_NODE_IDENTITY_FIELDS = 3
+_STANDARD_ERROR_DESCRIPTOR = 2
+_FINAL_CREATOR_COUNT = 2
 
 
 class DiagnosticError(RuntimeError):
@@ -83,7 +161,8 @@ def object_value(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         message = "Diagnostic object missing"
         raise DiagnosticError(message)
-    return {str(key): item for key, item in value.items()}
+    entries: dict[object, object] = value
+    return {str(key): item for key, item in entries.items()}
 
 
 def _require_lease(path: Path) -> None:
@@ -127,48 +206,47 @@ def input_permitted() -> None:
         raise InterruptedError(message) from error
 
 
-def publish_bytes(path: Path, value: bytes) -> None:
-    """Publish a complete private regular file atomically without replacement.
-
-    The caller owns the parent directory. A mode0600 exclusive temporary file
-    is synced before linking the final name; existing final or partial names
-    are never overwritten. Only the temporary file created here is removed.
-
-    Raises:
-        OSError: If creation, writing, publication or temporary cleanup fails.
-    """
-    temporary = path.with_name(path.name + ".partial")
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-    )
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(value)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, path, follow_symlinks=False)
-    finally:
-        temporary.unlink()
-
-
-def publish_json(path: Path, value: dict[str, object]) -> None:
-    """Serialize a private observation before creating any evidence file.
-
-    Serialization failure leaves the directory untouched. Publication uses
-    ``publish_bytes`` and therefore never replaces existing evidence.
-    """
-    publish_bytes(
-        path, (json.dumps(value, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    )
-
-
 def publish_selected_log(directory: Path, lines: list[str]) -> None:
     """Publish caller-selected observations, never raw environment/config dumps.
 
     The caller must select nonsecret diagnostic lines. This function does not
     redact arbitrary input and never reads application logs itself.
     """
-    publish_bytes(directory / "selected.log", ("\n".join(lines) + "\n").encode("utf-8"))
+    resources.publish_bytes(
+        directory / "selected.log", ("\n".join(lines) + "\n").encode("utf-8")
+    )
+
+
+class XWindowAttributes(ctypes.Structure):
+    """Native-width XGetWindowAttributes result, including its viewability state."""
+
+    _fields_: ClassVar[
+        "Sequence[tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]]"
+    ] = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("window_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
 
 
 class XImage(ctypes.Structure):
@@ -290,21 +368,49 @@ _X11_PROPERTY_ERROR = _X_ERROR_HANDLER(_property_error)
 class Desktop:
     """Open only the authenticated display inherited from the owned app."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, native_compositor: OwnedProcess | None = None) -> None:
         """Own one connection; refuse root or an unauthenticated session.
+
+        Args:
+            native_compositor: Borrowed live pin of the already admitted native
+                compositor. The caller must match its start to the root-owned
+                session status. Native authentication checks this exact listener,
+                executable, credentials and PID namespace instead of requiring
+                the legacy cookie environment.
 
         Raises:
             DiagnosticError: If the inherited environment or X11 authentication
                 does not identify the ordinary application display.
         """
-        if (
-            os.getuid() == 0
-            or os.environ.get("DISPLAY") != ":0"
-            or not os.environ.get("XAUTHORITY")
-        ):
+        self.native_compositor = native_compositor
+        legacy_invalid = native_compositor is None and (
+            os.environ.get("DISPLAY") != ":0" or not os.environ.get("XAUTHORITY")
+        )
+        native_invalid = (
+            native_compositor is not None
+            and re.fullmatch(r":[0-9]+", os.environ.get("DISPLAY", "")) is None
+        )
+        if os.getuid() == 0 or legacy_invalid or native_invalid:
             message = "Expected non-root authenticated owned X11 environment"
             raise DiagnosticError(message)
         self.x: ctypes.CDLL = ctypes.CDLL("libX11.so.6")
+        self._configure_xlib()
+        connection: object = self.x.XOpenDisplay(None)
+        if not isinstance(connection, int) or not connection:
+            message = "Cannot authenticate to owned X11 display"
+            raise DiagnosticError(message)
+        self.display: int | None = connection
+        self.screen: int = int(self.x.XDefaultScreen(self.display))
+        self.root: int = int(self.x.XRootWindow(self.display, self.screen))
+        try:
+            if native_compositor is not None:
+                self._native_listener()
+        except BaseException:
+            self.close()
+            raise
+
+    def _configure_xlib(self) -> None:
+        """Declare the Xlib ABI before opening the owned connection."""
         self.x.XOpenDisplay.restype = ctypes.c_void_p
         self.x.XOpenDisplay.argtypes = [ctypes.c_char_p]
         self.x.XDefaultScreen.argtypes = [ctypes.c_void_p]
@@ -353,13 +459,100 @@ class Desktop:
         self.x.XGetImage.restype = ctypes.POINTER(XImage)
         self.x.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
         self.x.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        connection: object = self.x.XOpenDisplay(None)
-        if not isinstance(connection, int) or not connection:
-            message = "Cannot authenticate to owned X11 display"
+        self.x.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        self.x.XConnectionNumber.restype = ctypes.c_int
+        self.x.XGetInputFocus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        self.x.XGetInputFocus.restype = ctypes.c_int
+
+    def _native_listener(self) -> dict[str, object] | None:
+        """Authenticate the actual inherited listener, never an arbitrary X server."""
+        compositor = self.native_compositor
+        if compositor is None:
+            if (
+                self.display is None
+                or os.environ.get("DISPLAY") != ":0"
+                or not os.environ.get("XAUTHORITY")
+            ):
+                message = "Legacy authenticated X11 environment changed"
+                raise DiagnosticError(message)
+            return {
+                "authentication": "inherited-XAUTHORITY-cookie",
+                "display": ":0",
+            }
+        executable = Path(f"/proc/{compositor.pid}/exe")
+        fields = _proc_fields(Path(f"/proc/{compositor.pid}/status"))
+        if (
+            self.display is None
+            or not compositor.valid()
+            or executable.resolve(strict=True)
+            != Path("/usr/bin/labwc").resolve(strict=True)
+            or not os.path.samestat(executable.stat(), Path("/usr/bin/labwc").stat())
+            or Path(f"/proc/{compositor.pid}/ns/pid").stat().st_ino
+            != Path("/proc/self/ns/pid").stat().st_ino
+            or [int(value) for value in fields["Uid"].split()] != [os.getuid()] * 4
+            or [int(value) for value in fields["Gid"].split()] != [os.getgid()] * 4
+        ):
+            message = "Native X11 listener differs from the pinned owned compositor"
             raise DiagnosticError(message)
-        self.display: int | None = connection
-        self.screen: int = int(self.x.XDefaultScreen(self.display))
-        self.root: int = int(self.x.XRootWindow(self.display, self.screen))
+        descriptor = int(self.x.XConnectionNumber(self.display))
+        with socket.fromfd(
+            descriptor, socket.AF_UNIX, socket.SOCK_STREAM
+        ) as connection:
+            peer = struct.unpack(
+                "iII",
+                connection.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, _NATIVE_PEER_CREDENTIAL_BYTES
+                ),
+            )
+        if peer != (compositor.pid, os.getuid(), os.getgid()) or not compositor.valid():
+            message = (
+                "Native X11 listener peer differs from pinned compositor: "
+                f"pid={peer[0]} uid={peer[1]} gid={peer[2]}"
+            )
+            raise DiagnosticError(message)
+        return {
+            "pid": compositor.pid,
+            "start": compositor.start,
+            "uid": os.getuid(),
+            "gid": os.getgid(),
+            "executable": "/usr/bin/labwc",
+            "authentication": "SO_PEERCRED-owned-compositor-listener",
+        }
+
+    def menu_window(self, process: OwnedProcess) -> dict[str, object] | None:
+        """Join a focused real X11 window to one pinned consumer lifetime.
+
+        Returns None for absent, destroyed, unfocused or wrong-process windows.
+        The caller must compare the returned identity across its capture while
+        retaining both borrowed process pins. Native listener drift raises.
+        """
+        listener = self._native_listener()
+        if not process.valid():
+            return None
+        window = self.cardinal(self.root, "_NET_ACTIVE_WINDOW")
+        if not window or self.cardinal(window, "_NET_WM_PID") != process.pid:
+            return None
+        focus, revert = ctypes.c_ulong(), ctypes.c_int()
+        self.x.XGetInputFocus(self.display, ctypes.byref(focus), ctypes.byref(revert))
+        if (
+            focus.value != window
+            or self.cardinal(self.root, "_NET_ACTIVE_WINDOW") != window
+            or self.cardinal(window, "_NET_WM_PID") != process.pid
+            or not process.valid()
+            or self._native_listener() != listener
+        ):
+            return None
+        return {
+            "window": window,
+            "pid": process.pid,
+            "start": process.start,
+            "active": True,
+            "listener": listener,
+        }
 
     def property_value(
         self, window: int, name: str, *, length: int = 1
@@ -442,12 +635,24 @@ class Desktop:
         value = self.property_value(window, name)
         return value[0] if isinstance(value, tuple) and len(value) == 1 else None
 
-    def render_window(self, pid: int, *, application: str = "duckstation") -> bool:
+    def window_title(self, window: int) -> bytes | None:
+        """Read complete bounded UTF-8 title bytes, never a scalar-sized prefix."""
+        value = self.property_value(window, "_NET_WM_NAME", length=_MAX_PROPERTY_LONGS)
+        return value if isinstance(value, bytes) else None
+
+    def render_window(
+        self,
+        pid: int,
+        *,
+        application: str = "duckstation",
+        xemu_version: str | None = None,
+    ) -> bool:
         """Require an active fullscreen nonmodal render window for the backend.
 
-        DuckStation changes its title after OnSystemStarted. Stock xemu uses
-        its fixed SDL window title instead. Neither title alone proves output;
-        callers must also observe the selected disc and authenticated pixels.
+        DuckStation changes its title after OnSystemStarted. Xemu's fixed SDL
+        title must match the version observed from its stock metadata helper.
+        Neither title alone proves output; callers must also observe the selected
+        disc and authenticated pixels.
         Private titles stay in memory.
         """
         window = self.cardinal(self.root, "_NET_ACTIVE_WINDOW")
@@ -457,7 +662,7 @@ class Desktop:
             window, "_NET_WM_WINDOW_TYPE", length=_MAX_ATOM_LONGS
         )
         state = self.property_value(window, "_NET_WM_STATE", length=_MAX_ATOM_LONGS)
-        title = self.property_value(window, "_NET_WM_NAME", length=_MAX_PROPERTY_LONGS)
+        title = self.window_title(window)
         normal = int(self.x.XInternAtom(self.display, b"_NET_WM_WINDOW_TYPE_NORMAL", 1))
         fullscreen = int(
             self.x.XInternAtom(self.display, b"_NET_WM_STATE_FULLSCREEN", 1)
@@ -475,7 +680,12 @@ class Desktop:
             and bool(title.strip())
             and (
                 (application == "duckstation" and not title.startswith(b"DuckStation"))
-                or (application == "xemu" and title == b"xemu | v0.8.134")
+                or (
+                    application == "xemu"
+                    and xemu_version is not None
+                    and title == ("xemu | v" + xemu_version).encode("utf-8")
+                )
+                or (application == "xenia-canary" and title.startswith(b"Xenia"))
             )
             and self.cardinal(self.root, "_NET_ACTIVE_WINDOW") == window
         )
@@ -484,6 +694,18 @@ class Desktop:
         """Return the active owned-window PID, not a process-name heuristic."""
         window = self.cardinal(self.root, "_NET_ACTIVE_WINDOW")
         return self.cardinal(window, "_NET_WM_PID") if window else None
+
+    def dimensions(self) -> tuple[int, int]:
+        """Read bounded dimensions from this authenticated X11 connection."""
+        width = int(self.x.XDisplayWidth(self.display, self.screen))
+        height = int(self.x.XDisplayHeight(self.display, self.screen))
+        if (
+            not 0 < width <= _MAX_DISPLAY_DIMENSION
+            or not 0 < height <= _MAX_DISPLAY_DIMENSION
+        ):
+            message = "Invalid owned display dimensions"
+            raise DiagnosticError(message)
+        return width, height
 
     def screenshot(self, path: Path) -> dict[str, object]:
         """Publish authenticated root pixels using the unchanged stock Pillow.
@@ -506,14 +728,7 @@ class Desktop:
         # while actual captures use Batocera's unchanged stock installation.
         from PIL import Image  # noqa: PLC0415
 
-        width = int(self.x.XDisplayWidth(self.display, self.screen))
-        height = int(self.x.XDisplayHeight(self.display, self.screen))
-        if (
-            not 0 < width <= _MAX_DISPLAY_DIMENSION
-            or not 0 < height <= _MAX_DISPLAY_DIMENSION
-        ):
-            message = "Invalid owned display dimensions"
-            raise DiagnosticError(message)
+        width, height = self.dimensions()
         image: _Pointer[XImage] = self.x.XGetImage(
             self.display,
             self.root,
@@ -565,7 +780,6 @@ class Desktop:
                 "path": path.name,
                 "width": width,
                 "height": height,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "mechanism": "authenticated-libX11-XGetImage-stock-Pillow",
             }
         finally:
@@ -585,7 +799,13 @@ def _validate_timeout(timeout: float) -> None:
         raise DiagnosticError(message)
 
 
-def capture_checkpoint(path: Path, timeout: float = 10) -> dict[str, object]:
+def capture_checkpoint(
+    path: Path,
+    timeout: float = 10,
+    *,
+    selected: tuple[int, int, int] | None = None,
+    launcher: tuple[int, int] | None = None,
+) -> dict[str, object]:
     """Bound a fresh authenticated X11 capture in an owned app-UID child.
 
     Use the stable image launcher, not the installed module's source directory.
@@ -597,15 +817,20 @@ def capture_checkpoint(path: Path, timeout: float = 10) -> dict[str, object]:
         ValueError: If successful child output is not valid JSON.
     """
     _validate_timeout(timeout)
+    command = [
+        sys.executable,
+        str(RUNTIME_ROOT / "native_diagnostics.py"),
+        "capture" if selected is None and launcher is None else "capture-failure",
+        str(path),
+    ]
+    if selected is not None or launcher is not None:
+        command.extend(str(value) for value in (selected or (0, 0, 0)))
+    if launcher is not None:
+        command.extend(str(value) for value in launcher)
     try:
         # The interpreter and absolute installed launcher are owned, not request data.
         completed = subprocess.run(  # noqa: S603
-            [
-                sys.executable,
-                str(RUNTIME_ROOT / "native_diagnostics.py"),
-                "capture",
-                str(path),
-            ],
+            command,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -619,6 +844,218 @@ def capture_checkpoint(path: Path, timeout: float = 10) -> dict[str, object]:
         message = "Owned screenshot capture failed"
         raise DiagnosticError(message)
     return object_value(json.loads(completed.stdout))
+
+
+def _capture_failure_drawable(
+    desktop: Desktop, path: Path, window: int, result: dict[str, object]
+) -> dict[str, object]:
+    """Read only the original full-screen drawable in the existing capture child."""
+    root = desktop.root
+    errors: list[dict[str, int]] = []
+
+    def error_handler(_display: int, event: "_Pointer[XErrorEvent]") -> int:
+        """Contain capture errors in this single-display isolated child."""
+        error = event.contents
+        errors.append({"code": error.error_code, "request": error.request_code})
+        return 0
+
+    callback = _X_ERROR_HANDLER(error_handler)
+
+    x = desktop.x
+    x.XGetWindowAttributes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(XWindowAttributes),
+    ]
+    x.XGetWindowAttributes.restype = ctypes.c_int
+    x.XTranslateCoordinates.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    x.XTranslateCoordinates.restype = ctypes.c_int
+    with _X11_ERROR_LOCK:
+        x.XSync(desktop.display, 0)
+        previous = x.XSetErrorHandler(ctypes.cast(callback, ctypes.c_void_p))
+        try:
+            attributes = XWindowAttributes()
+            available = x.XGetWindowAttributes(
+                desktop.display, window, ctypes.byref(attributes)
+            )
+            left, top, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+            translated = x.XTranslateCoordinates(
+                desktop.display,
+                window,
+                root,
+                0,
+                0,
+                ctypes.byref(left),
+                ctypes.byref(top),
+                ctypes.byref(child),
+            )
+            x.XSync(desktop.display, 0)
+            result["geometry"] = {
+                "width": attributes.width,
+                "height": attributes.height,
+                "depth": attributes.depth,
+                "class": attributes.window_class,
+                "map_state": attributes.map_state,
+                "x": left.value,
+                "y": top.value,
+            }
+            viewable = 2
+            if (
+                not available
+                or not translated
+                or errors
+                or attributes.window_class != 1
+                or attributes.map_state != viewable
+                or attributes.root != root
+                or (attributes.width, attributes.height) != desktop.dimensions()
+                or (left.value, top.value) != (0, 0)
+            ):
+                msg = "Original drawable is not viewable/fullscreen"
+                raise DiagnosticError(msg)
+            desktop.root = window
+            metadata = desktop.screenshot(
+                path.with_name("emulator-failure-selected.png")
+            )
+            x.XSync(desktop.display, 0)
+            if errors:
+                msg = "Original drawable capture failed"
+                raise DiagnosticError(msg)
+            return metadata
+        finally:
+            desktop.root = root
+            x.XSync(desktop.display, 0)
+            x.XSetErrorHandler(previous)
+            result["x_errors"] = errors
+
+
+def _capture_failure_pair(
+    desktop: Desktop, path: Path, selected: tuple[int, int, int]
+) -> dict[str, object]:
+    """Keep partial diagnostic pixels in the existing isolated capture child."""
+    pid, start, window = selected
+    result: dict[str, object] = {
+        "status": "invalid",
+        "stage": "pin",
+        "captures": {},
+        "guards": [],
+    }
+    captures: dict[str, object] = {}
+    guards: list[dict[str, object]] = []
+    result.update(captures=captures, guards=guards)
+    pin: OwnedProcess | None = None
+    root = desktop.root
+    root_attempted = False
+
+    def guard(process: OwnedProcess, stage: str) -> None:
+        """Retain actual operands before rejecting an invalid original bracket."""
+        observed = desktop.menu_window(process)
+        live_pin = process.valid()
+        valid = (
+            live_pin
+            and process.start == start
+            and observed is not None
+            and observed["window"] == window
+            and observed["start"] == start
+        )
+        guards.append(
+            {"stage": stage, "live": live_pin, "window": observed, "valid": valid}
+        )
+        if not valid:
+            msg = "Original failure-capture actor/window changed"
+            raise DiagnosticError(msg)
+
+    try:
+        pin = OwnedProcess(pid)
+        guard(pin, "before-root")
+        result["stage"] = "root"
+        root_attempted = True
+        captures["root"] = desktop.screenshot(path)
+        guard(pin, "after-root")
+        result["stage"] = "selected"
+        captures["selected"] = _capture_failure_drawable(desktop, path, window, result)
+        guard(pin, "after-selected")
+        result.update(status="complete", stage="complete")
+    except (OSError, RuntimeError, ValueError) as error:
+        if not root_attempted:
+            # Preserve the existing root diagnostic once, without claiming an
+            # original-actor join when its admission failed before any capture.
+            result["root_unjoined"] = True
+            try:
+                captures["root"] = desktop.screenshot(path)
+            except (OSError, RuntimeError, ValueError) as root_error:
+                result["root_error"] = {
+                    "class": type(root_error).__name__,
+                    "errno": getattr(root_error, "errno", None),
+                }
+        result["status"] = "partial" if captures else "invalid"
+        result["error"] = {
+            "class": type(error).__name__,
+            "errno": getattr(error, "errno", None),
+        }
+    finally:
+        desktop.root = root
+        if pin is not None:
+            pin.close()
+    return result
+
+
+def bus_connection_identity(
+    env: Mapping[str, str], name: str
+) -> tuple[int, int] | None:
+    """Read the selected private bus owner's PID and UID, never a host bus.
+
+    An unclaimed service returns None. Connection, authorization, protocol and
+    timeout failures refuse startup rather than masquerade as delayed readiness.
+    """
+    address = env.get("DBUS_SYSTEM_BUS_ADDRESS")
+    if not address:
+        message = "Private bus address is missing"
+        raise RuntimeError(message)
+    executable = shutil.which("dbus-send", path=env.get("PATH"))
+    if executable is None:
+        message = "Private bus owner query requires dbus-send"
+        raise RuntimeError(message)
+    values: list[int] = []
+    for method in ("GetConnectionUnixProcessID", "GetConnectionUnixUser"):
+        result = subprocess.run(  # noqa: S603 - fixed bus API and validated private address, no shell.
+            [
+                executable,
+                "--bus=" + address,
+                "--print-reply",
+                "--reply-timeout=1000",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus." + method,
+                "string:" + name,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if result.returncode:
+            if "org.freedesktop.DBus.Error.NameHasNoOwner:" in result.stderr:
+                return None
+            message = "Private bus owner query failed: " + result.stderr.strip()
+            raise RuntimeError(message)
+        match = re.fullmatch(
+            r"method return [^\n]*\n\s+uint32 ([0-9]+)\s*", result.stdout
+        )
+        if match is None:
+            message = "Private bus owner query returned an invalid identity"
+            raise RuntimeError(message)
+        values.append(int(match[1]))
+    return values[0], values[1]
 
 
 def transport_ready(path: Path) -> dict[str, object] | None:
@@ -806,13 +1243,61 @@ def _uinput_actor(
     }
 
 
-def _application_snapshot(
-    approved_ids: set[int], uid: int, gid: int, handles: contextlib.ExitStack
-) -> tuple[list[dict[str, object]], dict[int, tuple[int, int, int]], list[int]]:
-    """Collect confined credentials and pin each live approved actor.
+def application_credential(
+    fields: dict[str, str],
+    pid: int,
+    uid: int,
+    gid: int,
+    *,
+    selection: Literal["legacy-approved", "native-live"],
+) -> dict[str, object]:
+    """Validate one observed app identity under the selected diagnostic contract.
 
+    Legacy-approved actors retain their bounding ceiling, but cannot hold active,
+    inheritable or ambient grants and must have no-new-privileges set. Native-live
+    actors must additionally have an empty bounding set.
+
+    Args:
+        fields: Kernel proc status fields for the observed process.
+        pid: Process identity retained in the receipt.
+        uid: Required real, effective, saved and filesystem user identity.
+        gid: Required real, effective, saved and filesystem group identity.
+        selection: Approved legacy or strict native application contract.
+
+    Returns:
+        Observed credentials, including the bounding set for native actors.
+
+    Raises:
+        DiagnosticError: If any required identity or privilege operand differs.
+    """
+    _confined_credentials(fields, uid, gid)
+    credential: dict[str, object] = {
+        "pid": pid,
+        **{key: fields.get(key, "").strip() for key in _CREDENTIAL_KEYS},
+    }
+    if selection == "native-live":
+        bounding = fields.get("CapBnd")
+        if bounding is None or bounding.strip() != "0000000000000000":
+            raise DiagnosticError(_ANCESTRY_ERROR)
+        credential["CapBnd"] = bounding.strip()
+    return credential
+
+
+def _application_snapshot(
+    approved_ids: set[int],
+    uid: int,
+    gid: int,
+    handles: contextlib.ExitStack,
+    *,
+    selection: Literal["legacy-approved", "native-live"],
+) -> tuple[list[dict[str, object]], dict[int, tuple[int, int, int]], list[int]]:
+    """Observe confined candidates and pin them within one selection pass.
+
+    Legacy credentials include historical or unapproved observations; only
+    approved live actors are pinned. Native credentials are published only after
+    a successful live pin. Native roots and every published lifetime are checked
+    by the caller, so an exited required actor never becomes optional.
     Every acquired pidfd transfers immediately to the borrowed cleanup stack.
-    Missing processes retain historical approval only and cannot become roots.
     """
     credentials: list[dict[str, object]] = []
     identities: dict[int, tuple[int, int, int]] = {}
@@ -826,20 +1311,21 @@ def _application_snapshot(
             command = (path / "cmdline").read_bytes().split(b"\0")
             if not _is_application_process(pid, uid, approved_ids, fields, command):
                 continue
-            _confined_credentials(fields, uid, gid)
-            credential: dict[str, object] = {
-                "pid": pid,
-                **{key: fields.get(key, "").strip() for key in _CREDENTIAL_KEYS},
-            }
-            credentials.append(credential)
-            if pid not in approved_ids:
-                continue
+            credential = application_credential(
+                fields=fields, pid=pid, uid=uid, gid=gid, selection=selection
+            )
+            if selection == "legacy-approved":
+                credentials.append(credential)
+                if pid not in approved_ids:
+                    continue
             descriptor = os.pidfd_open(pid)
             handles.callback(os.close, descriptor)
             if select.select([descriptor], [], [], 0)[0]:
                 continue
             parent, start = process_identity(pid)
             identities[pid] = parent, start, descriptor
+            if selection == "native-live":
+                credentials.append(credential)
             if parent == 1 and _session_command(command):
                 roots.append(pid)
         except (FileNotFoundError, ProcessLookupError):
@@ -868,7 +1354,7 @@ def application_credentials(
     approved_ids = _approved_process_ids(status)
     with contextlib.ExitStack() as handles:
         credentials, identities, roots = _application_snapshot(
-            approved_ids, uid, gid, handles
+            approved_ids, uid, gid, handles, selection="legacy-approved"
         )
         if len(roots) != 1:
             raise DiagnosticError(_ANCESTRY_ERROR)
@@ -891,21 +1377,1796 @@ def application_credentials(
         return credentials, actors
 
 
-def _integrity_hashes(value: object) -> dict[str, object]:
-    """Hash only declared stock/additive paths, refusing lexical traversal."""
-    hashes = object_value(value)
+def _legacy_transport_roots(
+    status: dict[str, object],
+) -> tuple[int, int, dict[str, object]]:
+    """Resolve only root-approved legacy Worker and final-creator identities."""
+    worker_pid = status.get("worker_pid")
+    sources = status.get("sources")
+    if (
+        type(worker_pid) is not int
+        or worker_pid <= 1
+        or not isinstance(sources, list)
+        or len(sources) != 1
+        or ImageSelection.load(RUNTIME_ROOT / "image-selection.json").display_backend
+        != "xwayland-openbox"
+    ):
+        message = "Legacy transport Worker/final identity missing"
+        raise DiagnosticError(message)
+    source = object_value(sources[0])
+    creator_pid = source.get("source_pid")
+    if (
+        type(creator_pid) is not int
+        or creator_pid <= 1
+        or creator_pid not in _approved_process_ids(status)
+    ):
+        message = "Legacy transport final creator missing"
+        raise DiagnosticError(message)
+    return worker_pid, creator_pid, source
+
+
+def _legacy_final_reader(
+    worker: OwnedProcess, creator: OwnedProcess, source: dict[str, object]
+) -> tuple[Path, os.stat_result, list[int]]:
+    """Observe the sole final reader without changing its device or lifetime."""
+    node = Path(str(source.get("node")))
+    info = node.stat()
+    if (
+        not stat.S_ISCHR(info.st_mode)
+        or os.major(info.st_rdev) != INPUT_DEVICE_MAJOR
+        or source.get("role") != "final"
+        or source.get("name") != "batocera hotkeys"
+    ):
+        message = "Legacy transport final node differs"
+        raise DiagnosticError(message)
+    try:
+        descriptors = final_input_descriptors(worker.pid, info)
+    except RuntimeError as error:
+        message = "Legacy transport Worker final reader differs"
+        raise DiagnosticError(message) from error
+    if len(descriptors) != 1 or not worker.valid() or not creator.valid():
+        message = "Legacy transport Worker final reader differs"
+        raise DiagnosticError(message)
+    return node, info, descriptors
+
+
+def _legacy_worker_mode(worker_pid: int) -> ProducerMode:
+    """Read producer operands from the bounded live Worker environment."""
+    with Path(f"/proc/{worker_pid}/environ").open("rb") as stream:
+        raw_environment = stream.read(_MAX_TRANSPORT_ENVIRONMENT + 1)
+    if len(raw_environment) > _MAX_TRANSPORT_ENVIRONMENT:
+        message = "Legacy transport Worker environment exceeds bound"
+        raise DiagnosticError(message)
+    environment: dict[str, str] = {}
+    for item in raw_environment.split(b"\0"):
+        if b"=" in item:
+            key, value = item.decode("utf-8").split("=", 1)
+            environment[key] = value
+    return ProducerMode.from_environment(environment)
+
+
+def _legacy_authority_reader(
+    status: dict[str, object],
+    *,
+    worker_pid: int,
+    uid: int,
+    gid: int,
+    handles: contextlib.ExitStack,
+) -> None:
+    """Retain the root-selected cookie and verify the ready Worker's sole reader."""
+    # Worker opens this cookie before ready, without startup DISPLAY/XAUTHORITY.
+    try:
+        authority = open_authority(uid, gid)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        message = "Legacy transport Worker display is unauthenticated"
+        raise DiagnosticError(message) from error
+    handles.callback(os.close, authority)
+    cookie = os.fstat(authority)
+    authority_readers: list[int] = []
+    for descriptor in Path(f"/proc/{worker_pid}/fd").iterdir():
+        try:
+            observed = descriptor.stat()
+        except FileNotFoundError:
+            continue
+        if (observed.st_dev, observed.st_ino) == (cookie.st_dev, cookie.st_ino):
+            authority_readers.append(int(descriptor.name))
+    if status.get("worker_connected") is not True or len(authority_readers) != 1:
+        message = "Legacy transport Worker display is unauthenticated"
+        raise DiagnosticError(message)
+
+
+def legacy_transport_inspection(
+    status: dict[str, object],
+    credentials: list[dict[str, object]],
+    *,
+    uid: int,
+    gid: int,
+) -> dict[str, object]:
+    """Observe the legacy Worker's sole final reader during explicit inspection.
+
+    Root-published process pins are checked against live pidfds. This bounded
+    diagnostic observation does not add scans to the ordinary Broker loop.
+    """
+    worker_pid, creator_pid, source = _legacy_transport_roots(status)
+    with contextlib.ExitStack() as handles:
+        worker = OwnedProcess(worker_pid)
+        handles.callback(worker.close)
+        creator = OwnedProcess(creator_pid)
+        handles.callback(creator.close)
+        credential = next(
+            (row for row in credentials if row.get("pid") == worker_pid), {}
+        )
+        if worker.start != status.get("worker_start") or not credential:
+            message = "Legacy transport Worker lifetime differs"
+            raise DiagnosticError(message)
+        node, info, descriptors = _legacy_final_reader(
+            worker=worker, creator=creator, source=source
+        )
+        mode = _legacy_worker_mode(worker_pid)
+        _legacy_authority_reader(
+            status,
+            worker_pid=worker_pid,
+            uid=uid,
+            gid=gid,
+            handles=handles,
+        )
+        worker_identity = _keyboard_process_identity(worker_pid)
+        if (
+            not worker.valid()
+            or worker_identity["start"] != worker.start
+            or worker_identity["parent"] != worker.parent
+            or not creator.valid()
+            or node_identity(node.stat()) != node_identity(info)
+        ):
+            message = "Legacy transport process changed during inspection"
+            raise DiagnosticError(message)
+        return {
+            **status,
+            "worker": worker_identity,
+            "input_fds": descriptors,
+            "final_source_start": creator.start,
+            "receiver_ancestor": status.get("pid"),
+            "producer": {
+                "width": mode.width,
+                "height": mode.height,
+                "refresh": mode.refresh,
+            },
+            "display": ":0",
+        }
+
+
+def _native_roots(
+    status: dict[str, object],
+    gid: int,
+) -> tuple[tuple[int, int], dict[str, object]]:
+    """Validate root-published native actor identities before inspecting proc."""
+    sources = status.get("sources")
+    if not isinstance(sources, list) or len(sources) != 1:
+        message = "Native final source is not unique"
+        raise DiagnosticError(message)
+    final = object_value(sources[0])
+    daemon, compositor = final.get("source_pid"), status.get("compositor_pid")
+    if (
+        type(daemon) is not int
+        or type(compositor) is not int
+        or min(daemon, compositor) <= 1
+        or daemon == compositor
+        or final.get("role") != "final"
+        or final.get("name") != "batocera hotkeys"
+        or status.get("app_gid") != gid
+    ):
+        message = "Native display/input roots are not established"
+        raise DiagnosticError(message)
+    return (daemon, compositor), final
+
+
+def _native_init_identity() -> dict[str, int]:
+    """Authenticate the immutable root session init, never its PID/name alone."""
+    parent, start = process_identity(1)
+    fields = _proc_fields(Path("/proc/1/status"))
+    with Path("/proc/1/cmdline").open("rb") as stream:
+        command = stream.read(_MAX_INIT_COMMAND_BYTES + 1)
+    selection = ImageSelection.load(RUNTIME_ROOT / "image-selection.json")
+    arguments = command.split(b"\0")
+    valid_command = (
+        arguments[1:]
+        == [
+            b"/opt/gow-full-x86/startup.py",
+            b"--",
+            b"/opt/gow-full-x86/entrypoint.sh",
+            b"/usr/bin/python3",
+            b"/opt/gow-full-x86/transport_probe.py",
+            b"",
+        ]
+        if selection.display_backend == "xwayland-openbox"
+        else arguments[1:3] == _NATIVE_INIT_ARGUMENTS
+    )
+    if (
+        parent != 0
+        or any(
+            fields.get(key, "").split() != ["0"] * _ID_SLOTS for key in ("Uid", "Gid")
+        )
+        or len(command) > _MAX_INIT_COMMAND_BYTES
+        or not valid_command
+    ):
+        message = "Native owned init identity is not established"
+        raise DiagnosticError(message)
+    namespace = Path("/proc/1/ns/pid").stat()
+    executable = Path("/proc/1/exe").stat()
+    return {
+        "start_time_ticks": start,
+        "pid_namespace_device": namespace.st_dev,
+        "pid_namespace_inode": namespace.st_ino,
+        "executable_device": executable.st_dev,
+        "executable_inode": executable.st_ino,
+    }
+
+
+def _check_native_init(expected: dict[str, int], descriptor: int) -> None:
+    """Retain the separate init's exact identity and lifetime through inspection."""
+    if select.select([descriptor], [], [], 0)[0] or _native_init_identity() != expected:
+        message = "Native owned init identity changed during inspection"
+        raise DiagnosticError(message)
+
+
+def _pin_native_init(
+    value: object, handles: contextlib.ExitStack
+) -> tuple[dict[str, int], int]:
+    """Require bounded numeric host-pinned init facts before admitting adoptees."""
+    message = "Native owned init identity is not established"
+    if not isinstance(value, dict):
+        raise DiagnosticError(message)
+    supplied = object_value(value)
+    if set(supplied) != set(_NATIVE_INIT_KEYS):
+        raise DiagnosticError(message)
+    expected: dict[str, int] = {}
+    for key, item in supplied.items():
+        if type(item) is not int or item < 0 or item > (1 << 64) - 1:
+            raise DiagnosticError(message)
+        expected[key] = item
+    if any(
+        expected[key] == 0
+        for key in ("start_time_ticks", "pid_namespace_inode", "executable_inode")
+    ):
+        raise DiagnosticError(message)
+    descriptor = os.pidfd_open(1)
+    handles.callback(os.close, descriptor)
+    _check_native_init(expected, descriptor)
+    return expected, descriptor
+
+
+def _native_ancestry(
+    pid: int,
+    roots: tuple[int, ...],
+    identities: dict[int, tuple[int, int, int]],
+) -> None:
+    """Require ancestry within the authenticated owned session, including adoptees."""
+    current, visited = pid, set()
+    while current not in roots:
+        if current in visited or current not in identities:
+            message = "Native process is outside owned app ancestry"
+            raise DiagnosticError(message)
+        visited.add(current)
+        current = identities[current][0]
+
+
+def _native_creator(
+    credential: dict[str, object],
+    *,
+    uinput: os.stat_result,
+) -> list[int]:
+    """Refuse raw node permission and return actual retained creator descriptors."""
+    pid = credential["pid"]
+    groups = set(str(credential["Groups"]).split())
+    groups.update(str(credential["Gid"]).split())
+    if "0" in groups:
+        message = "Native app retains supplementary root group"
+        raise DiagnosticError(message)
+    uid = str(credential["Uid"]).split()[0]
+    shift = (
+        _OWNER_PERMISSION_SHIFT
+        if str(uinput.st_uid) == uid
+        else _GROUP_PERMISSION_SHIFT
+        if str(uinput.st_gid) in groups
+        else 0
+    )
+    if (uinput.st_mode >> shift) & _READ_WRITE_PERMISSION:
+        message = "Native application has raw UInput node authority"
+        raise DiagnosticError(message)
+    retained: list[int] = []
+    for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            info = descriptor.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISCHR(info.st_mode) and info.st_rdev == uinput.st_rdev:
+            retained.append(int(descriptor.name))
+    return retained
+
+
+def _native_final_admission(
+    status: dict[str, object],
+    roots: tuple[int, int],
+    final: dict[str, object],
+    identities: dict[int, tuple[int, int, int]],
+) -> None:
+    """Recheck the pinned final source and actual current libinput descriptors."""
+    daemon, compositor = roots
+    final_node = final.get("node")
+    if not isinstance(final_node, str):
+        message = "Native final event node is absent"
+        raise DiagnosticError(message)
+    if len(final_input_descriptors(compositor, Path(final_node).stat())) != 1:
+        message = "Native compositor has no final input descriptor"
+        raise DiagnosticError(message)
+    if identities[compositor][1] != status.get("compositor_start") or identities[
+        daemon
+    ][1] != status.get("final_source_start"):
+        message = "Native display/input root identity changed"
+        raise DiagnosticError(message)
+    descriptor = os.open(
+        final_node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    )
+    try:
+        if _keyboard_bits(descriptor, 0x80084522, 8) != [0, 1, 8]:
+            msg = "Native final relative capabilities differ"
+            raise DiagnosticError(msg)
+    finally:
+        os.close(descriptor)
+
+
+def _shortcut_require(*, condition: bool) -> None:
+    if not condition:
+        raise DiagnosticError(_SHORTCUT_ERROR)
+
+
+def _shortcut_state_bytes() -> tuple[bytes, list[int]]:
+    path = Path(_SHORTCUT_STATE)
+    try:
+        payload, identity = _root_observation_bytes(path, _KEYBOARD_LIMIT)
+    except DiagnosticError as error:
+        raise DiagnosticError(_SHORTCUT_ERROR) from error
+    info = path.lstat()
+    _shortcut_require(
+        condition=info.st_uid == info.st_gid == 0
+        and stat.S_IMODE(info.st_mode) == _SHORTCUT_PUBLIC_MODE
+        and [info.st_dev, info.st_ino] == identity
+    )
+    return payload, identity
+
+
+def _shortcut_events(value: object) -> dict[str, list[int]]:
+    _shortcut_require(condition=isinstance(value, dict) and set(value) == {"1", "2"})
+    events = object_value(value)
+    observed: dict[str, list[int]] = {}
+    for key, maximum in (("1", 767), ("2", 15)):
+        codes = events[key]
+        _shortcut_require(condition=isinstance(codes, list))
+        if not isinstance(codes, list):
+            raise DiagnosticError(_SHORTCUT_ERROR)
+        checked: list[int] = []
+        for code in codes:
+            _shortcut_require(condition=type(code) is int and 0 <= code <= maximum)
+            if isinstance(code, int):
+                checked.append(code)
+        _shortcut_require(condition=checked == sorted(set(checked)))
+        observed[key] = checked
+    return observed
+
+
+def _shortcut_child(
+    state: dict[str, object], init: dict[str, int], handles: contextlib.ExitStack
+) -> tuple[OwnedProcess, dict[str, int]]:
+    expected = object_value(state["child"])
+    child, identity = _keyboard_process(expected, handles)
+    _shortcut_require(
+        condition=set(expected) == set(identity)
+        and child.pid > 1
+        and identity["parent"] == 1
+        and all(
+            identity[key] == init[key]
+            for key in (
+                "pid_namespace_device",
+                "pid_namespace_inode",
+                "executable_device",
+                "executable_inode",
+            )
+        )
+    )
+    with Path(f"/proc/{child.pid}/cmdline").open("rb") as stream:
+        command = stream.read(_MAX_INIT_COMMAND_BYTES + 1)
+    argv = command.rstrip(b"\0").split(b"\0")
+    _shortcut_require(
+        condition=len(command) <= _MAX_INIT_COMMAND_BYTES
+        and len(argv) == _SHORTCUT_ARGC
+        and argv[:5]
+        == [
+            sys.executable.encode(),
+            b"-E",
+            b"-s",
+            b"-B",
+            b"/opt/gow-full-x86/stock_shortcut_worker.py",
+        ]
+        and all(item.isdigit() for item in argv[5:9])
+        and argv[7] == str(state["uid"]).encode()
+        and argv[8] == str(state["gid"]).encode()
+    )
+    fields = _proc_fields(Path(f"/proc/{child.pid}/status"))
+    uid, gid = state["uid"], state["gid"]
+    if not isinstance(uid, int) or not isinstance(gid, int):
+        raise DiagnosticError(_SHORTCUT_ERROR)
+    _confined_credentials(fields, uid, gid)
+    _shortcut_require(
+        condition=fields.get("CapBnd", "").strip() == "0000000000000000"
+        and "0" not in fields.get("Groups", "").split()
+        and re.fullmatch(rb"(?:[1-9][0-9]*(?:,[1-9][0-9]*)*)?", argv[9]) is not None
+        and set(argv[9].decode().split(",")) - {""}
+        == set(fields.get("Groups", "").split())
+        # Linux changes proc ownership to root for a nondumpable app process.
+        and Path(f"/proc/{child.pid}/fd").stat().st_uid == 0
+    )
+    _root_observation_bytes(
+        Path(__file__).with_name("stock_shortcut_worker.py"), 1024 * 1024
+    )
+    _root_observation_bytes(Path("/opt/gow-full-x86/stock_shortcut_worker.py"), 4096)
+    return child, identity
+
+
+def _shortcut_target(state: dict[str, object]) -> None:
+    events = _shortcut_events(state["events"])
+    kernel_name = state["sysname"]
+    _shortcut_require(
+        condition=isinstance(kernel_name, str)
+        and re.fullmatch(r"input[0-9]+", kernel_name) is not None
+    )
+    if not isinstance(kernel_name, str):
+        raise DiagnosticError(_SHORTCUT_ERROR)
+    event, devt = device_identity(kernel_name)
+    node = Path("/dev/input") / event
+    info = node.lstat()
+    _shortcut_require(
+        condition=state["event"] == str(node)
+        and type(state["devt"]) is int
+        and state["devt"] == devt
+        and stat.S_ISCHR(info.st_mode)
+        and info.st_rdev == devt
+        and info.st_uid == 0
+        and not info.st_mode & 0o002
+        and state["node_identity"] == list(node_identity(info))
+    )
+    descriptor = os.open(
+        node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    )
+    try:
+        _shortcut_require(
+            condition=node_identity(os.fstat(descriptor)) == node_identity(info)
+        )
+        name = bytearray(256)
+        fcntl.ioctl(descriptor, 0x81004506, name, True)  # noqa: FBT003
+        _shortcut_require(condition=name.split(b"\0", 1)[0] == b"evmapy")
+        expected_types = [0, *(int(key) for key, codes in events.items() if codes)]
+        _shortcut_require(
+            condition=_keyboard_bits(descriptor, 0x80084520, 8) == expected_types
+            and _keyboard_bits(descriptor, 0x80604521, 96) == events["1"]
+            and _keyboard_bits(descriptor, 0x80084522, 8) == events["2"]
+        )
+    finally:
+        os.close(descriptor)
+    _shortcut_require(condition=node_identity(node.lstat()) == node_identity(info))
+
+
+def _shortcut_owned_admission(state: dict[str, object]) -> None:  # noqa: PLR0915 - independently reobserve root publication, actual kernel caps and unchanged stock admission.
+    """Reobserve the root route, final kernel union and actual stock loop membership."""
+    events = _shortcut_events(state["events"])
+    if not any(events.values()):
+        _shortcut_require(condition=not os.path.lexists(ORDINARY_ROOT / ROUTE_NAME))
+        return
+    path = ORDINARY_ROOT / ROUTE_NAME
+    payload, identity = _root_observation_bytes(path, _KEYBOARD_LIMIT)
+    route = load_route(str(state["event"]))
+    _shortcut_require(condition=route is not None)
+    if route is None:
+        raise DiagnosticError(_SHORTCUT_ERROR)
+    _shortcut_require(
+        condition=route.get("schema") == 1
+        and route.get("generation") == state["generation"]
+        and route.get("child") == state["child"]
+        and route.get("uid") == state["uid"]
+        and route.get("node_identity") == state["node_identity"]
+        and route.get("sysname") == state["sysname"]
+        and route.get("events") == events
+    )
+    final = object_value(route.get("final"))
+    final_path = Path(str(final.get("node")))
+    info = final_path.stat(follow_symlinks=False)
+    _shortcut_require(
+        condition=stat.S_ISCHR(info.st_mode)
+        and info.st_uid == 0
+        and final.get("node_identity") == list(node_identity(info))
+    )
+    descriptor = os.open(
+        final_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    )
+    try:
+        actual = {
+            "1": _keyboard_bits(descriptor, 0x80604521, 96),
+            "2": _keyboard_bits(descriptor, 0x80084522, 8),
+        }
+        _shortcut_require(
+            condition=node_identity(os.fstat(descriptor)) == node_identity(info)
+            and actual == final.get("events")
+            and actual["2"] == [0, 1, 8]
+            and all(set(codes) <= set(actual[kind]) for kind, codes in events.items())
+        )
+    finally:
+        os.close(descriptor)
+    with contextlib.ExitStack() as handles:
+        daemon, _identity = _keyboard_process(final.get("process"), handles)
+        number = final.get("creator_fd")
+        _shortcut_require(condition=type(number) is int)
+        if not isinstance(number, int):
+            raise DiagnosticError(_SHORTCUT_ERROR)
+        duplicate = daemon.duplicate(number)
+        try:
+            _shortcut_require(condition=sysname(duplicate) == final.get("sysname"))
+        finally:
+            os.close(duplicate)
+        address = route.get("bus_address")
+        _shortcut_require(condition=isinstance(address, str))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                "-m",
+                "batocera_gow.runtime.native_keyboard",
+                "details",
+            ],
+            env={"PATH": os.defpath, "DBUS_SYSTEM_BUS_ADDRESS": str(address)},
+            cwd=RUNTIME_ROOT,
+            capture_output=True,
+            check=True,
+            timeout=3,
+        )
+        details = object_value(json.loads(result.stdout))
+        _shortcut_require(
+            condition=len(result.stdout) <= _KEYBOARD_LIMIT
+            and details.get("pid") == daemon.pid
+            and details.get("uid") == state["uid"]
+        )
+        mappings = details.get("mappings")
+        context = details.get("context")
+        _shortcut_require(
+            condition=isinstance(mappings, list)
+            and isinstance(context, list)
+            and len(context) == _PAIR_SIZE
+            and isinstance(context[0], str)
+            and isinstance(context[1], dict)
+        )
+        if not isinstance(mappings, list):
+            raise DiagnosticError(_SHORTCUT_ERROR)
+        matching = [
+            item
+            for item in mappings
+            if isinstance(item, list)
+            and len(item) == _PAIR_SIZE
+            and isinstance(item[0], list)
+            and item[0]
+            and item[0][0] == state["event"]
+        ]
+        _shortcut_require(condition=len(matching) == 1)
+        associations = matching[0][1]
+        _shortcut_require(
+            condition=isinstance(associations, list)
+            and len(associations) == _PAIR_SIZE
+            and isinstance(associations[0], dict)
+            and isinstance(associations[1], dict)
+        )
+        if (
+            not isinstance(associations, list)
+            or not isinstance(associations[0], dict)
+            or not isinstance(associations[1], dict)
+        ):
+            raise DiagnosticError(_SHORTCUT_ERROR)
+        expected = {
+            str(key): value
+            for key, value in associations[0].items()
+            if str(key).isdigit() and int(str(key)) in events["1"]
+        }
+        _shortcut_require(
+            condition=associations[1] == expected
+            and all(isinstance(value, str) for value in expected.values())
+            and daemon.valid()
+        )
+    _shortcut_require(
+        condition=_root_observation_bytes(path, _KEYBOARD_LIMIT) == (payload, identity)
+    )
+
+
+@contextlib.contextmanager
+def _shortcut_snapshot(  # noqa: PLR0915 - one pinned generation must remain live through the complete before/after audit.
+    *, uid: int, gid: int, uinput: os.stat_result, expected_init: object
+) -> Iterator[dict[str, object]]:
+    """Hold real process pins and reread root publication around the whole audit."""
+    path = Path(_SHORTCUT_STATE)
+    payload, publication = _shortcut_state_bytes()
+    state = object_value(json.loads(payload))
+    phase = state.get("phase")
+    generation = state.get("generation")
+    _shortcut_require(
+        condition=type(state.get("schema")) is int
+        and state["schema"] == 1
+        and type(generation) is int
+        and 0 <= generation < (1 << 64)
+        and type(state.get("uid")) is int
+        and state["uid"] == uid
+        and type(state.get("gid")) is int
+        and state["gid"] == gid
+        and uid > 0
+        and gid > 0
+        and phase in ("inactive", "running", "stopped")
+        and set(state)
+        == (
+            _SHORTCUT_BASE_KEYS | _SHORTCUT_RUNNING_KEYS
+            if phase == "running"
+            else _SHORTCUT_BASE_KEYS
+        )
+    )
+    with contextlib.ExitStack() as handles:
+        init, init_fd = _pin_native_init(expected_init, handles)
+        child: OwnedProcess | None = None
+        identity: dict[str, int] | None = None
+        if phase == "running":
+            child, identity = _shortcut_child(state, init, handles)
+            events = _shortcut_events(state["events"])
+            creator = state["creator"]
+            output = state["output"]
+            _shortcut_require(
+                condition=output in ("usable", "inactive-no-output", "action-only")
+                and (output == "usable") == bool(events["1"] or events["2"])
+            )
+            grant = state["grant_path"]
+            _shortcut_require(
+                condition=isinstance(grant, str)
+                and grant.startswith(str(path.parent) + "/")
+                and Path(grant).name == "uinput"
+                and ".." not in Path(grant).parts
+                and not os.path.lexists(grant)
+            )
+            grant_identity = state["grant_identity"]
+            _shortcut_require(
+                condition=isinstance(grant_identity, list)
+                and len(grant_identity) == _SHORTCUT_NODE_IDENTITY_FIELDS
+                and all(type(item) is int and item >= 0 for item in grant_identity)
+                and grant_identity[2] == os.makedev(10, 223)
+            )
+            numbers: list[int] = []
+            for entry in Path(f"/proc/{child.pid}/fd").iterdir():
+                number = int(entry.name)
+                info = entry.stat()
+                if number > _STANDARD_ERROR_DESCRIPTOR:
+                    fdinfo = _proc_fields(Path(f"/proc/{child.pid}/fdinfo/{number}"))
+                    _shortcut_require(
+                        condition=bool(int(fdinfo.get("flags", "0"), 8) & os.O_CLOEXEC)
+                    )
+                _shortcut_require(
+                    condition=not (
+                        stat.S_ISDIR(info.st_mode)
+                        and str(entry.readlink()).removesuffix(" (deleted)")
+                        == str(Path(str(grant)).parent)
+                    )
+                )
+                if stat.S_ISCHR(info.st_mode) and info.st_rdev == uinput.st_rdev:
+                    numbers.append(number)
+                    _shortcut_require(
+                        condition=type(creator) is int
+                        and number == creator
+                        and info.st_nlink == 0
+                        and info.st_rdev == os.makedev(10, 223)
+                        and list(node_identity(info)) == state["grant_identity"]
+                        and str(entry.readlink()) == str(grant) + " (deleted)"
+                    )
+            if creator is None:
+                _shortcut_require(
+                    condition=not numbers
+                    and output != "usable"
+                    and all(
+                        state[key] is None
+                        for key in (
+                            "sysname",
+                            "event",
+                            "devt",
+                            "node_identity",
+                        )
+                    )
+                )
+            else:
+                _shortcut_require(
+                    condition=type(creator) is int and numbers == [creator]
+                )
+                if not isinstance(creator, int):
+                    raise DiagnosticError(_SHORTCUT_ERROR)
+                before = _keyboard_creators(uinput)
+                duplicate = child.duplicate(creator)
+                try:
+                    _shortcut_require(
+                        condition=list(node_identity(os.fstat(duplicate)))
+                        == state["grant_identity"]
+                    )
+                    _shortcut_require(condition=sysname(duplicate) == state["sysname"])
+                    _shortcut_require(condition=os.fstat(duplicate).st_nlink == 0)
+                finally:
+                    os.close(duplicate)
+                _shortcut_require(condition=_keyboard_creators(uinput) == before)
+                _shortcut_target(state)
+                _shortcut_owned_admission(state)
+        yield dict(state)
+        if child is not None:
+            _shortcut_require(
+                condition=child.valid()
+                and _keyboard_process_identity(child.pid) == identity
+            )
+            _shortcut_child(state, init, handles)
+            if state["sysname"] is not None:
+                _shortcut_target(state)
+                _shortcut_owned_admission(state)
+        _check_native_init(init, init_fd)
+        final_payload, final_publication = _shortcut_state_bytes()
+        _shortcut_require(
+            condition=(final_payload, final_publication) == (payload, publication)
+        )
+
+
+def stock_shortcut_service_observation(
+    *, uid: int, gid: int, uinput: os.stat_result, expected_init: object
+) -> dict[str, object]:
+    """Observe one root-published generation without trusting application claims."""
+    with (
+        stock_shortcut_inspection(),
+        _shortcut_snapshot(
+            uid=uid, gid=gid, uinput=uinput, expected_init=expected_init
+        ) as observed,
+    ):
+        return observed
+
+
+def _suite_creator_pairs(uinput: os.stat_result) -> list[tuple[int, int]]:
+    """Independently admit only the fixed root-owned suite pad creator pair."""
+    path = Path("/run/gow-full-x86-native/suite-pad.json")
+    if not os.path.lexists(path):
+        return []
+    payload, publication = _root_observation_bytes(path, _KEYBOARD_LIMIT)
+    info = path.lstat()
+    _shortcut_require(
+        condition=info.st_uid == info.st_gid == 0
+        and stat.S_IMODE(info.st_mode) == _ROOT_PUBLICATION_MODE
+        and [info.st_dev, info.st_ino] == publication
+    )
+    state = object_value(json.loads(payload))
+    if state.get("phase") == "stopped":
+        _shortcut_require(condition=set(state) == {"phase"})
+        return []
+    _shortcut_require(
+        condition=state.get("phase") == "running"
+        and state.get("creator") == 1
+        and state.get("definition")
+        == json.loads((RUNTIME_ROOT / "suite-gamepad.json").read_bytes())
+    )
+    source = object_value(state["source"])
+    node_path = source.get("node")
+    _shortcut_require(
+        condition=isinstance(node_path, str)
+        and node_path.startswith("/dev/input/event")
+    )
+    if not isinstance(node_path, str):
+        raise DiagnosticError(_SHORTCUT_ERROR)
+    node = Path(node_path)
+    node_info = node.stat(follow_symlinks=False)
+    _shortcut_require(
+        condition=stat.S_ISCHR(node_info.st_mode)
+        and list(node_identity(node_info)) == state.get("node_identity")
+        and source.get("source_pid") == 1
+        and source.get("name") == "GoW native regression gamepad"
+    )
+    descriptors = state.get("creator_fds")
+    _shortcut_require(
+        condition=isinstance(descriptors, list)
+        and len(descriptors) == _PAIR_SIZE
+        and all(type(number) is int for number in descriptors)
+        and len(set(descriptors)) == _PAIR_SIZE
+    )
+    if not isinstance(descriptors, list):
+        raise DiagnosticError(_SHORTCUT_ERROR)
+    pairs: list[tuple[int, int]] = []
+    actor = OwnedProcess(1)
+    try:
+        _shortcut_require(condition=actor.start == state.get("creator_start"))
+        for number in descriptors:
+            if not isinstance(number, int):
+                raise DiagnosticError(_SHORTCUT_ERROR)
+            duplicate = actor.duplicate(number)
+            try:
+                _shortcut_require(
+                    condition=node_identity(os.fstat(duplicate))
+                    == node_identity(uinput)
+                    and sysname(duplicate) == source.get("sysname")
+                )
+            finally:
+                os.close(duplicate)
+            pairs.append((1, number))
+        _shortcut_require(
+            condition=device_identity(str(source["sysname"]))
+            == (node.name, node_info.st_rdev)
+        )
+    finally:
+        actor.close()
+    final_payload, final_publication = _root_observation_bytes(path, _KEYBOARD_LIMIT)
+    _shortcut_require(
+        condition=(final_payload, final_publication) == (payload, publication)
+    )
+    return pairs
+
+
+def _native_creator_audit(  # noqa: PLR0913 - explicit identities and the owning stack delimit this all-process audit.
+    *,
+    uinput: os.stat_result,
+    daemon: int,
+    final: dict[str, object],
+    shortcut: dict[str, object],
+    observed_creators: list[tuple[int, int]] | None,
+    handles: contextlib.ExitStack,
+) -> None:
+    """Close the all-process set before duplicating either fixed final creator."""
+    observed = _keyboard_creators(uinput)
+    expected = list(observed_creators or [])
+    suite_pairs = _suite_creator_pairs(uinput)
+    for pair in suite_pairs:
+        if pair not in expected:
+            expected.append(pair)
+    shortcut_pair: tuple[int, int] | None = None
+    if shortcut.get("phase") == "running" and type(shortcut.get("creator")) is int:
+        child = object_value(shortcut["child"])
+        pid, number = child.get("pid"), shortcut["creator"]
+        if not isinstance(pid, int) or not isinstance(number, int):
+            raise DiagnosticError(_SHORTCUT_ERROR)
+        shortcut_pair = pid, number
+    if observed_creators is None:
+        final_pairs = [
+            pair
+            for pair in observed
+            if pair[0] in (1, daemon) and pair not in suite_pairs
+        ]
+        _shortcut_require(
+            condition=len(final_pairs) == _FINAL_CREATOR_COUNT
+            and {pid for pid, _number in final_pairs} == {1, daemon}
+        )
+        expected.extend(final_pairs)
+    else:
+        final_pairs = [
+            pair
+            for pair in expected
+            if pair[0] in (1, daemon) and pair not in suite_pairs
+        ]
+    if shortcut_pair is not None and shortcut_pair not in expected:
+        expected.append(shortcut_pair)
+    _shortcut_require(
+        condition=observed == sorted(expected) and len(set(expected)) == len(expected)
+    )
+    for pid, number in final_pairs:
+        try:
+            actor = OwnedProcess(pid)
+        except ProcessLookupError as error:
+            message = "Native app identity changed during inspection"
+            raise DiagnosticError(message) from error
+        handles.callback(actor.close)
+        original = Path(f"/proc/{pid}/fd/{number}").stat()
+        _shortcut_require(condition=node_identity(original) == node_identity(uinput))
+        duplicate = actor.duplicate(number)
+        try:
+            _shortcut_require(condition=sysname(duplicate) == final.get("sysname"))
+        finally:
+            os.close(duplicate)
+    _shortcut_require(condition=_keyboard_creators(uinput) == observed)
+
+
+def _native_exited_applications(
+    identities: dict[int, tuple[int, int, int]],
+    roots: tuple[int, int],
+    shortcut_pid: object,
+) -> set[int]:
+    """Revalidate pinned lifetimes, omitting only positively exited optional apps.
+
+    The caller keeps every descriptor open through this check and the init audit.
+    Missing proc metadata alone never proves that the pinned process exited.
+    """
+    exited_pids: set[int] = set()
+    for pid, (parent, start, descriptor) in identities.items():
+        exited = bool(select.select([descriptor], [], [], 0)[0])
+        if exited and pid not in roots and pid != shortcut_pid:
+            exited_pids.add(pid)
+            continue
+        try:
+            current_identity = None if exited else process_identity(pid)
+        except FileNotFoundError:
+            if (
+                pid not in roots
+                and pid != shortcut_pid
+                and select.select([descriptor], [], [], 0)[0]
+            ):
+                exited_pids.add(pid)
+                continue
+            raise
+        if exited or current_identity != (parent, start):
+            message = "Native app identity changed during inspection"
+            raise DiagnosticError(message)
+    return exited_pids
+
+
+def native_application_credentials(  # noqa: C901, PLR0913 - keep app/init gates and the final creator audit in one pinned lifetime.
+    status: dict[str, object],
+    uid: int,
+    gid: int,
+    uinput: os.stat_result,
+    expected_init: object,
+    *,
+    shortcut: dict[str, object] | None = None,
+    observe_creators: "Callable[[], list[tuple[int, int]]] | None" = None,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Pin confined native actors and the sole final evdev creator."""
+    if shortcut is None:
+        with stock_shortcut_inspection():
+            if os.path.lexists(Path(_SHORTCUT_STATE)):
+                with _shortcut_snapshot(
+                    uid=uid, gid=gid, uinput=uinput, expected_init=expected_init
+                ) as observed:
+                    return native_application_credentials(
+                        status=status,
+                        uid=uid,
+                        gid=gid,
+                        uinput=uinput,
+                        expected_init=expected_init,
+                        shortcut=observed,
+                        observe_creators=observe_creators,
+                    )
+            return native_application_credentials(
+                status=status,
+                uid=uid,
+                gid=gid,
+                uinput=uinput,
+                expected_init=expected_init,
+                shortcut={},
+                observe_creators=observe_creators,
+            )
+    shortcut_child = (
+        object_value(shortcut["child"]) if shortcut.get("phase") == "running" else {}
+    )
+    shortcut_pid = shortcut_child.get("pid")
+    shortcut_creator = shortcut.get("creator")
+    roots, final = _native_roots(status, gid)
+    daemon, _compositor = roots
+    with contextlib.ExitStack() as handles:
+        init_identity, init_descriptor = _pin_native_init(expected_init, handles)
+        credentials, identities, _legacy_roots = _application_snapshot(
+            set(roots),
+            uid,
+            gid,
+            handles,
+            selection="native-live",
+        )
+        if not set(roots).issubset(identities):
+            message = "Native display/input roots are no longer live"
+            raise DiagnosticError(message)
+        actors: list[dict[str, object]] = []
+        for credential in credentials:
+            pid = credential["pid"]
+            if not isinstance(pid, int) or pid not in identities:
+                message = "Native application identity was not pinned"
+                raise DiagnosticError(message)
+            _native_ancestry(pid, (*roots, 1), identities)
+            try:
+                retained = _native_creator(credential, uinput=uinput)
+            except FileNotFoundError:
+                descriptor = identities[pid][2]
+                if (
+                    pid not in roots
+                    and pid != shortcut_pid
+                    and select.select([descriptor], [], [], 0)[0]
+                ):
+                    continue
+                raise
+            if pid == daemon:
+                if len(retained) != 1:
+                    message = "Stock service lacks its sole retained creator"
+                    raise DiagnosticError(message)
+                actors.append(
+                    {
+                        "pid": pid,
+                        "parent_pid": identities[pid][0],
+                        "start_time_ticks": identities[pid][1],
+                        "retained_creator": True,
+                        "raw_node_authority": False,
+                    }
+                )
+            elif pid == shortcut_pid:
+                expected = [] if shortcut_creator is None else [shortcut_creator]
+                _shortcut_require(condition=retained == expected)
+            elif retained:
+                message = "Non-service native process retained UInput"
+                raise DiagnosticError(message)
+        _native_final_admission(status, roots, final, identities)
+        observed_creators = observe_creators() if observe_creators is not None else None
+        _native_creator_audit(
+            uinput=uinput,
+            daemon=daemon,
+            final=final,
+            shortcut=shortcut,
+            observed_creators=observed_creators,
+            handles=handles,
+        )
+        exited_pids = _native_exited_applications(
+            identities=identities, roots=roots, shortcut_pid=shortcut_pid
+        )
+        _check_native_init(init_identity, init_descriptor)
+        return (
+            [
+                credential
+                for credential in credentials
+                if credential["pid"] not in exited_pids
+            ]
+            if exited_pids
+            else credentials,
+            actors,
+        )
+
+
+def _keyboard_require(*, condition: bool) -> None:
+    if not condition:
+        raise DiagnosticError(_KEYBOARD_ERROR)
+
+
+def _root_observation_bytes(
+    path: Path, limit: int, *, parent_identity: object = None
+) -> tuple[bytes, list[int]]:
+    """Read root bytes beneath root ancestry or an exact pinned control directory."""
+    with contextlib.ExitStack() as handles:
+        directory: int | None = None
+        if parent_identity is None:
+            for parent in path.parents:
+                info = parent.lstat()
+                _keyboard_require(
+                    condition=stat.S_ISDIR(info.st_mode)
+                    and info.st_uid == 0
+                    and not info.st_mode & 0o022
+                )
+        else:
+            directory = os.open(
+                path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+            handles.callback(os.close, directory)
+            info = os.fstat(directory)
+            _keyboard_require(
+                condition=info.st_uid == 0
+                and not info.st_mode & 0o022
+                and parent_identity
+                == [
+                    info.st_dev,
+                    info.st_ino,
+                    stat.S_IFMT(info.st_mode),
+                    info.st_uid,
+                    info.st_gid,
+                ]
+            )
+        descriptor = os.open(
+            path=path.name if directory is not None else path,
+            flags=os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+        handles.callback(os.close, descriptor)
+        before = os.fstat(descriptor)
+        _keyboard_require(
+            condition=stat.S_ISREG(before.st_mode)
+            and before.st_uid == 0
+            and before.st_nlink == 1
+            and not before.st_mode & 0o022
+            and 0 < before.st_size <= limit
+        )
+        payload = os.read(descriptor, limit + 1)
+        after = os.fstat(descriptor)
+        current = (
+            path.lstat()
+            if directory is None
+            else os.stat(path=path.name, dir_fd=directory, follow_symlinks=False)
+        )
+        _keyboard_require(
+            condition=len(payload) == before.st_size
+            and all(
+                getattr(before, key) == getattr(after, key)
+                for key in (
+                    "st_dev",
+                    "st_ino",
+                    "st_size",
+                    "st_mode",
+                    "st_uid",
+                    "st_gid",
+                    "st_nlink",
+                    "st_mtime_ns",
+                    "st_ctime_ns",
+                )
+            )
+            and (current.st_dev, current.st_ino) == (before.st_dev, before.st_ino)
+        )
+        return payload, [before.st_dev, before.st_ino]
+
+
+def _keyboard_binding(value: object, expected_init: object) -> dict[str, object]:
+    _keyboard_require(condition=isinstance(value, dict))
+    binding = object_value(value)
+    _keyboard_require(
+        condition=set(binding) == _KEYBOARD_BINDING_KEYS
+        and type(binding.get("schema")) is int
+        and binding["schema"] == 1
+        and binding.get("init") == expected_init
+    )
+    build_id = binding.get("build_id")
+    _keyboard_require(
+        condition=isinstance(build_id, str)
+        and re.fullmatch(r"[0-9a-f]{32}", build_id) is not None
+    )
+    container = binding.get("container_id")
+    _keyboard_require(
+        condition=isinstance(container, str)
+        and re.fullmatch(r"[0-9a-f]{64}", container) is not None
+    )
+    image = binding.get("image")
+    _keyboard_require(
+        condition=isinstance(image, str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None
+    )
+    for key in ("run_id", "token"):
+        item = binding.get(key)
+        _keyboard_require(
+            condition=isinstance(item, str)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", item) is not None
+        )
+    for key in ("home", "control"):
+        identity = binding.get(key)
+        _keyboard_require(
+            condition=isinstance(identity, list)
+            and len(identity) == _KEYBOARD_IDENTITY_FIELDS
+            and all(type(item) is int and item >= 0 for item in identity)
+        )
+    return binding
+
+
+def _keyboard_process_identity(pid: int) -> dict[str, int]:
+    parent, start = process_identity(pid)
+    namespace = Path(f"/proc/{pid}/ns/pid").stat()
+    executable = Path(f"/proc/{pid}/exe").stat()
+    return {
+        "pid": pid,
+        "parent": parent,
+        "start": start,
+        "pid_namespace_device": namespace.st_dev,
+        "pid_namespace_inode": namespace.st_ino,
+        "executable_device": executable.st_dev,
+        "executable_inode": executable.st_ino,
+    }
+
+
+def _keyboard_process(
+    value: object, handles: contextlib.ExitStack
+) -> tuple[OwnedProcess, dict[str, int]]:
+    expected = object_value(value)
+    pid = expected.get("pid")
+    _keyboard_require(condition=type(pid) is int and pid > 0)
+    if not isinstance(pid, int):
+        raise DiagnosticError(_KEYBOARD_ERROR)
+    process = OwnedProcess(pid)
+    handles.callback(process.close)
+    observed = _keyboard_process_identity(pid)
+    _keyboard_require(
+        condition=all(
+            type(expected.get(key)) is int and expected[key] == item
+            for key, item in observed.items()
+        )
+        and observed["parent"] in (0, 1)
+        and process.valid()
+    )
+    return process, observed
+
+
+def _keyboard_creators(uinput: os.stat_result) -> list[tuple[int, int]]:
+    """Enumerate every actual proc FD, including init, root actors and this reader."""
+    observed: list[tuple[int, int]] = []
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            for descriptor in (process / "fd").iterdir():
+                try:
+                    info = descriptor.stat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISCHR(info.st_mode) and info.st_rdev == uinput.st_rdev:
+                    observed.append((int(process.name), int(descriptor.name)))
+        except FileNotFoundError:
+            continue
+    return sorted(observed)
+
+
+def _keyboard_metadata(value: object, devt: int) -> dict[str, object]:
+    metadata = object_value(value)
+    path = Path(f"/run/udev/data/c{os.major(devt)}:{os.minor(devt)}")
+    _keyboard_require(condition=metadata.get("path") == str(path))
+    payload, identity = _root_observation_bytes(path, 4096)
+    _keyboard_require(
+        condition=metadata.get("identity") == identity
+        and metadata.get("bytes") == payload.decode("ascii")
+    )
+    return metadata
+
+
+def _keyboard_bits(descriptor: int, request: int, size: int) -> list[int]:
+    data = bytearray(size)
+    fcntl.ioctl(descriptor, request, data, True)  # noqa: FBT003 - mutable ioctl buffer.
+    return [bit for bit in range(size * 8) if data[bit // 8] & (1 << (bit % 8))]
+
+
+def _keyboard_device(
+    value: object, *, raw: bool, phase: str, name: str | None = None
+) -> dict[str, object]:
+    source = object_value(value)
+    kernel_name = source.get("sysname")
+    _keyboard_require(
+        condition=isinstance(kernel_name, str)
+        and re.fullmatch(r"input[0-9]+", kernel_name) is not None
+    )
+    if not isinstance(kernel_name, str):
+        raise DiagnosticError(_KEYBOARD_ERROR)
+    event, devt = device_identity(kernel_name)
+    node = Path("/dev/input") / event
+    info = node.lstat()
+    _keyboard_require(
+        condition=source.get("node") == str(node)
+        and type(source.get("devt")) is int
+        and source["devt"] == devt
+        and stat.S_ISCHR(info.st_mode)
+        and info.st_rdev == devt
+        and info.st_uid == 0
+        and not info.st_mode & 0o002
+        and source.get("node_identity") == list(node_identity(info))
+    )
+    metadata = _keyboard_metadata(source.get("metadata"), devt)
+    if raw:
+        records = str(metadata["bytes"]).splitlines()
+        _keyboard_require(
+            condition="E:LIBINPUT_IGNORE_DEVICE=1" in records
+            and "E:ID_SEAT=" + str(name) in records
+        )
+    descriptor = os.open(
+        node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    )
+    try:
+        _keyboard_require(
+            condition=node_identity(os.fstat(descriptor)) == node_identity(info)
+        )
+        data = bytearray(256)
+        fcntl.ioctl(descriptor, 0x81004506, data, True)  # noqa: FBT003
+        actual_name = data.split(b"\0", 1)[0].decode("utf-8")
+        _keyboard_require(condition=actual_name == name)
+        if raw:
+            _keyboard_require(
+                condition=source.get("name") == name
+                and source.get("capabilities") == {"0": [0, 1], "1": [139]}
+                and _keyboard_bits(descriptor, 0x80084520, 8) == [0, 1]
+                and _keyboard_bits(descriptor, 0x80604521, 96) == [139]
+            )
+        else:
+            _keyboard_require(
+                condition=source.get("relative_capabilities") == [0, 1, 8]
+                and _keyboard_bits(descriptor, 0x80084522, 8) == [0, 1, 8]
+            )
+        pressed = _keyboard_bits(descriptor, 0x80604518, 96)
+        expected_key = 139 if raw else 57
+        _keyboard_require(
+            condition=pressed == ([expected_key] if phase == "down" else [])
+        )
+    finally:
+        os.close(descriptor)
+    _keyboard_require(condition=node_identity(node.lstat()) == node_identity(info))
+    return source
+
+
+def _keyboard_absent(holder: object, source: object) -> None:
+    if holder is not None:
+        identity = object_value(holder)
+        pid, start = identity.get("pid"), identity.get("start")
+        _keyboard_require(
+            condition=type(pid) is int and pid > 1 and type(start) is int and start > 0
+        )
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
+        else:
+            fields = text[text.rindex(")") + 2 :].split()
+            _keyboard_require(condition=int(fields[_PROC_START_FIELD]) != start)
+    if source is not None:
+        previous = object_value(source)
+        kernel_name, node = previous.get("sysname"), previous.get("node")
+        _keyboard_require(
+            condition=isinstance(kernel_name, str)
+            and re.fullmatch(r"input[0-9]+", kernel_name) is not None
+            and isinstance(node, str)
+            and re.fullmatch(r"/dev/input/event[0-9]+", node) is not None
+        )
+        metadata = object_value(previous.get("metadata"))
+        devt = previous.get("devt")
+        _keyboard_require(condition=type(devt) is int and devt >= 0)
+        if not isinstance(devt, int):
+            raise DiagnosticError(_KEYBOARD_ERROR)
+        metadata_path = f"/run/udev/data/c{os.major(devt)}:{os.minor(devt)}"
+        _keyboard_require(condition=metadata.get("path") == metadata_path)
+        for path in (
+            Path(f"/sys/devices/virtual/input/{kernel_name}"),
+            Path(str(node)),
+            Path(metadata_path),
+        ):
+            _keyboard_require(condition=not os.path.lexists(path))
+
+
+def _keyboard_holder(
+    receipt: dict[str, object],
+    init: dict[str, int],
+    handles: contextlib.ExitStack,
+) -> tuple[OwnedProcess, dict[str, int], dict[str, object]]:
+    holder_value = object_value(receipt.get("holder"))
+    holder, identity = _keyboard_process(holder_value, handles)
+    _keyboard_require(condition=holder.pid > 1 and holder.parent == 1)
+    _keyboard_require(
+        condition=node_identity(Path(f"/proc/{holder.pid}/cwd").stat())
+        == node_identity(Path("/opt/gow-full-x86").stat())
+    )
+    with Path(f"/proc/{holder.pid}/cmdline").open("rb") as stream:
+        command = stream.read(_MAX_INIT_COMMAND_BYTES + 1)
+    argv = command.rstrip(b"\0").split(b"\0")
+    _keyboard_require(
+        condition=len(command) <= _MAX_INIT_COMMAND_BYTES
+        and len(argv) == _KEYBOARD_HOLDER_ARGC
+        and argv[:4]
+        == [
+            sys.executable.encode(),
+            b"-m",
+            b"batocera_gow.runtime.native_keyboard",
+            b"holder",
+        ]
+        and argv[4].isdigit()
+        and holder_value.get("command") == [item.decode() for item in argv]
+    )
+    _keyboard_require(
+        condition=identity["pid_namespace_device"] == init["pid_namespace_device"]
+        and identity["pid_namespace_inode"] == init["pid_namespace_inode"]
+        and identity["executable_device"] == init["executable_device"]
+        and identity["executable_inode"] == init["executable_inode"]
+    )
+    credentials = _proc_fields(Path(f"/proc/{holder.pid}/status"))
+    _confined_credentials(credentials, 0, 0)
+    _keyboard_require(
+        condition=credentials.get("CapBnd", "").strip() == "0000000000000000"
+        and credentials.get("Groups", "").split() in ([], ["0"])
+        and type(holder_value.get("dumpable")) is int
+        and holder_value["dumpable"] == 0
+        and holder_value.get("credentials")
+        == {
+            key: credentials.get(key, "").strip()
+            for key in (*_CREDENTIAL_KEYS, "CapBnd")
+        }
+    )
+    return holder, identity, holder_value
+
+
+def _keyboard_directory_pins(binding: dict[str, object]) -> None:
+    for key, path in (
+        ("home", Path("/home/retro")),
+        ("control", Path("/home/retro/.native-control")),
+    ):
+        info = path.lstat()
+        _keyboard_require(
+            condition=stat.S_ISDIR(info.st_mode)
+            and binding.get(key)
+            == [
+                info.st_dev,
+                info.st_ino,
+                stat.S_IFMT(info.st_mode),
+                info.st_uid,
+                info.st_gid,
+            ]
+        )
+        if key == "control":
+            _keyboard_require(condition=info.st_uid == 0 and not info.st_mode & 0o022)
+
+
+def _keyboard_final(
+    receipt: dict[str, object],
+    status: dict[str, object],
+    phase: str,
+    handles: contextlib.ExitStack,
+) -> tuple[dict[str, object], OwnedProcess, OwnedProcess]:
+    final = _keyboard_device(
+        receipt.get("final"), raw=False, phase=phase, name="batocera hotkeys"
+    )
+    gid = status.get("app_gid")
+    _keyboard_require(condition=type(gid) is int and gid > 0)
+    if not isinstance(gid, int):
+        raise DiagnosticError(_KEYBOARD_ERROR)
+    roots, published_final = _native_roots(status, gid)
+    daemon = OwnedProcess(roots[0])
+    handles.callback(daemon.close)
+    compositor = OwnedProcess(roots[1])
+    handles.callback(compositor.close)
+    _keyboard_require(
+        condition=final.get("source_pid") == daemon.pid
+        and final.get("start") == daemon.start == status.get("final_source_start")
+        and all(
+            final.get(key) == published_final.get(key)
+            for key in ("sysname", "node", "name")
+        )
+        and final.get("compositor_pid") == compositor.pid
+        and final.get("compositor_start")
+        == compositor.start
+        == status.get("compositor_start")
+    )
+    final_node = Path(str(final["node"])).stat()
+    descriptors = final_input_descriptors(compositor.pid, final_node)
+    _keyboard_require(
+        condition=len(descriptors) == 1
+        and descriptors == final.get("input_fds") == status.get("input_fds")
+    )
+    return final, daemon, compositor
+
+
+def _keyboard_creator_observations(
+    expected: list[tuple[OwnedProcess, object, object]],
+    uinput: os.stat_result,
+) -> list[tuple[int, int]]:
+    expected_fds: list[tuple[int, int]] = []
+    for actor, number, _kernel_name in expected:
+        _keyboard_require(condition=type(number) is int and number >= 0)
+        if not isinstance(number, int):
+            raise DiagnosticError(_KEYBOARD_ERROR)
+        expected_fds.append((actor.pid, number))
+    _keyboard_require(
+        condition=len(expected_fds) in _KEYBOARD_CREATOR_COUNTS
+        and len(set(expected_fds)) == len(expected_fds)
+        and _keyboard_creators(uinput) == sorted(expected_fds)
+    )
+    # Close the exact role set before any duplicate, with at most four entries.
+    for actor, number, kernel_name in expected:
+        if not isinstance(number, int):
+            raise DiagnosticError(_KEYBOARD_ERROR)
+        duplicate = actor.duplicate(number)
+        try:
+            info = os.fstat(duplicate)
+            _keyboard_require(
+                condition=stat.S_ISCHR(info.st_mode)
+                and info.st_rdev == uinput.st_rdev
+                and sysname(duplicate) == kernel_name
+            )
+        finally:
+            os.close(duplicate)
+    _keyboard_require(condition=_keyboard_creators(uinput) == sorted(expected_fds))
+    return sorted(expected_fds)
+
+
+@contextlib.contextmanager
+def native_keyboard_inspection() -> Iterator[None]:
+    """Serialize opt-in creator duplication and independent all-process audits.
+
+    The session owner must create the stable root0600 lock before diagnostic
+    startup. This reader never creates or replaces it. Each scope opens its own
+    file description so root threads and separate inspector processes serialize.
+    Only lock acquisition waits, for at most three seconds. A creator mismatch
+    is never retried or exempted.
+
+    Raises:
+        DiagnosticError: If lock authority changes or acquisition times out.
+        OSError: If the existing lock cannot be safely opened.
+    """
+    with _creator_inspection(Path(_KEYBOARD_INSPECTION_LOCK)):
+        yield
+
+
+@contextlib.contextmanager
+def stock_shortcut_inspection(root: Path | None = None) -> Iterator[None]:
+    """Serialize shortcut publication before any optional keyboard lock.
+
+    Args:
+        root: The session owner's explicit runtime directory. Independent readers
+            omit it and inspect only the fixed installed runtime.
+    """
+    path = (
+        Path(_SHORTCUT_INSPECTION_LOCK)
+        if root is None
+        else root / "shortcut-inspection.lock"
+    )
+    state = Path(_SHORTCUT_STATE) if root is None else root / "shortcut-state.json"
+    if not os.path.lexists(path) and not os.path.lexists(state):
+        yield
+        return
+    with _creator_inspection(path, shortcut=True):
+        yield
+
+
+@contextlib.contextmanager
+def _creator_inspection(path: Path, *, shortcut: bool = False) -> Iterator[None]:
+    require = _shortcut_require if shortcut else _keyboard_require
+    for parent in path.parents:
+        info = parent.lstat()
+        require(
+            condition=stat.S_ISDIR(info.st_mode)
+            and info.st_uid == 0
+            and not info.st_mode & 0o022
+        )
+    descriptor = os.open(
+        path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    )
+    try:
+        info = os.fstat(descriptor)
+        require(
+            condition=stat.S_ISREG(info.st_mode)
+            and info.st_uid == info.st_gid == 0
+            and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == _KEYBOARD_PRIVATE_MODE
+        )
+        identity = info.st_dev, info.st_ino
+        deadline = time.monotonic() + _KEYBOARD_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                require(condition=remaining > 0)
+                time.sleep(min(0.01, remaining))
+        require(
+            condition=(path.lstat().st_dev, path.lstat().st_ino) == identity
+            and os.fstat(descriptor).st_nlink == 1
+        )
+        yield
+        require(
+            condition=(path.lstat().st_dev, path.lstat().st_ino) == identity
+            and os.fstat(descriptor).st_nlink == 1
+        )
+    finally:
+        os.close(descriptor)
+
+
+def native_keyboard_observation(
+    status: dict[str, object],
+    uinput: os.stat_result,
+    expected_init: object,
+    binding: object,
+) -> dict[str, object]:
+    """Inspect the root keyboard receipt only with an explicit exact host binding.
+
+    Pins init, supervisor, holder and final daemon, independently reads kernel
+    device/metadata state, and closes every temporary creator duplicate before
+    the second all-process enumeration. App-provided receipt copies are ignored.
+    This observes current state, not historical input delivery or rendered UI.
+
+    Raises:
+        DiagnosticError: If any expected authority, lifetime or state differs.
+        OSError: If a required real kernel or filesystem observation is unavailable.
+    """
+    expected_binding = _keyboard_binding(binding, expected_init)
+    with stock_shortcut_inspection(), native_keyboard_inspection():
+        return _native_keyboard_observation(
+            status=status,
+            uinput=uinput,
+            expected_init=expected_init,
+            expected_binding=expected_binding,
+        )
+
+
+def _keyboard_pending_request(
+    receipt: dict[str, object], expected_binding: dict[str, object]
+) -> tuple[bytes, list[int]] | None:
+    if receipt.get("binding") is not None:
+        _keyboard_require(condition=receipt["binding"] == expected_binding)
+        return None
+    _keyboard_require(
+        condition="binding" in receipt
+        and receipt.get("phase") == "absent"
+        and all(
+            key in receipt and receipt[key] is None
+            for key in ("holder", "source", "client")
+        )
+    )
+    path = Path(_KEYBOARD_REQUEST)
+    payload, identity = _root_observation_bytes(
+        path=path, limit=_MAX_LEASE_BYTES, parent_identity=expected_binding["control"]
+    )
+    info = path.lstat()
+    _keyboard_require(
+        condition=stat.S_IMODE(info.st_mode) == _KEYBOARD_PRIVATE_MODE
+        and info.st_uid == info.st_gid == 0
+        and object_value(json.loads(payload)) == expected_binding
+    )
+    return payload, identity
+
+
+def _native_keyboard_observation(  # noqa: PLR0915 - the locked receipt and live resource observations form one indivisible snapshot.
+    status: dict[str, object],
+    uinput: os.stat_result,
+    expected_init: object,
+    expected_binding: dict[str, object],
+) -> dict[str, object]:
+    path = Path(_KEYBOARD_RECEIPT)
+    payload, receipt_identity = _root_observation_bytes(path, _KEYBOARD_LIMIT)
+    receipt = object_value(json.loads(payload))
+    phase = receipt.get("phase")
+    _keyboard_require(
+        condition=type(receipt.get("schema")) is int
+        and receipt["schema"] == 1
+        and "binding" in receipt
+        and phase in ("absent", "live", "down", "up", "neutral", "withdrawn")
+    )
+    if not isinstance(phase, str):
+        raise DiagnosticError(_KEYBOARD_ERROR)
+    pending_request = _keyboard_pending_request(receipt, expected_binding)
+    with contextlib.ExitStack() as handles:
+        init, init_fd = _pin_native_init(expected_init, handles)
+        shortcut: dict[str, object] = {}
+        if os.path.lexists(Path(_SHORTCUT_STATE)):
+            uid, gid = status.get("app_uid"), status.get("app_gid")
+            _shortcut_require(condition=type(uid) is int and type(gid) is int)
+            if not isinstance(uid, int) or not isinstance(gid, int):
+                raise DiagnosticError(_SHORTCUT_ERROR)
+            shortcut = handles.enter_context(
+                _shortcut_snapshot(
+                    uid=uid, gid=gid, uinput=uinput, expected_init=expected_init
+                )
+            )
+        _keyboard_directory_pins(expected_binding)
+        supervisor, supervisor_identity = _keyboard_process(
+            receipt.get("supervisor"), handles
+        )
+        _keyboard_require(condition=supervisor.pid == 1)
+        final, daemon, compositor = _keyboard_final(
+            receipt=receipt, status=status, phase=phase, handles=handles
+        )
+        expected_creators: list[tuple[OwnedProcess, object, object]] = [
+            (daemon, final.get("creator_fd"), final.get("sysname")),
+            (supervisor, final.get("supervisor_creator_fd"), final.get("sysname")),
+        ]
+        if shortcut.get("phase") == "running" and shortcut.get("creator") is not None:
+            shortcut_actor, _identity = _keyboard_process(shortcut["child"], handles)
+            expected_creators.append(
+                (shortcut_actor, shortcut["creator"], shortcut["sysname"])
+            )
+        holder_identity: dict[str, int] | None = None
+        holder: OwnedProcess | None = None
+        live_source = phase in ("live", "down", "up", "neutral")
+        if live_source:
+            holder, holder_identity, holder_value = _keyboard_holder(
+                receipt=receipt, init=init, handles=handles
+            )
+            source = _keyboard_device(
+                receipt.get("source"),
+                raw=True,
+                phase=phase,
+                name="gow-key-menu-" + str(expected_binding["run_id"]),
+            )
+            expected_creators.append(
+                (holder, holder_value.get("creator_fd"), source["sysname"])
+            )
+        else:
+            _keyboard_require(
+                condition=phase != "absent"
+                or (receipt.get("holder") is None and receipt.get("source") is None)
+            )
+            _keyboard_require(
+                condition=phase != "withdrawn"
+                or (
+                    receipt.get("holder") is not None
+                    and receipt.get("source") is not None
+                )
+            )
+            _keyboard_absent(receipt.get("holder"), receipt.get("source"))
+        expected_fds = _keyboard_creator_observations(expected_creators, uinput)
+        _keyboard_require(
+            condition=supervisor.valid()
+            and daemon.valid()
+            and compositor.valid()
+            and _keyboard_process_identity(1) == supervisor_identity
+        )
+        if holder is not None:
+            _keyboard_require(
+                condition=holder_identity is not None
+                and holder.valid()
+                and _keyboard_process_identity(holder.pid) == holder_identity
+            )
+        _keyboard_device(final, raw=False, phase=phase, name="batocera hotkeys")
+        _keyboard_require(
+            condition=final_input_descriptors(
+                compositor.pid, Path(str(final["node"])).stat()
+            )
+            == final.get("input_fds")
+        )
+        if live_source:
+            _keyboard_device(
+                receipt.get("source"),
+                raw=True,
+                phase=phase,
+                name="gow-key-menu-" + str(expected_binding["run_id"]),
+            )
+        else:
+            _keyboard_absent(receipt.get("holder"), receipt.get("source"))
+        _check_native_init(init, init_fd)
+        final_payload, final_identity = _root_observation_bytes(path, _KEYBOARD_LIMIT)
+        _keyboard_require(
+            condition=final_payload == payload and final_identity == receipt_identity
+        )
+        if pending_request is not None:
+            _keyboard_require(
+                condition=_keyboard_pending_request(receipt, expected_binding)
+                == pending_request
+            )
+        _keyboard_require(
+            condition=all(actor.valid() for actor, _fd, _name in expected_creators)
+        )
+        _keyboard_require(condition=compositor.valid())
+        return {
+            "schema": 1,
+            "binding": expected_binding,
+            "phase": phase,
+            "pending_admission": pending_request is not None,
+            "source_live": live_source,
+            "holder": holder_identity,
+            "source": receipt.get("source"),
+            "final": final,
+            "shortcut_input": shortcut,
+            "creators": [
+                {"pid": pid, "fd": number} for pid, number in sorted(expected_fds)
+            ],
+            "receipt_identity": receipt_identity,
+            "receipt": receipt,
+        }
+
+
+def _inventory_presence(value: object) -> dict[str, object]:
+    """Observe declared installed paths without hashing project or stock files."""
+    inventory = object_value(value)
     observed: dict[str, object] = {}
-    for name, digest in hashes.items():
+    for name in inventory:
         if (
             name != "/lib/libudev.so.1.6.3"
             and not name.startswith(("/opt/gow-full-x86/", "/usr/", "/etc/hotkeygen/"))
         ) or ".." in name.split("/"):
-            message = "Invalid integrity inspection path"
+            message = "Invalid inventory inspection path"
             raise DiagnosticError(message)
-        if hashlib.sha256(Path(name).read_bytes()).hexdigest() != digest:
-            message = "Packaged source/stock integrity mismatch"
+        path = Path(name)
+        info = path.lstat()
+        if not (
+            stat.S_ISREG(info.st_mode)
+            or stat.S_ISDIR(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+        ):
+            message = "Installed inventory path is not a file"
             raise DiagnosticError(message)
-        observed[name] = digest
+        link = ""
+        if stat.S_ISLNK(info.st_mode):
+            # Preserve the exact upstream spelling without following the link.
+            link = os.readlink(path)  # noqa: PTH115
+        observed[name] = {
+            "type": stat.S_IFMT(info.st_mode),
+            "mode": stat.S_IMODE(info.st_mode),
+            "uid": info.st_uid,
+            "gid": info.st_gid,
+            "size": info.st_size if stat.S_ISREG(info.st_mode) else 0,
+            "link": link,
+        }
     return observed
 
 
@@ -931,18 +3192,30 @@ def _package_permissions() -> None:
 
 
 def inspect_runtime(request: dict[str, object]) -> dict[str, object]:
-    """Read package integrity and app credentials without launching a probe.
+    """Read installed paths and app credentials without launching a probe.
 
-    The request supplies expected hashes and the positive application UID/GID.
-    Only allowlisted stock/additive paths are hashed. Package ancestry, ACLs,
+    The request supplies installed inventory paths and the positive application UID/GID.
+    Only allowlisted stock/additive paths are observed. Package ancestry, ACLs,
     confined userdata, supervisor status, seccomp and pinned live actors must
     all agree before numeric observations are returned. Nothing is written.
+    Explicit keyboard_source inspection holds the shared root lock across this
+    entire snapshot, including unchanged app credential and lifetime checks.
 
     Raises:
         DiagnosticError: If an integrity, containment or security check fails.
         OSError: If required runtime files or kernel observations are unavailable.
     """
-    observed = _integrity_hashes(request.get("hashes"))
+    with stock_shortcut_inspection():
+        if "keyboard_source" in request:
+            with native_keyboard_inspection():
+                return _inspect_runtime(request)
+        return _inspect_runtime(request)
+
+
+def _inspect_runtime(  # noqa: C901, PLR0915 - package, userdata, identity and source gates remain in their security-significant order.
+    request: dict[str, object],
+) -> dict[str, object]:
+    observed = _inventory_presence(request.get("inventory"))
     _package_permissions()
     userdata = Path("/userdata")
     home_userdata = Path("/home/retro/userdata")
@@ -981,15 +3254,94 @@ def inspect_runtime(request: dict[str, object]) -> dict[str, object]:
     if not stat.S_ISCHR(uinput.st_mode):
         message = "Native uinput device missing"
         raise DiagnosticError(message)
-    credentials, actors = application_credentials(status, uid, gid, uinput)
+    native = status.get("display_backend") == "stock-labwc"
+    keyboard: dict[str, object] = {}
+
+    def observe_creators() -> list[tuple[int, int]]:
+        """Add source authority only after the unchanged app/init/lifetime gates."""
+        _keyboard_require(condition=native)
+        raw = _native_keyboard_observation(
+            status=status,
+            uinput=uinput,
+            expected_init=request.get("native_init"),
+            expected_binding=_keyboard_binding(
+                request["keyboard_source"], request.get("native_init")
+            ),
+        )
+        keyboard["keyboard_source"] = raw
+        entries = raw["creators"]
+        if not isinstance(entries, list):
+            raise DiagnosticError(_KEYBOARD_ERROR)
+        pairs: list[tuple[int, int]] = []
+        for entry in entries:
+            pair = object_value(entry)
+            pid, number = pair.get("pid"), pair.get("fd")
+            if type(pid) is not int or type(number) is not int:
+                raise DiagnosticError(_KEYBOARD_ERROR)
+            pairs.append((pid, number))
+        return pairs
+
+    shortcut: dict[str, object] = {}
+    if native:
+        with contextlib.ExitStack() as handles:
+            if os.path.lexists(Path(_SHORTCUT_STATE)):
+                shortcut = handles.enter_context(
+                    _shortcut_snapshot(
+                        uid=uid,
+                        gid=gid,
+                        uinput=uinput,
+                        expected_init=request.get("native_init"),
+                    )
+                )
+            credentials, actors = native_application_credentials(
+                status=status,
+                uid=uid,
+                gid=gid,
+                uinput=uinput,
+                expected_init=request.get("native_init"),
+                shortcut=shortcut,
+                observe_creators=(
+                    observe_creators if "keyboard_source" in request else None
+                ),
+            )
+    else:
+        if "keyboard_source" in request:
+            _keyboard_require(condition=False)
+        credentials, actors = application_credentials(status, uid, gid, uinput)
+    legacy_transport: dict[str, object] = {}
+    if not native and request.get("transport_diagnostic") is True:
+        legacy_transport = legacy_transport_inspection(
+            status=status, credentials=credentials, uid=uid, gid=gid
+        )
     return {
-        "hashes": observed,
+        "inventory": observed,
+        **keyboard,
+        **(
+            {
+                "display_backend": "stock-labwc",
+                "native_input": status,
+                "shortcut_input": shortcut,
+            }
+            if native
+            else (
+                {
+                    "display_backend": "xwayland-openbox",
+                    "legacy_input": legacy_transport,
+                }
+                if legacy_transport
+                else {}
+            )
+        ),
         "credentials": credentials,
         "supervisor_pid": status.get("pid"),
         "effective_seccomp": _SECCOMP_FILTER,
         "uinput": [os.major(uinput.st_rdev), os.minor(uinput.st_rdev)],
         "uinput_actors": actors,
-        "approved_process_ids": status.get("approved_process_ids"),
+        "approved_process_ids": (
+            [credential["pid"] for credential in credentials]
+            if native
+            else status.get("approved_process_ids")
+        ),
         "userdata": {
             "link": "/home/retro/userdata",
             "identity": [
@@ -1124,7 +3476,7 @@ def _frontend_startup(directory: Path, timeout: float) -> tuple[Desktop, float]:
         raise DiagnosticError(message)
     _validate_timeout(timeout)
     deadline = time.monotonic() + timeout
-    publish_json(
+    resources.publish_json(
         directory / "startup.json",
         {
             "uid": os.getuid(),
@@ -1187,8 +3539,47 @@ def observe_frontend(directory: Path, timeout: float) -> int:
         publish_selected_log(
             directory, ["normal frontend observation: " + str(result["status"]), *lines]
         )
-        publish_json(directory / "frontend-probe.json", result)
+        resources.publish_json(directory / "frontend-probe.json", result)
     return 0 if result["status"] == "passed" else 1
+
+
+def _failure_checkpoint(arguments: list[str]) -> dict[str, object]:
+    """Retain setup operands and pixels inside the existing capture child's bound."""
+    selected = tuple(int(value) for value in arguments[2:5])
+    bootstrap = (
+        xenia_bootstrap.snapshot(
+            (int(arguments[5]), int(arguments[6])),
+            owner_pid=os.getppid(),
+            directory=Path(arguments[1]).parent,
+        )
+        if len(arguments) == _BOOTSTRAP_CAPTURE_ARGUMENT_COUNT
+        else None
+    )
+    result: dict[str, object] = {
+        "status": "invalid",
+        "root_unjoined": True,
+        "captures": {},
+    }
+    desktop = None
+    try:
+        desktop = Desktop()
+        if selected[0]:
+            result = _capture_failure_pair(
+                desktop, Path(arguments[1]), (selected[0], selected[1], selected[2])
+            )
+        else:
+            result["captures"] = {"root": desktop.screenshot(Path(arguments[1]))}
+    except (OSError, RuntimeError, ValueError) as error:
+        result["error"] = {
+            "class": type(error).__name__,
+            "errno": getattr(error, "errno", None),
+        }
+    finally:
+        if desktop is not None:
+            desktop.close()
+    if bootstrap is not None:
+        result["bootstrap"] = bootstrap
+    return result
 
 
 def main() -> int:
@@ -1200,6 +3591,13 @@ def main() -> int:
             json.dump(desktop.screenshot(Path(arguments[1])), sys.stdout)
         finally:
             desktop.close()
+        return 0
+    if (
+        len(arguments)
+        in (_FAILURE_CAPTURE_ARGUMENT_COUNT, _BOOTSTRAP_CAPTURE_ARGUMENT_COUNT)
+        and arguments[0] == "capture-failure"
+    ):
+        json.dump(_failure_checkpoint(arguments), sys.stdout)
         return 0
     if arguments == ["inspect"]:
         json.dump(inspect_runtime(object_value(json.load(sys.stdin))), sys.stdout)

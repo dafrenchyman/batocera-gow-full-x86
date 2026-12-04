@@ -103,3 +103,21 @@ def test_missing_declared_catalog_points_to_explicit_resource_configuration(
     output = capsys.readouterr().out
     assert str(tmp_path) not in output
     assert "--project-root" in json.loads(output)["reason"]
+
+
+def test_catalog_reports_release_identity_without_file_hashes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Catalog output keeps counts and backend declarations without byte pins."""
+    assert main(["catalog"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary == {
+        "counts": [253, 98, 233, 477],
+        "catalog_id": "43.1:generic:stock-catalog",
+        "native_qualified": 0,
+    }
+    assert main(["catalog", "--system", "nes"]) == 0
+    system = json.loads(capsys.readouterr().out)
+    assert system["catalog_id"] == summary["catalog_id"]
+    assert ["libretro", "fceumm"] in system["backends"]
+    assert system["directory"] == "/userdata/roms/nes"

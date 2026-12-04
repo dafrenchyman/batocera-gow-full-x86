@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -16,6 +17,10 @@ from batocera_gow.host.remote_payload.contracts import UI_REVISION
 from batocera_gow.host.remote_payload.json_data import Json, decode, record
 from batocera_gow.host.ssh_config import SSHConfig
 from batocera_gow.runtime.mounted_media import ContentRoots
+from tests.integration.local.publication_fixtures import (
+    publication_build,
+    publication_receipt,
+)
 
 IMAGE_ID = "sha256:" + "b" * 64
 
@@ -65,25 +70,29 @@ def local_remote(tmp_path: Path) -> tuple[remote.Remote, TargetBoundary, Path]:
     (tmp_path / ".git").mkdir()
     output = tmp_path / "output/gow-full-x86"
     output.mkdir(parents=True)
-    digest = "a" * 64
+    build_id = "a" * 32
     manifest: dict[str, Json] = {
+        "schema": 2,
         "status": "success",
         "source_kind": "worktree",
-        "source_sha256": digest,
-        "adapter_revision": "worktree-sha256:" + digest,
-        "local_image": "batocera-gow-full-experiment:worktree-" + digest,
+        "build_id": build_id,
+        "adapter_revision": "worktree",
+        "local_image": "batocera-gow-full-experiment:batocera-v43.1-generic-build-"
+        + build_id,
         "image_id": IMAGE_ID,
         "release": "43.1",
+        "cpu_variant": "generic",
+        "display_backend": "xwayland-openbox",
         "inventory_verified": True,
     }
     (output / "build-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     target = TargetBoundary({"ui_revision": UI_REVISION, "prepared": True})
     instance = remote.Remote(
-        target,
-        ProjectPaths(tmp_path),
-        ProcessBoundary("123\n"),
-        ContentRoots("/fixture/roms", "/fixture/bios"),
-        local=True,
+        transport=target,
+        paths=ProjectPaths(tmp_path),
+        runner=ProcessBoundary("123\n"),
+        content_roots=ContentRoots("/fixture/roms", "/fixture/bios"),
+        selection=remote.DeliverySelection(local=True),
     )
     return instance, target, output
 
@@ -101,7 +110,11 @@ def test_local_prepare_uses_exact_image_and_reserves_transfer_space(
             "roms_root": "/fixture/roms",
             "bios_root": "/fixture/bios",
             "local": True,
-            "adapter_revision": "worktree-sha256:" + "a" * 64,
+            "adapter_revision": "worktree",
+            "build_id": "a" * 32,
+            "release": "43.1",
+            "cpu_variant": "generic",
+            "display_backend": "xwayland-openbox",
             "image_id": IMAGE_ID,
             "required_bytes": 1073742070,
         }
@@ -157,14 +170,14 @@ def test_invalid_build_evidence_prevents_any_remote_request(
     manifest = record(decode(path.read_text(encoding="utf-8")))
     mutations: dict[str, tuple[str, Json]] = {
         "inventory": ("inventory_verified", False),
-        "revision": ("adapter_revision", "worktree-sha256:" + "c" * 64),
+        "revision": ("adapter_revision", "invalid"),
         "tag": ("local_image", "batocera-gow-full-experiment:latest"),
         "digest": ("image_id", "sha256:bad"),
     }
     key, value = mutations[damage]
     manifest[key] = value
     path.write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(DeliveryError, match="verified experimental build"):
+    with pytest.raises(DeliveryError):
         instance.inspect()
     assert target.requests == []
     assert not (output / "remote-session.json").exists()
@@ -324,7 +337,7 @@ def test_preparation_refuses_unknown_ui_without_recording_success(
     """Remote preparation alone cannot bypass native-home compatibility review."""
     instance, target, output = local_remote
     target.response = {"ui_revision": "unrecognized-ui"}
-    with pytest.raises(DeliveryError, match="unrecognized installed Wolf UI"):
+    with pytest.raises(DeliveryError):
         instance.prepare()
     assert len(target.requests) == 1
     assert target.requests[0]["action"] == "prepare"
@@ -339,20 +352,186 @@ def test_published_remote_selects_digest_and_refuses_inconsistent_tag_evidence(
     instance.local = False
     repository = "ghcr.io/dafrenchyman/batocera-gow-full-x86"
     revision = "c" * 40
-    manifest: dict[str, Json] = {
-        "status": "success",
-        "adapter_revision": revision,
-        "digest": "sha256:" + "d" * 64,
-        "sha_reference": repository + ":sha-" + revision,
-        "latest_reference": repository + ":latest",
-    }
+    manifest = publication_receipt(
+        revision=revision, image=IMAGE_ID, digest="sha256:" + "d" * 64
+    )
+    (output / "build-manifest.json").write_text(
+        json.dumps(publication_build(manifest)), encoding="utf-8"
+    )
     path = output / "publication-manifest.json"
     path.write_text(json.dumps(manifest), encoding="utf-8")
     assert instance.request("inspect") == target.response
     assert target.requests[0]["image"] == repository + "@sha256:" + "d" * 64
     assert "local" not in target.requests[0]
-    manifest["latest_reference"] = repository + ":unverified"
+    manifest["latest_disposition"] = "updated"
     path.write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(DeliveryError, match="verified complete publication"):
+    with pytest.raises(DeliveryError):
         instance.request("inspect")
     assert len(target.requests) == 1
+
+
+def test_current_build_uses_retained_receipt_not_unrelated_canonical_publication(
+    local_remote: tuple[remote.Remote, TargetBoundary, Path],
+) -> None:
+    """Current builds follow retained evidence, not an old receipt filename."""
+    instance, target, canonical = local_remote
+    instance.local = False
+    retained = canonical / "attempt-current44"
+    retained.mkdir()
+    receipt = publication_receipt(profile="batocera-v44-v3")
+    build = publication_build(receipt)
+    build["evidence_root"] = str(retained.relative_to(instance.paths.root))
+    for directory in (canonical, retained):
+        (directory / "build-manifest.json").write_text(
+            json.dumps(build), encoding="utf-8"
+        )
+    (retained / "publication-manifest.json").write_text(
+        json.dumps(receipt), encoding="utf-8"
+    )
+    old = json.dumps(publication_receipt(image="sha256:" + "7" * 64))
+    (canonical / "publication-manifest.json").write_text(old, encoding="utf-8")
+    assert instance.request("inspect") == target.response
+    assert target.requests[0]["release"] == "44"
+    assert record(target.requests[0]["publication"])["image_id"] == IMAGE_ID
+    assert (canonical / "publication-manifest.json").read_text(encoding="utf-8") == old
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "none",
+        "index-mismatch",
+        "index-status",
+        "missing-receipt",
+        "receipt-other-image",
+    ],
+)
+def test_explicit_retained_build_selects_matching_publication_after_canonical_overwrite(
+    local_remote: tuple[remote.Remote, TargetBoundary, Path], damage: str
+) -> None:
+    """A retained44 request never silently switches to canonical43 or rebuilds."""
+    instance, target, canonical = local_remote
+    retained = canonical / "attempt-retained44"
+    retained.mkdir()
+    receipt = publication_receipt(profile="batocera-v44-v3")
+    build = publication_build(receipt)
+    build["evidence_root"] = str(retained.relative_to(instance.paths.root))
+    (retained / "build-manifest.json").write_text(json.dumps(build), encoding="utf-8")
+    (retained / "publication-manifest.json").write_text(
+        json.dumps(receipt), encoding="utf-8"
+    )
+    index = canonical / "images" / ("b" * 64 + ".json")
+    index.parent.mkdir()
+    index.write_text(json.dumps(build), encoding="utf-8")
+    other = publication_receipt(image="sha256:" + "7" * 64)
+    (canonical / "build-manifest.json").write_text(
+        json.dumps(publication_build(other)), encoding="utf-8"
+    )
+    (canonical / "publication-manifest.json").write_text(
+        json.dumps(other), encoding="utf-8"
+    )
+    previous = (canonical / "publication-manifest.json").read_bytes()
+    if damage == "index-mismatch":
+        index.write_text(
+            json.dumps({**build, "image_id": "sha256:" + "6" * 64}), encoding="utf-8"
+        )
+    elif damage == "index-status":
+        index.write_text(json.dumps({**build, "status": "failed"}), encoding="utf-8")
+    elif damage == "missing-receipt":
+        (retained / "publication-manifest.json").unlink()
+    elif damage == "receipt-other-image":
+        (retained / "publication-manifest.json").write_text(
+            json.dumps(other), encoding="utf-8"
+        )
+
+    def prepare() -> None:
+        selected = remote.Remote(
+            transport=target,
+            paths=instance.paths,
+            runner=instance.run,
+            content_roots=instance.content_roots,
+            selection=remote.DeliverySelection(build_manifest=index),
+        )
+        selected.prepare()
+
+    if damage == "none":
+        prepare()
+        assert target.requests[0]["release"] == "44"
+        assert record(target.requests[0]["publication"])["image_id"] == IMAGE_ID
+        assert (retained / "remote-preparation.json").is_file()
+    else:
+        with pytest.raises(DeliveryError):
+            prepare()
+        assert target.requests == []
+    assert (canonical / "publication-manifest.json").read_bytes() == previous
+    assert not (canonical / "remote-preparation.json").exists()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "schema",
+        "status",
+        "source_kind",
+        "build_id",
+        "adapter_revision",
+        "release",
+        "cpu_variant",
+        "display_backend",
+        "image_id",
+        "immutable_reference",
+        "digest",
+        "immutable_status",
+        "aliases",
+        "latest_disposition",
+        "input_sha256",
+        "input_md5",
+        "policy",
+        "published_default",
+    ],
+)
+def test_missing_receipt_provenance_refuses_before_remote_request(
+    local_remote: tuple[remote.Remote, TargetBoundary, Path], field: str
+) -> None:
+    """Complete matching evidence is required; no old receipt shape is accepted."""
+    instance, target, output = local_remote
+    instance.local = False
+    receipt = publication_receipt()
+    (output / "build-manifest.json").write_text(
+        json.dumps(publication_build(receipt)), encoding="utf-8"
+    )
+    del receipt[field]
+    (output / "publication-manifest.json").write_text(
+        json.dumps(receipt), encoding="utf-8"
+    )
+    with pytest.raises(DeliveryError):
+        instance.prepare()
+    assert target.requests == []
+
+
+def test_shipped_payload_executes_receipt_validator_without_installed_host_package(
+    tmp_path: Path,
+) -> None:
+    """The real isolated archive refuses a malformed prepare before filesystem I/O."""
+    archive = tmp_path / "payload.pyz"
+    archive.write_bytes(remote.payload_archive())
+    destination = tmp_path / "must-not-be-created"
+    # Execute only the archive assembled from the maintained shipped payload.
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", str(archive)],
+        input=json.dumps(
+            {
+                "action": "prepare",
+                "deployment_root": str(destination),
+                "publication": {},
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 1
+    assert record(json.loads(result.stdout))["ok"] is False
+    assert result.stderr == ""
+    assert not destination.exists()

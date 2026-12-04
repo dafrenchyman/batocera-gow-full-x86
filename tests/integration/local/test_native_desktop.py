@@ -6,6 +6,7 @@ import os
 import secrets
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -120,7 +121,17 @@ def run_desktop(
     )
 
 
-@pytest.mark.parametrize("mode", ["destroyed", "malformed", "foreign-errors", "render"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "destroyed",
+        "malformed",
+        "foreign-errors",
+        "render",
+        "menu-window",
+        "native-listener",
+    ],
+)
 def test_actual_x11_observation_survives_only_expected_window_loss(
     owned_x11: tuple[str, str, Path], mode: str
 ) -> None:
@@ -159,6 +170,30 @@ def test_owned_server_refuses_a_different_cookie(
         wrong.unlink()
 
 
+def test_managed_receiver_waits_for_actual_mapping_before_focusing(
+    owned_x11: tuple[str, str, Path],
+) -> None:
+    """A delayed external manager must not kill or prematurely ready the consumer."""
+    completed = run_desktop(owned_x11, "receiver-managed")
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_managed_receiver_refuses_unviewable_window_and_retains_borrowed_display(
+    owned_x11: tuple[str, str, Path],
+) -> None:
+    """Original acquisition expiry destroys the window without closing its caller."""
+    completed = run_desktop(owned_x11, "receiver-unviewable")
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_unmanaged_receiver_does_not_require_window_manager_mapping(
+    owned_x11: tuple[str, str, Path],
+) -> None:
+    """The legacy owned connection remains focused without any WM MapRequest."""
+    completed = run_desktop(owned_x11, "receiver-legacy")
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_visual_validation_uses_the_actual_connection_screen(
     owned_x11: tuple[str, str, Path],
 ) -> None:
@@ -176,3 +211,78 @@ def test_visual_validation_uses_the_actual_connection_screen(
         timeout=10,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    "mode", ["failure-pair", "failure-pair-loss", "failure-pair-stale"]
+)
+def test_pre_stop_failure_pair_uses_actual_authenticated_ximages(
+    owned_x11: tuple[str, str, Path], mode: str
+) -> None:
+    """Retain real pixels or partial failure without a replacement application."""
+    completed = run_desktop(owned_x11, mode)
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize("close_before_loss", [True, False])
+def test_geometry_connection_lifetime_contains_native_fatal_publication_loss(
+    owned_x11: tuple[str, str, Path], *, close_before_loss: bool
+) -> None:
+    """Real Xlib exit cannot reach Python finally; healthy early close survives."""
+    library, display, authority = owned_x11
+    candidates = [
+        int(child)
+        for child in Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
+        if str(authority).encode()
+        in Path(f"/proc/{child}/cmdline").read_bytes().split(b"\0")
+    ]
+    assert len(candidates) == 1
+    pid = candidates[0]
+    arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    assert str(authority).encode() in arguments
+    status = Path(f"/proc/{pid}/status").read_text().splitlines()
+    assert f"PPid:\t{os.getpid()}" in status
+    mode = (
+        "geometry-close-before-loss"
+        if close_before_loss
+        else "geometry-close-after-loss"
+    )
+    # Only the owned display/library and fixed fixture enter this subprocess.
+    process = subprocess.Popen(  # noqa: S603
+        [
+            sys.executable,
+            str(FIXTURES / "desktop_observation.py"),
+            library,
+            display,
+            mode,
+        ],
+        env=dict(os.environ, DISPLAY=":0", XAUTHORITY=str(authority)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    descriptor = os.pidfd_open(pid)
+    try:
+        assert process.stdout is not None
+        assert select.select([process.stdout], [], [], 5)[0]
+        assert process.stdout.readline() == "ready\n"
+        signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        assert select.select([descriptor], [], [], 3)[0]
+        stdout, stderr = process.communicate("close\n", timeout=5)
+        if close_before_loss:
+            assert process.returncode == 0
+            assert stdout == "python-finally\npublished\n"
+            assert stderr == ""
+        else:
+            assert process.returncode == 1
+            assert stdout == ""
+            assert "XIO:  fatal IO error" in stderr
+    finally:
+        os.close(descriptor)
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()

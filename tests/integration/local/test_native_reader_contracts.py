@@ -1,20 +1,18 @@
 """Exercise renewable permission and immutable-input readers on owned files."""
 
 import errno
-import hashlib
 import json
 import os
-import subprocess
-import sys
+import socket
 import time
 from collections.abc import Callable
-from io import BufferedReader
 from pathlib import Path
 
 import pytest
 
 from batocera_gow.runtime import native_diagnostics as diagnostics
-from batocera_gow.runtime.native_checks import digest
+from batocera_gow.runtime.native_checks import input_path
+from batocera_gow.runtime.selection import profile_selection
 
 
 @pytest.fixture
@@ -112,64 +110,355 @@ def test_unsafe_or_malformed_lease_is_preserved_and_refused(
     assert lease.read_bytes() == original
 
 
-def test_native_digest_requires_a_nonempty_stable_regular_readonly_input(
+def test_native_input_requires_a_nonempty_regular_readonly_file(
     tmp_path: Path,
 ) -> None:
-    """Hash actual bytes without admitting writable firmware or blocking on a FIFO."""
+    """Observe real files without admitting writable firmware or blocking on a FIFO."""
     path = tmp_path / "firmware.bin"
     payload = b"owned synthetic firmware bytes\x00\xff"
     path.write_bytes(payload)
-    assert digest(path) == hashlib.sha256(payload).hexdigest()
+    assert input_path(path) == str(path)
     assert path.read_bytes() == payload
     with pytest.raises(ValueError, match="Writable native firmware"):
-        digest(path, readonly=True)
+        input_path(path, readonly=True)
     empty = tmp_path / "empty.bin"
     empty.touch()
     with pytest.raises(ValueError, match="Nonregular native input"):
-        digest(empty)
+        input_path(empty)
     fifo = tmp_path / "pipe"
     os.mkfifo(fifo, 0o600)
-    # Fixed interpreter/code; the pytest-owned FIFO path is a separate argv value.
-    process = subprocess.run(  # noqa: S603
-        [
-            sys.executable,
-            "-B",
-            str(
-                Path(__file__).with_name("native_executable_fixtures")
-                / "digest_input.py"
-            ),
-            str(fifo),
-        ],
-        text=True,
-        capture_output=True,
-        timeout=3,
-        check=False,
-    )
-    assert process.returncode == 1
-    assert "ValueError: Nonregular native input" in process.stderr
+    with pytest.raises(ValueError, match="Nonregular native input"):
+        input_path(fifo)
     alias = tmp_path / "alias"
     alias.symlink_to(path)
     with pytest.raises(OSError, match=r"\[Errno 40\]") as refused:
-        digest(alias)
+        input_path(alias)
     assert refused.value.errno == errno.ELOOP
     assert path.read_bytes() == payload
 
 
-def test_native_digest_rejects_real_input_mutation_during_hashing(
+@pytest.fixture
+def keyboard_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, dict[str, object], dict[str, object]]:
+    """Use real files and FDs, replacing only unavailable root ownership metadata."""
+    receipt = tmp_path / "keyboard.json"
+    lock = tmp_path / "keyboard-inspection.lock"
+    selection = tmp_path / "image-selection.json"
+    lock.touch(mode=0o600)
+    control = tmp_path.stat()
+    init: dict[str, object] = {
+        "start_time_ticks": 1,
+        "pid_namespace_device": 1,
+        "pid_namespace_inode": 1,
+        "executable_device": 1,
+        "executable_inode": 1,
+    }
+    binding: dict[str, object] = {
+        "schema": 1,
+        "run_id": "owned-menu-case",
+        "image": "sha256:" + "a" * 64,
+        "build_id": "b" * 32,
+        "container_id": "d" * 64,
+        "token": "owned-token",
+        "home": [1, 2, 16384, 1000, 1000],
+        "control": [control.st_dev, control.st_ino, 16384, 0, 0],
+        "init": init,
+    }
+    request = tmp_path / "keyboard-request.json"
+    request.write_text(json.dumps(binding), encoding="utf-8")
+    request.chmod(0o600)
+    receipt.write_text(
+        json.dumps({"schema": 1, "binding": binding, "phase": "absent"}),
+        encoding="utf-8",
+    )
+    receipt.chmod(0o644)
+    original_lstat, original_fstat = Path.lstat, os.fstat
+
+    def root_lstat(path: Path) -> os.stat_result:
+        info = original_lstat(path)
+        if path in receipt.parents:
+            fields = list(info)
+            fields[0] = info.st_mode & ~0o022
+            fields[4] = 0
+            return os.stat_result(fields)
+        if path in (request, selection):
+            fields = list(info)
+            fields[4] = fields[5] = 0
+            return os.stat_result(fields)
+        return info
+
+    def root_fstat(descriptor: int) -> os.stat_result:
+        info = original_fstat(descriptor)
+        identities = {
+            (original_lstat(path).st_dev, original_lstat(path).st_ino)
+            for path in (receipt, lock, request, tmp_path)
+        }
+        if (info.st_dev, info.st_ino) in identities:
+            fields = list(info)
+            fields[4] = 0
+            fields[5] = 0
+            return os.stat_result(
+                fields,
+                {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns},
+            )
+        return info
+
+    monkeypatch.setattr(diagnostics, "_KEYBOARD_RECEIPT", str(receipt))
+    monkeypatch.setattr(diagnostics, "_KEYBOARD_INSPECTION_LOCK", str(lock))
+    monkeypatch.setattr(diagnostics, "_KEYBOARD_REQUEST", str(request))
+    monkeypatch.setattr(diagnostics, "RUNTIME_ROOT", tmp_path)
+    monkeypatch.setattr(Path, "lstat", root_lstat)
+    monkeypatch.setattr(os, "fstat", root_fstat)
+    return receipt, binding, init
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["binding", "boolean-schema", "unknown-phase", "writable", "oversized", "hardlink"],
+)
+def test_keyboard_root_observer_refuses_untrusted_receipts_without_device_effects(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+    damage: str,
 ) -> None:
-    """A concurrent byte-count change cannot publish an apparently stable identity."""
-    path = tmp_path / "firmware.bin"
-    path.write_bytes(b"original firmware")
-    original_digest = hashlib.file_digest
+    """A host binding cannot authenticate altered or unsafe regular root records."""
+    receipt, binding, init = keyboard_receipt
+    value = json.loads(receipt.read_text(encoding="utf-8"))
+    if damage == "binding":
+        value["binding"]["run_id"] = "other-owned-case"
+    elif damage == "boolean-schema":
+        value["schema"] = True
+    elif damage == "unknown-phase":
+        value["phase"] = "private-invented-phase"
+    if damage in ("binding", "boolean-schema", "unknown-phase"):
+        receipt.write_text(json.dumps(value), encoding="utf-8")
+    elif damage == "writable":
+        receipt.chmod(0o666)
+    elif damage == "oversized":
+        receipt.write_bytes(b" " * 65537)
+    else:
+        os.link(receipt, receipt.with_name("other-link"))
+    before = sorted(path.name for path in Path("/proc/self/fd").iterdir())
+    with pytest.raises(diagnostics.DiagnosticError, match="source observation refused"):
+        diagnostics.native_keyboard_observation(
+            status={},
+            uinput=Path("/dev/null").stat(),
+            expected_init=init,
+            binding=binding,
+        )
+    assert sorted(path.name for path in Path("/proc/self/fd").iterdir()) == before
+    assert receipt.is_file()
 
-    def changed_digest(stream: BufferedReader, algorithm: str) -> object:
-        result = original_digest(stream, algorithm)
-        with path.open("ab") as writer:
-            writer.write(b" appended during inspection")
-        return result
 
-    monkeypatch.setattr(hashlib, "file_digest", changed_digest)
-    with pytest.raises(ValueError, match="changed during inspection"):
-        digest(path)
-    assert path.read_bytes() == b"original firmware appended during inspection"
+@pytest.mark.parametrize("replacement", ["fifo", "symlink", "socket"])
+def test_keyboard_root_observer_preserves_and_refuses_special_files(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+    replacement: str,
+) -> None:
+    """Real special files cannot block inspection or redirect it to an app copy."""
+    receipt, binding, init = keyboard_receipt
+    payload = receipt.read_bytes()
+    target = receipt.with_name("app-copy.json")
+    connection: socket.socket | None = None
+    receipt.unlink()
+    if replacement == "fifo":
+        os.mkfifo(receipt, 0o600)
+    elif replacement == "symlink":
+        target.write_bytes(payload)
+        receipt.symlink_to(target)
+    else:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.bind(str(receipt))
+    before = sorted(path.name for path in Path("/proc/self/fd").iterdir())
+    try:
+        with pytest.raises((diagnostics.DiagnosticError, OSError)):
+            diagnostics.native_keyboard_observation(
+                status={},
+                uinput=Path("/dev/null").stat(),
+                expected_init=init,
+                binding=binding,
+            )
+        assert sorted(path.name for path in Path("/proc/self/fd").iterdir()) == before
+        if replacement == "symlink":
+            assert receipt.is_symlink()
+            assert target.read_bytes() == payload
+        elif replacement == "fifo":
+            assert receipt.is_fifo()
+        else:
+            assert receipt.is_socket()
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+@pytest.mark.parametrize(
+    "image_profile", ["batocera-v43.1-generic", "batocera-v44-v3", None]
+)
+@pytest.mark.parametrize("build_id", ["e" * 32, "f" * 32])
+@pytest.mark.parametrize("pending_admission", [False, True])
+def test_keyboard_observer_releases_actual_init_pidfd_on_init_refusal(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pending_admission: bool,
+    build_id: str,
+    image_profile: str | None,
+) -> None:
+    """Unavailable configuration or an unowned real PID1 releases its actual pidfd."""
+    receipt, binding, init = keyboard_receipt
+    selection = receipt.with_name("image-selection.json")
+    selection_payload: bytes | None = None
+    if image_profile is not None:
+        selection_payload = json.dumps(
+            profile_selection(image_profile).record()
+        ).encode()
+        selection.write_bytes(selection_payload)
+        selection.chmod(0o444)
+    binding["build_id"] = build_id
+    receipt_value = json.loads(receipt.read_text(encoding="utf-8"))
+    receipt_value["binding"] = binding
+    receipt.write_text(json.dumps(receipt_value), encoding="utf-8")
+    receipt.with_name("keyboard-request.json").write_text(
+        json.dumps(binding), encoding="utf-8"
+    )
+    if pending_admission:
+        receipt.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "binding": None,
+                    "phase": "absent",
+                    "holder": None,
+                    "source": None,
+                    "client": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+    kernel_pidfd_open = os.pidfd_open
+    opened: list[int] = []
+
+    def observed_pidfd_open(pid: int, flags: int = 0) -> int:
+        descriptor = kernel_pidfd_open(pid, flags)
+        opened.append(descriptor)
+        return descriptor
+
+    monkeypatch.setattr(os, "pidfd_open", observed_pidfd_open)
+    error = FileNotFoundError if image_profile is None else diagnostics.DiagnosticError
+    match = None if image_profile is None else "Native owned init identity"
+    with pytest.raises(error, match=match):
+        diagnostics.native_keyboard_observation(
+            status={},
+            uinput=Path("/dev/null").stat(),
+            expected_init=init,
+            binding=binding,
+        )
+    assert len(opened) == 1
+    with pytest.raises(OSError, match="Bad file descriptor") as closed:
+        os.fstat(opened[0])
+    assert closed.value.errno == errno.EBADF
+    if selection_payload is None:
+        assert not selection.exists()
+    else:
+        assert selection.read_bytes() == selection_payload
+
+
+def test_keyboard_inspection_lock_serializes_independent_file_descriptions(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second scope cannot inherit the first lock, and timeout closes its FD."""
+    del keyboard_receipt
+    monkeypatch.setattr(diagnostics, "_KEYBOARD_LOCK_TIMEOUT", 0.0)
+    before = sorted(path.name for path in Path("/proc/self/fd").iterdir())
+    with (
+        diagnostics.native_keyboard_inspection(),
+        pytest.raises(diagnostics.DiagnosticError, match="source observation refused"),
+        diagnostics.native_keyboard_inspection(),
+    ):
+        pytest.fail("A separate file description bypassed the held root lock")
+    with diagnostics.native_keyboard_inspection():
+        pass
+    assert sorted(path.name for path in Path("/proc/self/fd").iterdir()) == before
+
+
+def test_keyboard_inspection_lock_refuses_inode_replacement(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+) -> None:
+    """A lock on an unlinked/replaced file never authorizes a second lock inode."""
+    receipt, _binding, _init = keyboard_receipt
+    lock = receipt.with_name("keyboard-inspection.lock")
+    replacement = lock.with_name("replacement-lock")
+    replacement.touch(mode=0o600)
+    before = sorted(path.name for path in Path("/proc/self/fd").iterdir())
+    with (
+        pytest.raises(diagnostics.DiagnosticError, match="source observation refused"),
+        diagnostics.native_keyboard_inspection(),
+    ):
+        replacement.replace(lock)
+    assert sorted(path.name for path in Path("/proc/self/fd").iterdir()) == before
+    assert lock.is_file()
+
+
+@pytest.mark.parametrize("fault", ["wrong-request", "public-mode", "live", "client"])
+def test_pending_keyboard_admission_requires_private_exact_root_request(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+    fault: str,
+) -> None:
+    """An unadmitted receipt proves absence only against the exact private seed."""
+    receipt, binding, init = keyboard_receipt
+    request = receipt.with_name("keyboard-request.json")
+    value: dict[str, object] = {
+        "schema": 1,
+        "binding": None,
+        "phase": "absent",
+        "holder": None,
+        "source": None,
+        "client": None,
+    }
+    if fault == "wrong-request":
+        request.write_text(
+            json.dumps({**binding, "token": "other-owner"}), encoding="utf-8"
+        )
+    elif fault == "public-mode":
+        request.chmod(0o644)
+    elif fault == "live":
+        value["phase"] = "live"
+    else:
+        value["client"] = {"pid": 123}
+    receipt.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(diagnostics.DiagnosticError, match="source observation refused"):
+        diagnostics.native_keyboard_observation(
+            status={},
+            uinput=Path("/dev/null").stat(),
+            expected_init=init,
+            binding=binding,
+        )
+
+
+@pytest.mark.parametrize("keyboard_opt_in", [False, True])
+def test_complete_keyboard_inspection_locks_before_package_and_app_snapshot(
+    keyboard_receipt: tuple[Path, dict[str, object], dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    keyboard_opt_in: bool,
+) -> None:
+    """Opt-in inspection waits before any earlier gate; ordinary inspection does not."""
+    del keyboard_receipt
+    monkeypatch.setattr(diagnostics, "_KEYBOARD_LOCK_TIMEOUT", 0.0)
+    request: dict[str, object] = {"inventory": None}
+    if keyboard_opt_in:
+        request["keyboard_source"] = None
+    message = (
+        "Native keyboard source observation refused"
+        if keyboard_opt_in
+        else "Diagnostic object missing"
+    )
+    with (
+        diagnostics.native_keyboard_inspection(),
+        pytest.raises(diagnostics.DiagnosticError, match=message),
+    ):
+        diagnostics.inspect_runtime(request)
+    # After release, both requests reach the same unchanged package-input gate.
+    with pytest.raises(diagnostics.DiagnosticError, match="Diagnostic object missing"):
+        diagnostics.inspect_runtime(request)

@@ -1,6 +1,9 @@
 {
   "schema": 1,
-  "stock_catalog_sha256": "401638d6cbc26e574456f36a4b59007b823b576b35422f519640be9bfd3efc23",
+  "stock_catalogs": {
+    "batocera-v43.1-generic": "43.1:generic:stock-catalog",
+    "batocera-v44-v3": "44:v3:stock-catalog"
+  },
   "assertion_contract": [
     "stock_launch_display",
     "live_before_chord",
@@ -15,6 +18,25 @@
   "private_media_policy": "Operator-authorized use only; identity retained privately; no media or firmware distributed; no public-source requirement for private titles",
   "research_catalog": "../../../../../docs/active/epics/repository-maturation/research/artifacts/fixture-candidate-catalog.json",
   "cases": [
+    {
+      "id": "mrboom-mrboom",
+      "system": "mrboom",
+      "backend": "libretro",
+      "core": "mrboom",
+      "variant": "Shipped RetroArch/MrBoom title, reviewed Quick Menu and selected stock launcher completion",
+      "required": true,
+      "route": "Maintained --tier mrboom-smoke uses exact stock datainit MrBoom.libretro and /usr/lib/libretro/mrboom_libretro.so through the selected unchanged stock launcher, emulatorlauncher on43.1 and batocera-launch on44, without external ROM or BIOS mounts",
+      "formats": [".libretro"],
+      "rights": "Stock-shipped content only; no private media dependency or additional media distribution",
+      "firmware": "No external firmware for the shipped MrBoom route",
+      "research": "docs/completed/specs/batocera-v44-upgrade/research/stock-game-input.md",
+      "gaps": [
+        "Current changed source requires fresh exact-image native qualification and independent title/Quick Menu/title review",
+        "Semantic menu delivery does not establish physical Moonlight forwarding, gameplay, heard audio or frame cadence",
+        "Legacy43 requires autonomous synchronous launcher completion and a live default-context check; native44 requires its independent stock-dispatched gameStop metadata refresh"
+      ],
+      "qualification": { "status": "unqualified", "identity": null }
+    },
     {
       "id": "nes-fceumm",
       "system": "nes",
@@ -246,17 +268,17 @@
       "system": "xbox360",
       "backend": "xenia-canary",
       "core": "xenia-canary",
-      "variant": "Packaged xenia-canary version and Wine/native route must be observed separately",
-      "required": false,
-      "route": "Named nonblocking expanded variant; existing stock supported media only; xenia results do not qualify canary",
+      "variant": "Selected stock Wine-backed xenia-canary; other Xbox360 variants are separate",
+      "required": true,
+      "route": "Maintained --tier xbox360-smoke selects Canary through the release-specific unchanged stock launcher and Wine frontend; fresh and same-prefix cold guest/input/stock-exit proof is required on both43.1 and44",
       "formats": [".iso", ".xex", ".xbox360", ".zar"],
       "rights": "Private authorized use is allowed. No public visual/input fixture is qualified or distributed.",
       "firmware": "No Xbox 360 system-files requirement inferred; actual content, backend and hardware prerequisites still need qualification",
       "research": "https://github.com/xenia-project/hwtests and retained xsdk negative finding",
       "gaps": [
-        "No separately qualified canary fixture",
-        "CPU/log and unsupported-presentation leads are not visual proof",
-        "Native launch/display and Guide+Start transition unrun"
+        "Each changed exact image requires retained selected Canary fresh/cold render, input, stock-exit and independent capture review",
+        "Windows controller discovery and transitions do not substitute for actual guest response or physical Moonlight forwarding",
+        "CPU/log and unsupported-presentation leads are not visual proof"
       ],
       "qualification": { "status": "unqualified", "identity": null }
     }

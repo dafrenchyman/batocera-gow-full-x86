@@ -2,7 +2,6 @@
 
 import base64
 import errno
-import hashlib
 import os
 import re
 import secrets
@@ -26,7 +25,7 @@ def input_properties(output: str, required_class: str) -> dict[str, str]:
         ValueError: The requested publication class is unsupported.
         RuntimeError: Output is oversized, malformed, ambiguous or lacks the class.
     """
-    if required_class not in ("ID_INPUT_KEY", "ID_INPUT_JOYSTICK"):
+    if required_class not in ("ID_INPUT_KEY", "ID_INPUT_JOYSTICK", "ID_INPUT_MOUSE"):
         error_message = "unsupported publication class"
         raise ValueError(error_message)
     if len(output) > MAX_CLASSIFICATION_BYTES or not output.isascii():
@@ -162,15 +161,14 @@ class UdevPublisher:
         valid: Callable[[], bool],
         *,
         required_class: str,
+        _ignored_seat: str | None = None,
     ) -> None:
         """Classify a pinned source and publish metadata while it remains live."""
+        self.classifier_path: str = "/usr/bin/udevadm"
         self.record: OwnedRecord | None = None
         self.advertised: bool = False
+        self.syspath, self.valid, self.required_class = syspath, valid, required_class
         require_live(valid, "before classification")
-        with Path("/usr/bin/udevadm").open("rb") as stream:
-            self.classifier_sha256: str = hashlib.file_digest(
-                stream, "sha256"
-            ).hexdigest()
         result = subprocess.run(  # noqa: S603 - fixed executable, argv only.
             ["/usr/bin/udevadm", "test-builtin", "input_id", str(syspath)],
             capture_output=True,
@@ -178,16 +176,18 @@ class UdevPublisher:
             timeout=5,
             check=True,
         )
-        with Path("/usr/bin/udevadm").open("rb") as stream:
-            if (
-                hashlib.file_digest(stream, "sha256").hexdigest()
-                != self.classifier_sha256
-            ):
-                error_message = "stock classifier changed during classification"
-                raise RuntimeError(error_message)
         self.properties: dict[str, str] = input_properties(
             result.stdout, required_class
         )
+        if _ignored_seat is not None:
+            if not re.fullmatch(
+                "gow-(?:key-menu|shortcut)-[a-zA-Z0-9_-]{1,64}", _ignored_seat
+            ):
+                message = "invalid private input source seat"
+                raise ValueError(message)
+            self.properties.update(
+                {"ID_SEAT": _ignored_seat, "LIBINPUT_IGNORE_DEVICE": "1"}
+            )
         self.event: dict[str, str] = {
             "DEVPATH": str(syspath).removeprefix("/sys"),
             "DEVNAME": str(node),
@@ -214,7 +214,7 @@ class UdevPublisher:
             self.close()
             raise
 
-    def notify(self, action: str) -> None:
+    def notify(self, action: str, *, timeout: float = 5.0) -> None:
         """Send this device's app-local event through Wolf's existing sender."""
         properties = {
             "ACTION": action,
@@ -227,7 +227,7 @@ class UdevPublisher:
         result = subprocess.run(  # noqa: S603 - fixed executable, argv only.
             ["/usr/bin/fake-udev", "-m", base64.b64encode(payload).decode("ascii")],
             capture_output=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
         if result.returncode:
@@ -240,6 +240,44 @@ class UdevPublisher:
                 ]
             )
             raise RuntimeError(error_message)
+
+    def refresh(
+        self, *, deadline: float, guard: Callable[[], None]
+    ) -> dict[str, object]:
+        """Reclassify and CHANGE the same record without replacing its inode.
+
+        Only the owned lifecycle service calls this after real emulator death
+        and stock reset. It is not an observer wake or a device-lifetime change.
+        """
+        require_live(self.valid, "before metadata refresh")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            msg = "Metadata refresh deadline expired"
+            raise TimeoutError(msg)
+        result = subprocess.run(  # noqa: S603 - fixed stock classifier and the validated owned sysfs path, never a shell.
+            ["/usr/bin/udevadm", "test-builtin", "input_id", str(self.syspath)],
+            capture_output=True,
+            text=True,
+            timeout=remaining / 2,
+            check=True,
+        )
+        classified = input_properties(result.stdout, self.required_class)
+        if classified != self.properties:
+            msg = "Live final keyboard classification changed"
+            raise RuntimeError(msg)
+        require_live(self.valid, "after reclassification")
+        guard()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            msg = "Metadata CHANGE deadline expired"
+            raise TimeoutError(msg)
+        self.notify("change", timeout=remaining)
+        require_live(self.valid, "after metadata CHANGE")
+        return {
+            "action": "change",
+            "classifier_path": self.classifier_path,
+            "properties": classified,
+        }
 
     def close(self) -> None:
         """Remove the owned record, then withdraw its advertisement if still owned."""

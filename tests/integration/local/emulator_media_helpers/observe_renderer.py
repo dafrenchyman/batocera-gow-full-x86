@@ -6,10 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from batocera_gow.runtime import emulator_probe as module
+from batocera_gow.runtime.diagnostics import emulator_probe as module
+from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
 from batocera_gow.runtime.emulator_lifecycle import ProcessIdentity
 from batocera_gow.runtime.input_transport import process_stat
-from batocera_gow.runtime.transport_probe import ProbeError
 
 
 def main() -> None:

@@ -8,10 +8,14 @@ import select
 import signal
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from batocera_gow.runtime.diagnostics.emulator_probe import Clock as ProductionClock
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
+from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
 from batocera_gow.runtime.emulator_lifecycle import (
     EmulatorLifecycle,
     ExitBudgets,
@@ -21,8 +25,203 @@ from batocera_gow.runtime.emulator_lifecycle import (
     TransitionError,
     stock_termination,
 )
+from batocera_gow.runtime.input_transport import process_stat
+from batocera_gow.runtime.selection import ImageSelection
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
+
+
+@pytest.mark.parametrize(
+    ("fault", "kind"),
+    [
+        ("none", "exited"),
+        ("signal", "signaled"),
+        ("legacy-selection", None),
+        ("private-traceback", None),
+        ("nonzero", None),
+        ("trailing", None),
+        ("duplicate", None),
+        ("truncated", None),
+        ("wrong-namespace", None),
+    ],
+)
+def test_v44_diagnostic_uses_its_stock_namespace_and_rejects_damaged_envelopes(
+    fault: str, kind: str | None
+) -> None:
+    """Stock44 diagnostics cannot borrow legacy or incomplete successful records."""
+    prefix = b"[2026-11-22 01:02:03] "
+    first = (
+        prefix + b"[INFO   ] (batocera_launch.launch:launch:53): Batocera version: 44\n"
+    )
+    final = prefix + (
+        b"[DEBUG  ] (batocera_launch.launch:launch:87): "
+        b"Exiting batocera-launch with status 0\n"
+    )
+    middle = b""
+    if fault == "signal":
+        middle = prefix + (
+            b"[DEBUG  ] (batocera_launch.launch:launch:84): "
+            b"Emulator terminated by signal (Terminated: 15)\n"
+        )
+    elif fault == "private-traceback":
+        middle = b"Traceback (most recent call last):\nprivate content\n"
+    elif fault == "nonzero":
+        final = final.replace(b"status 0", b"status 1")
+    output = first + middle + final
+    if fault == "trailing":
+        output += b"private trailing output\n"
+    elif fault == "duplicate":
+        output += final
+    elif fault == "truncated":
+        output = output[:-1]
+    elif fault == "wrong-namespace":
+        output = output.replace(b"batocera_launch.launch", b"private.lookalike")
+    selection = (
+        ImageSelection("43.1", "generic", "xwayland-openbox")
+        if fault == "legacy-selection"
+        else ImageSelection("44", "v3", "stock-labwc")
+    )
+    result = stock_termination(output, selection=selection)
+    assert result.kind == kind
+    assert (result.reason is None) is (kind is not None)
+    assert "private" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("markers", "expected"),
+    [
+        (b'[INFO] [GLCore] Found GL context: "gl_sdl".\n', "gl_sdl"),
+        (b'[INFO] [GL] Found GL context: "wayland".\n', "wayland"),
+        (
+            b'[GL] Found GL context: "gl_sdl"\n[GLCore] Found GL context: "gl_sdl"\n',
+            "gl_sdl",
+        ),
+        (b"[INFO] renderer has no context marker\n", None),
+        (b'[GLCore] Found GL context: "foreign"\n', "refused"),
+        (
+            b'[GL] Found GL context: "gl_sdl"\n[GLCore] Found GL context: "wayland"\n',
+            "refused",
+        ),
+    ],
+)
+def test_live_gl_route_uses_real_stock_marker_bytes(
+    tmp_path: Path, markers: bytes, expected: str | None
+) -> None:
+    """Actual pipe bytes, not desired configuration, select one supported route."""
+    reader, writer = os.pipe()
+    try:
+        assert os.write(writer, markers) == len(markers)
+    finally:
+        os.close(writer)
+    with os.fdopen(reader, "rb") as stream, closing(PrivateOutput(stream)) as output:
+        assert output.read_complete(timeout=1) == markers
+        probe = EmulatorProbe(
+            directory=tmp_path,
+            case="mrboom-mrboom",
+            image_selection=ImageSelection("44", "v3", "stock-labwc"),
+        )
+        probe.launcher_output = output
+        if expected == "refused":
+            with pytest.raises(ProbeError):
+                probe.live_gl_context()
+        else:
+            assert probe.live_gl_context() == expected
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "foreign-operand",
+        "unknown-frame",
+        "additional-fatal",
+        "unhandled-outside",
+        "native",
+        "missing-final-pin",
+        "missing-boundary",
+    ],
+)
+def test_stock43_handled_syslog_blocks_remain_warnings_not_launch_failures(
+    fault: str,
+) -> None:
+    """Source-caught errors cannot hide foreign frames, operands or fatal output."""
+    blocks = (
+        Path(__file__).with_name("emulator_media_helpers")
+        / "stock43_handled_evmapy.txt"
+    ).read_bytes()
+    if fault == "foreign-operand":
+        blocks = blocks.replace(
+            b"/var/run/evmapy/event11.json", b"/private/foreign.json"
+        )
+    elif fault == "unknown-frame":
+        blocks = blocks.replace(b"in _connect_unixsocket", b"in foreign_handler", 1)
+    elif fault == "additional-fatal":
+        blocks += b"Traceback (most recent call last):\nRuntimeError: fatal\n"
+    elif fault == "unhandled-outside":
+        blocks += (
+            b"Traceback (most recent call last):\n"
+            b"FileNotFoundError: [Errno 2] foreign\n"
+        )
+    elif fault == "missing-boundary":
+        blocks = blocks.replace(b"Arguments: ()\n", b"", 1)
+    prefix = b"2026-11-30 01:02:03,000 "
+    output = (
+        prefix
+        + b"INFO (emulatorlauncher.py:200):launch Batocera version: 43.1\n"
+        + blocks
+        + prefix
+        + b"DEBUG (emulatorlauncher.py:686):launch Exiting configgen with status 0\n"
+    )
+    decision = stock_termination(
+        output,
+        selection=(
+            ImageSelection("44", "v3", "stock-labwc")
+            if fault == "native"
+            else ImageSelection("43.1", "generic", "xwayland-openbox")
+        ),
+        legacy_final_event=None if fault == "missing-final-pin" else "event11",
+    )
+    if fault == "none":
+        assert decision.kind == "exited"
+        assert decision.reason is None
+        assert decision.warnings == ("handled-stock-evmapy-syslog-unavailable",)
+        assert decision.logging_error is not None
+    else:
+        assert decision.kind is None
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        b"unknown prefix --- Logging error ---\n",
+        b"--- Logging error --- unknown suffix\n",
+    ],
+)
+@pytest.mark.parametrize("handled", [False, True])
+def test_unknown_logging_markers_cannot_borrow_valid_stock_completion(
+    marker: bytes, *, handled: bool
+) -> None:
+    """Every marker must belong to a consumed formal envelope, not a known neighbor."""
+    blocks = (
+        (
+            Path(__file__).with_name("emulator_media_helpers")
+            / "stock43_handled_evmapy.txt"
+        ).read_bytes()
+        if handled
+        else b""
+    )
+    output = (
+        stock_log(b"INFO (emulatorlauncher.py:200):launch Batocera version: 43.1")
+        + blocks
+        + marker
+        + stock_log(
+            b"DEBUG (emulatorlauncher.py:686):launch Exiting configgen with status 0"
+        )
+    )
+    decision = stock_termination(output, legacy_final_event="event11")
+    assert decision.kind is None
+    assert decision.reason == "logging-error"
+    assert decision.warnings == ()
 
 
 class Clock:
@@ -240,11 +439,213 @@ def test_prechord_readiness_recovery_requires_a_new_continuous_interval() -> Non
     assert result["same_emulator_exited"] is True
 
 
+def test_xenia_preparation_does_not_consume_its_emulator_render_interval() -> None:
+    """A late original actor still receives its finite output interval."""
+    clock = Clock()
+
+    class PreparedRuntime(Runtime):
+        """Expose preparation followed by one original actor's rendered output."""
+
+        def observe(self) -> Observation:
+            """Keep the emulator absent until preparation actually finishes."""
+            row = super().observe()
+            if clock.now() < 37.5:
+                return dataclasses.replace(
+                    row,
+                    emulator=None,
+                    alive=False,
+                    active_pid=None,
+                    core_loaded=False,
+                    rendered_content=False,
+                )
+            return dataclasses.replace(
+                row, rendered_content=clock.now() >= 45, emulator_pinned_at=37.5
+            )
+
+    runtime = PreparedRuntime()
+    result = EmulatorLifecycle(
+        runtime=runtime, clock=clock, budgets=ExitBudgets(preparation=60)
+    ).run()
+    assert result["same_emulator_exited"] is True
+    assert runtime.effects == ["emulator-before-exit", "native-guide-start"]
+    assert clock.now() >= 47
+
+
+class PreparationRuntime(Runtime):
+    """Model one finite preparation and immutable original-actor pin."""
+
+    def __init__(
+        self,
+        clock: Clock,
+        *,
+        prepared_at: float = 0.1,
+        first_use: float = 0,
+        render_after: float = 0,
+        fault: str = "none",
+    ) -> None:
+        """Borrow a phase clock and independently controlled stage durations."""
+        super().__init__()
+        self.clock: Clock = clock
+        self.prepared_at: float = prepared_at
+        self.first_use: float = first_use
+        self.render_after: float = render_after
+        self.fault: str = fault
+        self.pinned_at: float | None = None
+        self.pinned_observations: int = 0
+
+    def observe(self) -> Observation:
+        """Charge first-use work from the pin, never from callback completion."""
+        row = super().observe()
+        if self.clock.now() < self.prepared_at:
+            return dataclasses.replace(
+                row,
+                emulator=None,
+                alive=False,
+                active_pid=None,
+                core_loaded=False,
+                rendered_content=False,
+            )
+        if self.pinned_at is None:
+            self.pinned_at = self.clock.now()
+            self.clock.sleep(self.first_use)
+        self.pinned_observations += 1
+        row = dataclasses.replace(
+            row,
+            emulator_pinned_at=self.pinned_at,
+            rendered_content=self.clock.now() >= self.pinned_at + self.render_after,
+        )
+        if self.pinned_observations > 1 and self.stage == "playing":
+            if self.fault == "replacement":
+                row = dataclasses.replace(row, emulator=ProcessIdentity(42, 101))
+            elif self.fault == "pid-reuse":
+                row = dataclasses.replace(row, emulator=ProcessIdentity(41, 101))
+            elif self.fault == "missing":
+                row = dataclasses.replace(row, emulator=None)
+            elif self.fault == "dead":
+                row = dataclasses.replace(row, alive=False)
+            elif self.fault == "pin-reset":
+                row = dataclasses.replace(row, emulator_pinned_at=self.clock.now())
+        return row
+
+
+def preparation_transition(runtime: PreparationRuntime) -> dict[str, object]:
+    """Exercise selected-Xenia accounting from its original phase-entry clock."""
+    return EmulatorLifecycle(
+        runtime=runtime,
+        clock=runtime.clock,
+        budgets=ExitBudgets(
+            preparation=2, startup=1, before_chord=0.2, exit=1, poll=0.05
+        ),
+        preparation_started=0,
+    ).run()
+
+
+@pytest.mark.parametrize("prepared_at", [0, 1.9, 1.95])
+def test_original_pin_before_preparation_expiry_gets_one_render_budget(
+    prepared_at: float,
+) -> None:
+    """Crossing preparation expiry after the pin cannot steal rendering time."""
+    runtime = PreparationRuntime(Clock(), prepared_at=prepared_at, render_after=0.3)
+    result = preparation_transition(runtime)
+    timing = result["startup_timing"]
+    assert isinstance(timing, dict)
+    assert runtime.pinned_at is not None
+    assert timing["preparation_started"] == 0
+    assert timing["preparation_deadline"] == 2
+    assert timing["emulator_pinned"] == runtime.pinned_at
+    assert timing["render_deadline"] == runtime.pinned_at + 1
+    assert timing["output_ready"] < timing["render_deadline"]
+    assert result["same_emulator_exited"] is True
+
+
+@pytest.mark.parametrize("prepared_at", [2, 2.05, math.inf])
+def test_preparation_expiry_never_restarts_at_first_emulator(
+    prepared_at: float,
+) -> None:
+    """No emulator, exact-boundary and late pins all refuse without input."""
+    runtime = PreparationRuntime(Clock(), prepared_at=prepared_at)
+    with pytest.raises(TransitionError):
+        preparation_transition(runtime)
+    assert runtime.clock.now() == 2
+    assert runtime.effects == []
+
+
+@pytest.mark.parametrize("first_use", [0.85, 1, 1.1])
+def test_first_use_and_continuous_readiness_consume_original_render_budget(
+    first_use: float,
+) -> None:
+    """Callback completion and first readiness cannot reset the render deadline."""
+    runtime = PreparationRuntime(Clock(), first_use=first_use)
+    with pytest.raises(TransitionError):
+        preparation_transition(runtime)
+    assert runtime.effects == []
+
+
+@pytest.mark.parametrize(
+    "fault", ["replacement", "pid-reuse", "missing", "dead", "pin-reset"]
+)
+def test_preparation_split_never_tolerates_loss_or_reset_of_original_pin(
+    fault: str,
+) -> None:
+    """One observed original actor cannot be replaced, recovered or recharged."""
+    runtime = PreparationRuntime(Clock(), fault=fault)
+    with pytest.raises(TransitionError):
+        preparation_transition(runtime)
+    assert runtime.effects == []
+
+
+def test_launch_work_remains_inside_preparation_from_phase_entry() -> None:
+    """Starting observation later cannot move the absolute preparation boundary."""
+    clock = Clock()
+    clock.sleep(1.5)
+    runtime = PreparationRuntime(clock, prepared_at=2.1)
+    with pytest.raises(TransitionError):
+        preparation_transition(runtime)
+    assert clock.now() == 2
+    assert runtime.effects == []
+
+
+@pytest.mark.parametrize("receipt", [None, True, -1, 100, math.nan, math.inf])
+def test_preparation_requires_a_current_finite_original_pin_receipt(
+    receipt: float | None,
+) -> None:
+    """Missing, stale, future or malformed pin clocks never admit native input."""
+    clock = Clock()
+
+    class InvalidReceipt(PreparationRuntime):
+        """Preserve actual actor state while corrupting only its pin receipt."""
+
+        def observe(self) -> Observation:
+            """Return an invalid boundary only once an emulator exists."""
+            row = super().observe()
+            return dataclasses.replace(row, emulator_pinned_at=receipt)
+
+    runtime = InvalidReceipt(clock)
+    with pytest.raises(TransitionError):
+        preparation_transition(runtime)
+    assert runtime.effects == []
+
+
+@pytest.mark.parametrize("initial", [2, 2.1])
+def test_expired_preparation_never_starts_first_use_observation(initial: float) -> None:
+    """Work already spent launching remains charged before the first callback."""
+    clock = Clock()
+    clock.sleep(initial)
+    runtime = PreparationRuntime(clock)
+    with pytest.raises(TransitionError):
+        preparation_transition(runtime)
+    assert runtime.observations == 0
+    assert runtime.effects == []
+
+
+@pytest.mark.parametrize("budget", ["exit", "preparation"])
 @pytest.mark.parametrize("value", [0, -1, math.inf, math.nan])
-def test_unbounded_or_nonpositive_deadlines_are_rejected(value: float) -> None:
+def test_unbounded_or_nonpositive_deadlines_are_rejected(
+    budget: str, value: float
+) -> None:
     """Refuse deadlines that cannot bound an owned lifecycle operation."""
     with pytest.raises(ValueError, match=r"\S"):
-        ExitBudgets(exit=value)
+        ExitBudgets(**{budget: value})
 
 
 class ProcessRuntime(Runtime):
@@ -258,6 +659,7 @@ class ProcessRuntime(Runtime):
         self.child, self.ready = child, ready
         self.descriptor: int = os.pidfd_open(child.pid)
         self.emulator: ProcessIdentity = ProcessIdentity(child.pid, 1)
+        self.emulator_pinned_at: float | None = None
         self.sent: bool = False
 
     def observe(self) -> Observation:
@@ -274,6 +676,7 @@ class ProcessRuntime(Runtime):
             launcher_code=code,
             rendered_content=self.ready.is_file(),
             emulator_termination=termination,
+            emulator_pinned_at=self.emulator_pinned_at,
         )
 
     def guide_start(self) -> bool:
@@ -290,9 +693,14 @@ class ProcessRuntime(Runtime):
         return True
 
 
-def test_real_process_exit_requires_readiness_and_owned_input(tmp_path: Path) -> None:
+@pytest.mark.parametrize("phased", [False, True])
+def test_real_process_exit_requires_readiness_and_owned_input(
+    tmp_path: Path, *, phased: bool
+) -> None:
     """Observe a real pidfd exit only after readiness and owned pipe input."""
     ready = tmp_path / "ready"
+    clock = ProductionClock()
+    phase_started = clock.now()
     child = subprocess.Popen(  # noqa: S603 - Run only the controlled readiness/exit fixture.
         [
             sys.executable,
@@ -310,9 +718,29 @@ def test_real_process_exit_requires_readiness_and_owned_input(tmp_path: Path) ->
         assert select.select([output], [], [], 2)[0], "Process readiness timed out"
         assert output.readline() == b"ready\n"
         assert ready.is_file()
-        result = exercise(runtime)
+        if phased:
+            runtime.emulator = ProcessIdentity(child.pid, process_stat(child.pid)[1])
+            runtime.emulator_pinned_at = clock.now()
+            result = EmulatorLifecycle(
+                runtime=runtime,
+                clock=clock,
+                budgets=ExitBudgets(
+                    preparation=5, startup=2, before_chord=0.02, exit=1, poll=0.01
+                ),
+                preparation_started=phase_started,
+            ).run()
+            timing = result["startup_timing"]
+            assert isinstance(timing, dict)
+            assert timing["preparation_started"] == phase_started
+            assert timing["emulator_pinned"] == runtime.emulator_pinned_at
+            assert timing["output_ready"] < timing["render_deadline"]
+        else:
+            result = exercise(runtime)
         assert child.returncode == 0
-        assert result["emulator"] == {"pid": child.pid, "start": 1}
+        assert result["emulator"] == {
+            "pid": child.pid,
+            "start": runtime.emulator.start,
+        }
         assert runtime.effects == ["emulator-before-exit", "native-guide-start"]
     finally:
         os.close(runtime.descriptor)

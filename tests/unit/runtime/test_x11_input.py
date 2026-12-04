@@ -346,22 +346,27 @@ class TestInputOwnership:
         self.report("mouse")
         assert len(self.sink.events) == 8
 
-    def test_dropped_frame_releases_affected_holds_and_reports_failure(self) -> None:
-        """Dropped frame releases affected holds and reports failure."""
+    @pytest.mark.parametrize("sync_value", [0, 1, -7, -(2**31), 2**31 - 1])
+    def test_dropped_frame_releases_affected_holds_and_reports_failure(
+        self, sync_value: int
+    ) -> None:
+        """Release the lost source and ignore through its next report at any value."""
         self.key("broken", 29, 1)
         self.key("broken", 46, 1)
         self.key("healthy", 29, 1)
         self.key("broken", 0x110, 1)
         self.state.feed("broken", x11_input.EV_REL, x11_input.REL_X, 30)
         with pytest.raises(RuntimeError, match=r"dropped.*broken"):
-            self.state.feed("broken", x11_input.EV_SYN, x11_input.SYN_DROPPED, 0)
+            self.state.feed(
+                "broken", x11_input.EV_SYN, x11_input.SYN_DROPPED, sync_value
+            )
         assert self.sink.keys == {29}
         assert self.sink.buttons == set()
         assert self.sink.position == [0, 0]
         # Events after the drop are an incomplete frame, not fresh presses.
         self.key("broken", 46, 1)
         self.state.feed("broken", x11_input.EV_REL, x11_input.REL_X, 50)
-        self.report("broken")
+        self.state.feed("broken", x11_input.EV_SYN, x11_input.SYN_REPORT, sync_value)
         assert self.sink.keys == {29}
         assert self.sink.position == [0, 0]
         self.key("broken", 30, 1)
@@ -387,7 +392,10 @@ class TestInputOwnership:
             (x11_input.EV_REL, 2, 1),
             (x11_input.EV_REL, 11, 120),
             (x11_input.EV_SYN, 2, 0),
-            (x11_input.EV_SYN, x11_input.SYN_REPORT, 1),
+            (x11_input.EV_SYN, 1, 1),
+            (x11_input.EV_SYN, 65535, -7),
+            (x11_input.EV_SYN, x11_input.SYN_REPORT, 2**31),
+            (x11_input.EV_SYN, x11_input.SYN_DROPPED, True),
             (x11_input.EV_MSC, 6, 1),
             (3, 0, 1),
             (5, 0, 1),

@@ -1,11 +1,11 @@
-"""Run Xenia's Winebus preflight before stock emulatorlauncher and configgen.
+"""Run Xenia's Winebus preflight before the selected stock launcher and configgen.
 
 The packaged xenia_launcher.py shim loads this module in the same Python process:
 
     EmulationStation
       -> xenia_launcher.py -> this module
           -> check Winebus readiness
-          -> exec stock emulatorlauncher with the original arguments
+          -> exec the selected stock launcher with the original arguments
               -> configgen
               -> Xenia
 
@@ -29,9 +29,12 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
+from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
+
 PREFIX = Path("/userdata/system/wine-bottles/xbox360")
 WINE64 = Path("/usr/wine/wine-proton/bin/wine64")
-STOCK_LAUNCHER = "/usr/bin/emulatorlauncher"
+IMAGE_SELECTION = Path("/opt/gow-full-x86/image-selection.json")
 _SERVICE = r"HKLM\System\CurrentControlSet\Services\winebus"
 _ROOT_DEVICE = r"HKLM\System\CurrentControlSet\Enum\ROOT\WINE\WINEBUS"
 _SYSTEM_GUID = "{4D36E97D-E325-11CE-BFC1-08002BE10318}"
@@ -397,8 +400,20 @@ class WinebusReadiness:
             output.clear()
 
 
-def main() -> int:
+def main(
+    *,
+    selection: ImageSelection | None = None,
+    prefix: Path = PREFIX,
+    wine: Path | None = None,
+    launcher: str | None = None,
+) -> int:
     """Prepare Winebus before configgen, then exec stock with original arguments.
+
+    Args:
+        selection: Validated packaged selection, or load immutable image metadata.
+        prefix: Owned Xbox360 bottle, injectable for isolated process tests.
+        wine: Explicit executable for isolated tests; production uses stock Wine.
+        launcher: Explicit test exec target; production uses the stock launcher.
 
     Argument forwarding preserves the controller and game-launch information
     supplied by EmulationStation:
@@ -406,17 +421,28 @@ def main() -> int:
     - sys.argv[0] names our launcher script, so it is discarded.
     - sys.argv[1:] contains the original controller and game-launch arguments.
     - * expands those arguments into the replacement launcher's argument list.
-    - STOCK_LAUNCHER supplies the replacement program's argv[0].
+    - The immutable image selection supplies the stock Wine and launcher paths.
 
     Successful exec replaces this process and never returns. The stock launcher
     determines the eventual exit status; handled preflight or exec failures
     return 1.
     """
     try:
-        WinebusReadiness(prefix=PREFIX, wine64=WINE64).ensure_ready()
-        os.execv(STOCK_LAUNCHER, [STOCK_LAUNCHER, *sys.argv[1:]])  # noqa: S606 - Absolute stock launcher.
+        stock = StockContract(
+            ImageSelection.load(IMAGE_SELECTION) if selection is None else selection
+        )
+        stock_launcher = stock.launcher if launcher is None else launcher
+        WinebusReadiness(
+            prefix=prefix, wine64=Path(stock.wine) if wine is None else wine
+        ).ensure_ready()
+        os.execv(  # noqa: S606 - Absolute stock launcher.
+            stock_launcher, [stock_launcher, *sys.argv[1:]]
+        )
     except ReadinessError as error:
         sys.stderr.write("Xenia Winebus readiness: " + str(error) + ".\n")
+        return 1
+    except (ValueError, TypeError):
+        sys.stderr.write("Xenia Winebus readiness: invalid packaged image selection.\n")
         return 1
     except OSError:
         sys.stderr.write("Xenia Winebus readiness: cannot exec the stock launcher.\n")

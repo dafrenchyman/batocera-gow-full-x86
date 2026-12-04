@@ -68,4 +68,4 @@ However, navigating to Graphics API and selecting Vulkan that way would be UI au
 - **P8:** [Pinned SystemConf cache and merge saver](https://github.com/batocera-linux/batocera-emulationstation/blob/2c29a330e487210a7d51ad2650bb7b280ea44c86/es-core/src/SystemConf.cpp).
 - **N1:** [Newer HTTP server, including `/input`](https://github.com/batocera-linux/batocera-emulationstation/blob/703116c6aefb61c68f1a5ea1e725ea8bb4d6ba52/es-app/src/services/HttpServerThread.cpp).
 - **L1:** [Existing launcher and precedence research](launcher-configuration-options.md#what-wins-when-settings-disagree), backed by pinned `Emulator.py` and `unixSettings.py`.
-- **L2:** [Existing emulator probe](../../../../../src/batocera_gow/runtime/emulator_probe.py), renderer preparation, generated-selection and active-backend checks.
+- **L2:** [Existing emulator probe](../../../../../src/batocera_gow/runtime/diagnostics/emulator_probe.py), renderer preparation, generated-selection and active-backend checks.

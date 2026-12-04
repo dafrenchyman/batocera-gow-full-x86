@@ -5,7 +5,15 @@ import io
 import json
 import subprocess
 import tarfile
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class LoadedImage:
+    """Identify the loaded Docker configuration, independently of mutable files."""
+
+    image_id: str
 
 
 class ImagePackager:
@@ -30,8 +38,8 @@ class ImagePackager:
         info.mode, info.mtime, info.size = 0o644, 0, len(data)
         archive.addfile(info, io.BytesIO(data))
 
-    def load(self, layer: Path, tag: str, labels: dict[str, str]) -> str:
-        """Load the existing tar as one unchanged layer and return its config digest.
+    def load(self, layer: Path, tag: str, labels: dict[str, str]) -> LoadedImage:
+        """Load one unchanged layer and return its immutable Docker identity.
 
         Args:
             layer: Complete metadata-preserving root filesystem archive.
@@ -43,6 +51,8 @@ class ImagePackager:
             OSError: The archive or subprocess cannot be accessed.
         """
         digest = hashlib.sha256()
+        # Docker's rootfs.diff_ids requires this digest before config emission.
+        # It is a format identity, not a separate project archive receipt.
         with layer.open("rb") as stream:
             for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
                 digest.update(block)
@@ -59,7 +69,7 @@ class ImagePackager:
                     ],
                     "Entrypoint": [
                         "/usr/bin/python3",
-                        "/opt/gow-full-x86/input_transport.py",
+                        "/opt/gow-full-x86/startup.py",
                         "--",
                         "/opt/gow-full-x86/entrypoint.sh",
                     ],
@@ -115,4 +125,4 @@ class ImagePackager:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-        return "sha256:" + config_name.removesuffix(".json")
+        return LoadedImage("sha256:" + config_name.removesuffix(".json"))

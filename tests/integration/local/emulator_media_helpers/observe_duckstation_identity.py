@@ -5,8 +5,8 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from batocera_gow.runtime.emulator_probe import duckstation_identity
-from batocera_gow.runtime.transport_probe import ProbeError
+from batocera_gow.runtime.diagnostics.emulator_probe import duckstation_identity
+from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
 
 
 def main() -> None:
@@ -19,9 +19,9 @@ def main() -> None:
     )
     with (
         patch(
-            "batocera_gow.runtime.emulator_probe.subprocess.run", return_value=captured
+            "batocera_gow.runtime.diagnostics.emulator_probe.subprocess.run",
+            return_value=captured,
         ),
-        patch("batocera_gow.runtime.emulator_probe.digest", return_value="a" * 64),
     ):
         try:
             sys.stdout.write(json.dumps(duckstation_identity()) + "\n")

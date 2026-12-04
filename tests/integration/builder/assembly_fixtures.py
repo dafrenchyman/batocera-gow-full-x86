@@ -17,7 +17,7 @@ from batocera_gow.builder.assemble import Assembler, extract_archive, package_ro
 from batocera_gow.builder.inventory import (
     Entry,
     Inventory,
-    digest_file,
+    compare_file,
     read_snapshot,
     saved_image_layer,
     verify_image,
@@ -29,6 +29,7 @@ from batocera_gow.host.common import (
 )
 from batocera_gow.host.image import ImagePackager
 from batocera_gow.provenance import project_mounts
+from batocera_gow.runtime.selection import profile_selection
 
 
 def make_layers(directory: Path, *, collision: bool = False) -> Entry:
@@ -156,7 +157,7 @@ def exercise(directory: Path, project_root: Path) -> None:
     output.mkdir()
     result = Assembler(image, output, project_root=project_root).assemble()
     _verify_stock(directory, output, expected)
-    _verify_package(directory, output, project_root)
+    _verify_package(directory, output)
     _verify_refusals(directory, project_root)
     sys.stdout.write(
         json.dumps(
@@ -220,7 +221,7 @@ def _verify_stock(directory: Path, output: Path, expected: Entry) -> None:
     )
 
 
-def _verify_package(directory: Path, output: Path, project_root: Path) -> None:
+def _verify_package(directory: Path, output: Path) -> None:
     """Exercise nested additive ownership hardening and exact stock preservation."""
     reference = read_snapshot(output / "stock-manifest.json")
     closure = directory / "closure"
@@ -231,6 +232,10 @@ def _verify_package(directory: Path, output: Path, project_root: Path) -> None:
     run(["tar", "-cf", directory / "bridge.tar", "-C", closure, "nix"])
     runtime = directory / "runtime"
     runtime.mkdir()
+    (runtime / "image-selection.json").write_text(
+        json.dumps(profile_selection("batocera-v43.1-generic").record()),
+        encoding="utf-8",
+    )
     (runtime / "entrypoint.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chown(runtime, 1000, 1000)
     os.chown(runtime / "entrypoint.sh", 1000, 1000)
@@ -258,7 +263,6 @@ def _verify_package(directory: Path, output: Path, project_root: Path) -> None:
         runtime,
         output / "stock-share.tar",
         package,
-        project_root=project_root,
     )
     packaged = directory / "packaged-root"
     packaged.mkdir()
@@ -365,9 +369,7 @@ def main() -> None:
                 [*docker, "image", "save", image], stdout=stream, check=True
             )
         exact_layer = saved_image_layer(saved, output)
-        assert digest_file(exact_layer) == digest_file(
-            output / "package/final-root.tar"
-        )
+        compare_file(exact_layer, output / "package/final-root.tar")
         verify_image(
             output / "assembled/stock-manifest.json",
             image,
@@ -375,6 +377,8 @@ def main() -> None:
             output / "verification",
             project_root=project_root,
             docker=docker,
+            stock_root=output / "assembled/stock-root.tar",
+            stock_share=output / "assembled/stock-share.tar",
         )
     finally:
         run([*docker, "image", "rm", image])

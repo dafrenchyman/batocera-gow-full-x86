@@ -1,0 +1,32 @@
+parent-pointer, the batocera-gow-full-x86 input-compatibility library
+Copyright (C) 2026 batocera-gow-full-x86 contributors
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+Only parent-pointer.c and its build.sh are newly owned library source licensed
+under LGPL version 2.1 or, at your option, any later version. This is an in-process
+shared library loaded into stock LabWC, not a separate program or compositor.
+Existing original project code remains LGPL-3.0-only. This notice does not
+relicense LabWC, wlroots, Batocera, Wolf or any other bundled component.
+
+The complete GNU LGPL version 2.1 is in COPYING.LGPL-2.1. The complete GNU GPL
+version 2 is in COPYING.GPL-2.0. The library is provided without warranty, including
+any implied warranty of merchantability or fitness for a particular purpose.
+The license texts are verbatim copies from Debian's common-licenses distribution.
+
+include/wlr contains the compiler-derived transitive closure of 16 required
+complete, unmodified public headers from official wlroots 0.20.2. They retain
+the upstream MIT copyright and permission notice in COPYING.wlroots, including
+Drew DeVault, Jari Vetoniemi and wlroots contributors. Any embedded individual
+notices remain unchanged in the required source files.
+Upstream archive:
+https://gitlab.freedesktop.org/wlroots/wlroots/-/releases/0.20.2/downloads/wlroots-0.20.2.tar.gz
+Original upstream archive SHA256:
+80c567d2ed4efb2cfa6b077f22c7a710d9c78ba4e185a75e8694001114af0733
+Only the original upstream archive was verified with this checksum. This is not
+a hash of project source or evidence and does not identify the stock binary build.
+
+BUILDING describes source rebuilding, replacement and the public API boundary.
+The installed library/source/notices are at /opt/gow-full-x86/native-parent-input.
+A future image distributor must separately satisfy all bundled-component source,
+notice and other redistribution obligations. This library's exception alone does
+not authorize publication of the image or establish image-wide compliance.

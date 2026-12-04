@@ -5,6 +5,7 @@ import os
 import struct
 from pathlib import Path
 from typing import TextIO
+from uuid import UUID
 
 import pytest
 
@@ -15,8 +16,11 @@ from batocera_gow.runtime.mounted_media import (
     inspect_media,
     read_selection,
     select_media,
+    select_stock_mrboom,
     write_selection,
 )
+
+RANDOM_UUID_VERSION = 4
 
 
 def library(tmp_path: Path, system: str = "nes") -> Path:
@@ -32,6 +36,43 @@ def library(tmp_path: Path, system: str = "nes") -> Path:
     root = tmp_path / "library"
     (root / system).mkdir(parents=True)
     return root
+
+
+@pytest.mark.parametrize("damage", ["none", "changed", "missing", "symlink"])
+def test_shipped_mrboom_selection_never_discovers_private_alternates(
+    tmp_path: Path, damage: str
+) -> None:
+    """Only the exact datainit marker can satisfy the maintained stock case."""
+    root = library(tmp_path, "mrboom")
+    shipped = tmp_path / "stock/usr/share/batocera/datainit/roms/mrboom/MrBoom.libretro"
+    shipped.parent.mkdir(parents=True)
+    shipped.write_bytes(b"synthetic stock marker")
+    target = root / "mrboom/MrBoom.libretro"
+    target.write_bytes(b"synthetic stock marker")
+    (root / "mrboom/alternative.libretro").write_bytes(b"private alternate")
+    if damage == "changed":
+        target.write_bytes(b"private replacement")
+    elif damage == "missing":
+        target.unlink()
+    elif damage == "symlink":
+        target.unlink()
+        target.symlink_to(shipped)
+    if damage != "none":
+        with pytest.raises(MediaError):
+            select_stock_mrboom(root, stock_root=tmp_path / "stock")
+    else:
+        selected = select_stock_mrboom(root, stock_root=tmp_path / "stock")
+        assert selected.entry == "mrboom/MrBoom.libretro"
+        assert len(selected.members) == 1
+        assert selected.members[0].size == 22
+        independent = select_stock_mrboom(root, stock_root=tmp_path / "stock")
+        assert independent.identity != selected.identity
+        assert independent.members == selected.members
+        private = tmp_path / "private"
+        private.mkdir(mode=0o700)
+        record = private / "selection.json"
+        write_selection(record, selected)
+        assert read_selection(record, root) == selected
 
 
 @pytest.mark.parametrize("state", ["missing", "empty", "unsupported"])
@@ -380,11 +421,17 @@ def test_cue_companions_are_complete_and_tracks_are_not_independent(
         "psx/disc.cue",
         "psx/track.bin",
     }
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    record = private / "selection.json"
+    write_selection(record, selection)
     (root / "psx/track.bin").write_bytes(b"changed synthetic track")
     assert (
-        select_media(inspect_media(system, root), lambda _count: 0).digest
-        != selection.digest
+        select_media(inspect_media(system, root), lambda _count: 0).members
+        != selection.members
     )
+    with pytest.raises(MediaError, match="changed"):
+        read_selection(record, root)
 
 
 @pytest.mark.parametrize(
@@ -444,6 +491,11 @@ def test_selected_identity_is_private_reproducible_and_never_rerolled(
 
     eligible = inspect_media(load_catalog().system("nes"), root)
     selected = select_media(eligible, choose)
+    assert UUID(selected.identity).version == RANDOM_UUID_VERSION
+    assert UUID(selected.identity).hex == selected.identity
+    independent = select_media(eligible, lambda _count: 1)
+    assert independent.identity != selected.identity
+    assert independent.members == selected.members
     assert choices == [2]
     assert selected.entry == "nes/b.NES"
     assert [(member.relative_path, member.size) for member in selected.members] == [
@@ -459,10 +511,34 @@ def test_selected_identity_is_private_reproducible_and_never_rerolled(
     assert json.loads(record.read_text(encoding="utf-8"))["entry"] == "nes/b.NES"
     with pytest.raises(MediaError, match="record"):
         write_selection(record, selected)
-    (root / "nes/b.NES").write_bytes(b"changed")
+    (root / "nes/b.NES").write_bytes(b"different B")
     with pytest.raises(MediaError, match="changed"):
         read_selection(record, root)
     assert choices == [2]
+
+
+@pytest.mark.parametrize(
+    "identity",
+    ["", "not-a-uuid", "a" * 64, '{"entry":"nes/private-title.nes"}'],
+)
+def test_reproduction_rejects_nonopaque_selection_identity(
+    tmp_path: Path, identity: str
+) -> None:
+    """Do not promote old private metadata or malformed references into reports."""
+    root = library(tmp_path)
+    (root / "nes/private-title.nes").write_bytes(b"synthetic media")
+    selected = select_media(
+        inspect_media(load_catalog().system("nes"), root), lambda _count: 0
+    )
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    destination = private / "selection.json"
+    write_selection(destination, selected)
+    value = json.loads(destination.read_text(encoding="utf-8"))
+    value["identity"] = identity
+    destination.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(MediaError):
+        read_selection(destination, root)
 
 
 def test_replaced_selected_file_fails_without_choosing_again(tmp_path: Path) -> None:

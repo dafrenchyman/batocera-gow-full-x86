@@ -35,5 +35,4 @@ mkdir -p -- "$(dirname -- "$output")"
 (umask 077; mkdir -- "$output")
 "${docker_command[@]}" cp "$container:/probe/." "$output/"
 cp -- "$root/LICENSE" "$output/LICENSE"
-(cd -- "$output" && sha256sum windows-sdl-probe.exe > SHA256SUMS)
 printf 'Diagnostic artifacts: %s\n' "$output"

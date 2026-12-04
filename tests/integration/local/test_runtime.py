@@ -14,16 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from batocera_gow.runtime import runtime
+from batocera_gow.runtime import runtime, session_environment, session_process
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 
 
 @pytest.fixture
-def supervisor() -> Iterator[runtime.ProcessSupervisor]:
+def supervisor() -> Iterator[session_process.ProcessSupervisor]:
     """Reap all fixture-owned process groups even after an assertion fails."""
-    owner = runtime.ProcessSupervisor(
-        runtime.launch_process, time.monotonic, time.sleep
+    owner = session_process.ProcessSupervisor(
+        session_process.launch_process, time.monotonic, time.sleep
     )
     try:
         yield owner
@@ -81,7 +81,7 @@ class TestRuntimeValues:
             "PULSE_SINK": "virtual_sink_123",
             "PULSE_SOURCE": "virtual_sink_123.monitor",
         }
-        result = runtime.normalize_audio(env.copy())
+        result = session_environment.normalize_audio(env.copy())
         assert result["PULSE_SERVER"] == expected
         assert result["PULSE_SINK"] == env["PULSE_SINK"]
         assert result["PULSE_SOURCE"] == env["PULSE_SOURCE"]
@@ -89,7 +89,7 @@ class TestRuntimeValues:
     def test_pulse_routing_requires_session_sink(self) -> None:
         """Refuse routing that cannot identify the negotiated session sink."""
         with pytest.raises(RuntimeError):
-            runtime.normalize_audio({"PULSE_SERVER": "unix:/socket"})
+            session_environment.normalize_audio({"PULSE_SERVER": "unix:/socket"})
 
     def test_alsa_session_route_survives_appliance_and_user_load_hooks(
         self,
@@ -98,10 +98,16 @@ class TestRuntimeValues:
         pytestconfig: pytest.Config,
     ) -> None:
         """Evaluate real ALSA hooks and keep Pulse defaults despite user overrides."""
-        soname = ctypes.util.find_library("asound")
-        stock = Path("/usr/share/alsa/alsa.conf")
-        if soname is None or not stock.is_file():
-            pytest.skip("libasound and stock ALSA definitions are required")
+        soname = os.environ.get(
+            "GOW_TEST_LIBASOUND", ctypes.util.find_library("asound")
+        )
+        stock = Path(
+            os.environ.get("GOW_TEST_ALSA_CONFIG", "/usr/share/alsa/alsa.conf")
+        )
+        if soname is None:
+            pytest.skip("libasound is required; supply GOW_TEST_LIBASOUND")
+        if not stock.is_file() and "GOW_TEST_ALSA_CONFIG" not in os.environ:
+            pytest.skip("ALSA definitions are required; supply GOW_TEST_ALSA_CONFIG")
         library = ctypes.CDLL(soname)
         pointer = ctypes.c_void_p
         library.snd_config_update_r.argtypes = [
@@ -135,10 +141,21 @@ class TestRuntimeValues:
         monkeypatch.setenv("PULSE_SERVER", "unix:/session-specific-pulse")
         monkeypatch.setenv("PULSE_SINK", "virtual_sink_test")
         monkeypatch.setenv("PULSE_SOURCE", "virtual_sink_test.monitor")
-        monkeypatch.setattr(
-            runtime, "HERE", pytestconfig.rootpath / "build-assets/runtime"
+        # Only the host definition include is redirected. Keep the packaged
+        # routing and hook policy intact, without creating a global /usr path.
+        private_runtime = tmp_path / "runtime"
+        private_runtime.mkdir()
+        configuration_text = (
+            pytestconfig.rootpath / "build-assets/runtime/alsa.conf"
+        ).read_text(encoding="utf-8")
+        (private_runtime / "alsa.conf").write_text(
+            configuration_text.replace(
+                "</usr/share/alsa/alsa.conf>", "<" + str(stock) + ">", 1
+            ),
+            encoding="utf-8",
         )
-        configuration = runtime.normalize_audio(
+        monkeypatch.setattr(session_environment, "RUNTIME_ROOT", private_runtime)
+        configuration = session_environment.normalize_audio(
             {
                 "PULSE_SERVER": "unix:/session-specific-pulse",
                 "PULSE_SINK": "virtual_sink_test",
@@ -181,7 +198,7 @@ class TestProcessOwnership:
     """Distinguish owned session groups from unrelated caller processes."""
 
     def test_owned_groups_exit_unrelated_process_survives(
-        self, supervisor: runtime.ProcessSupervisor, sleep_command: list[str]
+        self, supervisor: session_process.ProcessSupervisor, sleep_command: list[str]
     ) -> None:
         """Terminate owned groups without killing another independent session."""
         # The fixture resolves sleep and supplies only a fixed duration.
@@ -198,7 +215,7 @@ class TestProcessOwnership:
                 unrelated.wait(timeout=5)
 
     def test_dead_required_process_fails(
-        self, supervisor: runtime.ProcessSupervisor
+        self, supervisor: session_process.ProcessSupervisor
     ) -> None:
         """Treat a completed required dependency as a session failure."""
         child = supervisor.spawn(
@@ -209,7 +226,7 @@ class TestProcessOwnership:
             supervisor.check([child])
 
     def test_borrowed_output_stream_survives_owned_process_cleanup(
-        self, tmp_path: Path, supervisor: runtime.ProcessSupervisor
+        self, tmp_path: Path, supervisor: session_process.ProcessSupervisor
     ) -> None:
         """Reap the child without closing the caller's supplied output stream."""
         with (tmp_path / "child.log").open("w+", encoding="utf-8") as stream:
@@ -226,10 +243,11 @@ class TestProcessOwnership:
 
 
 def stock_environment_fixture(
-    env: Mapping[str, str], directory: Path
+    *, env: Mapping[str, str], runtime: Path, role: str
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Stand in for unavailable stock NVIDIA discovery during allocation tests."""
-    assert directory == Path(env["GOW_CHILD_RUNTIME"])
+    assert runtime == Path(env["GOW_CHILD_RUNTIME"])
+    assert role == "legacy-x11"
     return dict(env), dict(env)
 
 
@@ -260,11 +278,16 @@ def test_session_partial_setup_revokes_owned_resources(
         "PULSE_SERVER": "unix:/session-pulse",
         "PULSE_SINK": "session-sink",
         "PULSE_SOURCE": "session-sink.monitor",
+        "GAMESCOPE_WIDTH": "1280",
+        "GAMESCOPE_HEIGHT": "720",
+        "GAMESCOPE_REFRESH": "60",
     }
     original = {
         number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)
     }
-    session = runtime.Session(runtime.launch_process, time.monotonic, time.sleep)
+    session = runtime.LegacySession(
+        session_process.launch_process, time.monotonic, time.sleep
+    )
     expected_error = {
         "cookie": FileExistsError,
         "xauth": FileNotFoundError,

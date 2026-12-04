@@ -1,0 +1,16 @@
+{
+  "releases": [
+    { "release": "43.1", "default_variant": "generic" },
+    { "release": "44", "default_variant": "v3" }
+  ],
+  "published_defaults": [
+    {
+      "digest": "sha256:8108835df8f5b54b89137051a6d261720f07a7f89a67d862904e2c867404a3b5",
+      "image_id": "sha256:762fb24866fd04329148c1f973d4d1df6c4e926b9170039ad492e9dae5762ff7",
+      "release": "43.1",
+      "cpu_variant": "generic",
+      "display_backend": "xwayland-openbox",
+      "input_sha256": "7ac08d5fcf6f9c00e85e71b6d0c68ddffe710f1e0667aab2931c5bf1509018b8"
+    }
+  ]
+}

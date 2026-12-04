@@ -1,5 +1,8 @@
 {
   "release": "43.1",
+  "cpu_variant": "generic",
+  "display_backend": "xwayland-openbox",
+  "compressed_sha256": "7ac08d5fcf6f9c00e85e71b6d0c68ddffe710f1e0667aab2931c5bf1509018b8",
   "upstream_revision": "155c2d8d304cbb53db52e9479dcf683392821d5c",
   "image_url": "https://sour-silent-prune.6fcff5d8.katapult.cloud/images/batocera-x86_64-43.1-20260529.img.gz",
   "checksum_url": "https://mirrors.o2switch.fr/batocera/x86_64/stable/last/batocera-x86_64-43.1-20260529.img.gz.md5",
