@@ -42,12 +42,11 @@ _TOKENS = frozenset(
     }
 )
 # Native admission already pins /userdata to this real disposable-home directory.
-_CACHE = Path("/home/retro/userdata/system/.cache/winetricks/vcrun2022")
+_USERDATA = Path("/home/retro/userdata")
+_CACHE_RELATIVE = Path("system/.cache/winetricks/vcrun2022")
 # Stock43 copies the portable Canary PE here; upstream's default app name is xenia.
 # A missing file does not prove that this fork uses the upstream default.
-_XENIA_LOG = Path(
-    "/home/retro/userdata/system/wine-bottles/xbox360/xenia-canary/xenia.log"
-)
+_XENIA_LOG_RELATIVE = Path("system/wine-bottles/xbox360/xenia-canary/xenia.log")
 
 
 def _read(path: Path) -> bytes:
@@ -119,7 +118,7 @@ def _log_metadata(value: os.stat_result) -> dict[str, int]:
 
 
 def _log_sample(
-    descriptor: int, parent: int
+    *, descriptor: int, parent: int, name: str
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     before = os.fstat(descriptor)
     if (
@@ -154,7 +153,7 @@ def _log_sample(
     after = os.fstat(descriptor)
     named_error: dict[str, object] | None = None
     try:
-        named = os.stat(_XENIA_LOG.name, dir_fd=parent, follow_symlinks=False)
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except OSError as error:
         named = None
         named_error = _error(error)
@@ -187,7 +186,7 @@ def _log_sample(
     return summary, segments
 
 
-def _retain_default_log(directory: Path) -> dict[str, object]:
+def _retain_default_log(*, directory: Path, path: Path) -> dict[str, object]:
     """Keep actual bounded bytes in the existing private artifact boundary only."""
     result: dict[str, object] = {
         "status": "unknown",
@@ -196,14 +195,16 @@ def _retain_default_log(directory: Path) -> dict[str, object]:
     }
     try:
         with contextlib.ExitStack() as handles:
-            parent = _parent_directory(_XENIA_LOG, handles)
+            parent = _parent_directory(path, handles)
             descriptor = os.open(
-                _XENIA_LOG.name,
+                path.name,
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                 dir_fd=parent,
             )
             handles.callback(os.close, descriptor)
-            summary, segments = _log_sample(descriptor, parent)
+            summary, segments = _log_sample(
+                descriptor=descriptor, parent=parent, name=path.name
+            )
             result.update(summary)
             name = "xenia-failure-log-private.json"
             publish_json(
@@ -610,13 +611,21 @@ def _finish_snapshot(
 
 
 def snapshot(
-    launcher: tuple[int, int], *, owner_pid: int, directory: Path
+    launcher: tuple[int, int],
+    *,
+    owner_pid: int,
+    directory: Path,
+    userdata: Path = _USERDATA,
 ) -> dict[str, object]:
     """Read bounded original-launcher descendants, preserving partial unknowns.
 
     Only direct children of each live admitted pin are considered. Each row is
     bracketed by parent/start/pidfd/executable/UID checks. Missing, inaccessible,
     changed and overflowing operands never become an inferred wait diagnosis.
+
+    Only the fixed cache and Canary log paths under the admitted userdata root
+    are checked. The caller supplies an absolute userdata path when using
+    a separately owned root.
     """
     rows: list[dict[str, object]] = []
     errors: list[dict[str, object]] = []
@@ -652,15 +661,18 @@ def snapshot(
                     errors.append({"pid": pin.pid, "error": _error(error)})
             _validate(root)
             result["tree_status"] = "complete" if not errors else "partial"
+            cache_path = userdata / _CACHE_RELATIVE
             cache = {
-                name: _metadata(_CACHE / name)
+                name: _metadata(cache_path / name)
                 for name in ("vc_redist.x86.exe", "vc_redist.x64.exe")
             }
             result["cache"] = {"fixed_default_only": True, "files": cache}
             if any(value["status"] != "observed" for value in cache.values()):
                 errors.append({"operand": "cache", "status": "unknown"})
             _validate(root)
-            log = _retain_default_log(directory)
+            log = _retain_default_log(
+                directory=directory, path=userdata / _XENIA_LOG_RELATIVE
+            )
             leaf: dict[str, object] = (
                 _retain_setup_leaf(
                     pins=pins,

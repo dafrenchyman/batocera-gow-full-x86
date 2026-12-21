@@ -43,6 +43,7 @@ from batocera_gow.runtime.duckstation_install import (
 )
 from batocera_gow.runtime.duckstation_wrapper import CasePreservingConfigParser
 from batocera_gow.runtime.emulator_lifecycle import (
+    BlankCheckpointError,
     EmulatorLifecycle,
     ExitBudgets,
     MrBoomCompletion,
@@ -59,6 +60,13 @@ from batocera_gow.runtime.input_transport import (
     node_identity,
     process_stat,
 )
+from batocera_gow.runtime.integration_cases import NATIVE_REPLAY_RECORD
+from batocera_gow.runtime.integration_logs import (
+    contain_duckstation_logs,
+    settled_source_log,
+    source_log_exit_admitted,
+    validate_duckstation_logs,
+)
 from batocera_gow.runtime.media_catalog import (
     DUCKSTATION_PACKAGE_SOURCE,
     MRBOOM_CONTENT,
@@ -72,6 +80,7 @@ from batocera_gow.runtime.media_catalog import (
     object_record,
 )
 from batocera_gow.runtime.mounted_media import (
+    MediaError,
     MediaSelection,
     inspect_media,
     inspect_xiso,
@@ -84,23 +93,39 @@ from batocera_gow.runtime.native_diagnostics import (
     Desktop,
     DiagnosticError,
     capture_checkpoint,
+    input_lease_refusal_causes,
     input_permitted,
     publish_selected_log,
     transport_ready,
 )
 from batocera_gow.runtime.native_frontend import capture_native, native_status
-from batocera_gow.runtime.native_keyboard import _bits, process_receipt
-from batocera_gow.runtime.native_stock_lifecycle import command_line
+from batocera_gow.runtime.native_keyboard import process_receipt, read_ioctl_bits
+from batocera_gow.runtime.native_stock_lifecycle import (
+    ArgumentsPendingError,
+    command_line,
+)
 from batocera_gow.runtime.resolution_adapter import ProducerMode, load_producer_mode
+from batocera_gow.runtime.resolution_contract import collect_resolution_contract
 from batocera_gow.runtime.resources import RUNTIME_ROOT, publish_json
 from batocera_gow.runtime.selection import LEGACY_SELECTION, ImageSelection
-from batocera_gow.runtime.session_timing import inspect_retroarch_timing
-from batocera_gow.runtime.stock_contract import StockContract
+from batocera_gow.runtime.session_process import unreaped_child_identity
+from batocera_gow.runtime.session_timing import (
+    inspect_retroarch_hotkey_delay,
+    inspect_retroarch_timing,
+)
+from batocera_gow.runtime.source_log_supervisor import SourceLogLauncher
+from batocera_gow.runtime.stock_contract import (
+    STOCK_LOOKUP_REFUSAL,
+    STOCK_UNKNOWN_EMULATOR,
+    StockContract,
+)
 from batocera_gow.runtime.stock_shortcut_service import request as native_request
+from batocera_gow.runtime.system_pipe_scan import sample_pipe_writers
+from batocera_gow.runtime.system_winebus import checked_readiness
 from batocera_gow.runtime.transport_input_events import drain_input_events
-from batocera_gow.runtime.xenia_wrapper import WinebusReadiness
 
 from . import legacy_hotkey_metadata, xenia
+from .renderer_provider import actor_receipt, clock_record
 from .transport_probe import (
     CONTEXT as LEGACY_CONTEXT,
 )
@@ -112,8 +137,8 @@ from .transport_probe import (
 )
 
 if TYPE_CHECKING:
-    # Match Structure._fields_ without a private ctypes import at runtime.
-    from _ctypes import _CDataType
+    # Structure._fields_ has no public equivalent to the exact stubs' field type.
+    from _ctypes import _CDataType  # pyright: ignore[reportPrivateUsage]
 
     _StructureFields = Sequence[
         tuple[str, type[_CDataType]] | tuple[str, type[_CDataType], int]
@@ -151,6 +176,10 @@ MAX_DAEMON_READER_FDS = 256
 MAX_DAEMON_FDINFO_BYTES = 4096
 MAX_DAEMON_READER_SAMPLES = 3
 MAX_LEGACY_CHORD_EVENTS = 16
+LEGACY_CHORD_SECONDS = 2
+LEGACY_CHORD_HOLD_SECONDS = 0.25
+LEGACY_CHORD_QUIET_SECONDS = 0.05
+MRBOOM_CORE_HZ = 60
 LEGACY_EXIT_RELATIVE_EVENT = 2
 LEGACY_EXIT_AXIS_VALUE = -10000
 SDL_MAPPING_PREFIX_FIELDS = 2
@@ -723,16 +752,458 @@ def parse_retroarch_version(metadata: str) -> str:
     return version.group(1)
 
 
-def backend_versions(case: EmulatorCase) -> dict[str, str]:
-    """Read stock metadata only; this never launches content or supplies exit proof."""
-    metadata = subprocess.run(
-        ["/usr/bin/retroarch", "--version"],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=5,
+def _close_partial_output(
+    *, output: PrivateOutput, writer: int, failure: BaseException
+) -> None:
+    """Close both acquired pipe ends without replacing a later creation error."""
+    for role in ("writer", "reader"):
+        try:
+            if role == "writer":
+                os.close(writer)
+            else:
+                output.close()
+        except (OSError, RuntimeError) as error:
+            failure.add_note(
+                json.dumps(
+                    {
+                        "operation": "close-private-output-" + role,
+                        "class": type(error).__name__,
+                        "errno": error.errno if isinstance(error, OSError) else None,
+                        "message": str(error)[:8192],
+                    }
+                )
+            )
+
+
+class _MetadataCommand:
+    """Own informational child output through execution, retention and cleanup."""
+
+    def __init__(
+        self,
+        arguments: list[str],
+        *,
+        role: str,
+        directory: Path | None,
+        environment: Mapping[str, str] | None,
+    ) -> None:
+        self.output, self.stdout_writer = PrivateOutput.open_pipe()
+        try:
+            self.errors, self.stderr_writer = PrivateOutput.open_pipe()
+        except BaseException as error:
+            _close_partial_output(
+                output=self.output, writer=self.stdout_writer, failure=error
+            )
+            raise
+        self.arguments = arguments
+        self.role = role
+        self.directory = directory
+        self.environment = environment
+        self.child: subprocess.Popen[bytes] | None = None
+        self.failure: BaseException | None = None
+        self.observation: dict[str, object] = {
+            "schema": 1,
+            "role": role,
+            "started_monotonic": time.monotonic(),
+            "timeout_seconds": 5,
+            "output_observation": "ready-before-creation",
+            "process_coverage": "not-observed",
+            "requested_argv": arguments,
+        }
+
+    def execute(self) -> tuple[bytes | None, bytes | None]:
+        """Read both streams within the original execution and settlement bounds."""
+        try:
+            self.child = subprocess.Popen(  # noqa: S603 - fixed installed informational command at each caller.
+                self.arguments,
+                stdout=self.stdout_writer,
+                stderr=self.stderr_writer,
+                env=self.environment,
+            )
+        finally:
+            os.close(self.stdout_writer)
+            os.close(self.stderr_writer)
+        self.observation["pid"] = self.child.pid
+        try:
+            parent, start = unreaped_child_identity(self.child)
+            self.observation.update(parent=parent, start=start)
+        except (ProcessLookupError, FileNotFoundError):
+            self.observation["process_coverage"] = "missed"
+        except OSError as error:
+            self.observation["process_coverage"] = "unavailable"
+            self.observation["observation_error"] = {
+                "class": type(error).__name__,
+                "errno": error.errno,
+            }
+        else:
+            self.observation["process_coverage"] = "observed"
+        self.child.wait(timeout=5)
+        settle = time.monotonic() + 0.25
+        stdout = self.output.read_complete(timeout=0.25)
+        remaining = settle - time.monotonic()
+        stderr = self.errors.read_complete(timeout=remaining) if remaining > 0 else None
+        require(
+            stdout is not None and stderr is not None,
+            "Actual metadata output incomplete",
+        )
+        return stdout, stderr
+
+    def stop(self) -> None:
+        """Settle only this child, retaining a cleanup failure behind the original."""
+        try:
+            if self.child is not None and self.child.poll() is None:
+                self.child.terminate()
+                try:
+                    self.child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.child.kill()
+                    self.child.wait(timeout=1)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.observation["cleanup_failure"] = {
+                "class": type(error).__name__,
+                "message": str(error)[:8192],
+                "errno": error.errno if isinstance(error, OSError) else None,
+            }
+            if self.failure is None:
+                self.failure = error
+
+    def retain(self) -> None:
+        """Snapshot original bytes before fallible metadata publication."""
+        settle = time.monotonic() + 0.25
+        self.output.read_complete(timeout=0.25)
+        remaining = settle - time.monotonic()
+        if remaining > 0:
+            self.errors.read_complete(timeout=remaining)
+        original, state = self.output.snapshot_original()
+        diagnostic, diagnostic_state = self.errors.snapshot_original()
+        self.observation.update(
+            returncode=self.child.returncode if self.child is not None else None,
+            exit_observed=self.child is not None and self.child.returncode is not None,
+            stdout_eof=state["eof"],
+            stderr_eof=diagnostic_state["eof"],
+            stdout_state=state,
+            stderr_state=diagnostic_state,
+            stdout_base64=base64.b64encode(original).decode("ascii"),
+            stderr_base64=base64.b64encode(diagnostic).decode("ascii"),
+            failure=(
+                {
+                    "class": type(self.failure).__name__,
+                    "message": str(self.failure)[:8192],
+                    "errno": self.failure.errno
+                    if isinstance(self.failure, OSError)
+                    else None,
+                }
+                if self.failure is not None
+                else None
+            ),
+        )
+        if isinstance(self.failure, subprocess.TimeoutExpired):
+            self.failure.output, self.failure.stderr = original, diagnostic
+        if self.directory is not None:
+            try:
+                publish_json(
+                    self.directory / (self.role + "-metadata-private.json"),
+                    self.observation,
+                )
+            except (OSError, RuntimeError, ValueError, TypeError) as error:
+                if self.failure is None:
+                    self.failure = error
+                else:
+                    self.failure.add_note(
+                        "Metadata output retention failed: " + type(error).__name__
+                    )
+
+    def finish(self) -> None:
+        """Preserve retention-before-close ordering even during cancellation."""
+        try:
+            self.stop()
+            self.retain()
+        finally:
+            for close in (self.output.close, self.errors.close):
+                try:
+                    close()
+                except (OSError, RuntimeError) as error:
+                    if self.failure is None:
+                        self.failure = error
+        if self.failure is not None:
+            raise self.failure
+
+
+class _XeniaFirstUseCommand:
+    """Own the first-use helper and its output within one fixed deadline."""
+
+    def __init__(
+        self,
+        *,
+        argv: list[str],
+        environment: Mapping[str, str],
+        directory: Path,
+        operation: dict[str, object],
+    ) -> None:
+        self.output, self.stdout_writer = PrivateOutput.open_pipe()
+        try:
+            self.errors, self.stderr_writer = PrivateOutput.open_pipe()
+        except BaseException as error:
+            _close_partial_output(
+                output=self.output, writer=self.stdout_writer, failure=error
+            )
+            raise
+        self.argv = argv
+        self.environment = environment
+        self.directory = directory
+        self.operation = operation
+        self.child: subprocess.Popen[bytes] | None = None
+        self.pin: OwnedProcess | None = None
+        self.failure: BaseException | None = None
+        self.stderr_at_refusal: dict[str, object] | None = None
+
+    def execute(self, deadline: float) -> bytes | None:
+        """Run and drain inside the existing ten-second helper deadline."""
+        try:
+            self.operation["output_observation"] = "ready-before-creation"
+            publish_json(
+                self.directory / "xenia-first-use-operation.json", self.operation
+            )
+            self.child = subprocess.Popen(  # noqa: S603 - immutable stock Wine and installed first-use helper.
+                self.argv,
+                env=self.environment,
+                stdout=self.stdout_writer,
+                stderr=self.stderr_writer,
+            )
+        finally:
+            os.close(self.stdout_writer)
+            os.close(self.stderr_writer)
+        self.operation["pid"] = self.child.pid
+        try:
+            self.pin = OwnedProcess(self.child.pid)
+        except (ProcessLookupError, FileNotFoundError):
+            self.operation["process_coverage"] = "missed"
+        except OSError as error:
+            self.operation["process_coverage"] = "unavailable"
+            self.operation["observation_error"] = {
+                "class": type(error).__name__,
+                "errno": error.errno,
+            }
+        else:
+            self.operation.update(process_coverage="observed", start=self.pin.start)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(self.argv, 10)
+        self.child.wait(timeout=remaining)
+        self.operation["helper_exited_before_deadline"] = time.monotonic() < deadline
+        remaining = deadline - time.monotonic()
+        payload = (
+            self.output.read_complete(timeout=remaining) if remaining > 0 else None
+        )
+        remaining = deadline - time.monotonic()
+        diagnostic = (
+            self.errors.read_complete(timeout=remaining) if remaining > 0 else None
+        )
+        if diagnostic is None:
+            self.stderr_at_refusal = self._sample_stderr_at_refusal()
+        require(
+            payload is not None and diagnostic is not None,
+            "Xenia first-use output incomplete",
+        )
+        return payload
+
+    def _sample_stderr_at_refusal(self) -> dict[str, object]:
+        """Distinguish a surviving writer from a reader that has not seen EOF."""
+        try:
+            descriptor, inode = self.errors.pipe_reader_identity()
+            poller = select.poll()
+            poller.register(descriptor, select.POLLIN)
+            events = poller.poll(0)
+            mask = events[0][1] if events else 0
+        except (OSError, ValueError) as error:
+            return {"status": "unavailable", "errno": getattr(error, "errno", None)}
+        if mask & select.POLLNVAL:
+            return {"status": "invalid", "mask": mask}
+        observed = time.monotonic()
+        result: dict[str, object] = {
+            "status": "sampled",
+            "observed_monotonic": observed,
+            "mask": mask,
+            "hangup": bool(mask & select.POLLHUP),
+        }
+        if not result["hangup"]:
+            result["writers"] = sample_pipe_writers(
+                proc=Path("/proc"),
+                deadline=observed + 0.1,
+                pipes={"stderr": inode},
+                include_comm=True,
+            )
+        return result
+
+    def stop(self) -> None:
+        """Stop an unfinished helper without granting more execution time."""
+        try:
+            if self.child is not None and self.child.poll() is None:
+                self.operation["cleanup_terminated"] = True
+                self.child.kill()
+                self.child.wait(timeout=1)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.operation["cleanup_failure"] = {
+                "class": type(error).__name__,
+                "errno": error.errno if isinstance(error, OSError) else None,
+                "message": str(error)[:8192],
+            }
+            if self.failure is None:
+                self.failure = error
+
+    def retain(self) -> None:
+        """Settle diagnostic readers and preserve bytes before publication."""
+        settle = time.monotonic() + 0.25
+        self.output.read_complete(timeout=0.25)
+        remaining = settle - time.monotonic()
+        if remaining > 0:
+            self.errors.read_complete(timeout=remaining)
+        stdout, stdout_state = self.output.snapshot_original()
+        stderr, stderr_state = self.errors.snapshot_original()
+        self.operation.update(
+            returncode=self.child.returncode if self.child is not None else None,
+            stdout_bytes=stdout_state["observed_bytes"],
+            stderr_bytes=stderr_state["observed_bytes"],
+            exit_observed=self.child is not None and self.child.returncode is not None,
+            stdout_eof=stdout_state["eof"],
+            stderr_eof=stderr_state["eof"],
+        )
+        if isinstance(self.failure, subprocess.TimeoutExpired):
+            self.failure.output, self.failure.stderr = stdout, stderr
+        try:
+            publish_json(
+                self.directory / "xenia-first-use-private.json",
+                {
+                    **self.operation,
+                    "timed_out": isinstance(self.failure, subprocess.TimeoutExpired),
+                    "stdout_base64": base64.b64encode(
+                        stdout[:MAX_FIRST_USE_BYTES]
+                    ).decode("ascii"),
+                    "stdout_truncated": stdout_state["truncated"] is True
+                    or len(stdout) > MAX_FIRST_USE_BYTES,
+                    "stderr_base64": base64.b64encode(stderr[: xenia.MAX_BYTES]).decode(
+                        "ascii"
+                    ),
+                    "stderr_truncated": stderr_state["truncated"] is True
+                    or len(stderr) > xenia.MAX_BYTES,
+                    "stdout_state": stdout_state,
+                    "stderr_state": stderr_state,
+                    **(
+                        {"stderr_at_refusal": self.stderr_at_refusal}
+                        if self.stderr_at_refusal is not None
+                        else {}
+                    ),
+                },
+            )
+        except (OSError, RuntimeError, ValueError, TypeError) as error:
+            self.operation["retention_failure"] = {
+                "category": type(error).__name__,
+                "errno": error.errno if isinstance(error, OSError) else None,
+            }
+            if self.failure is None:
+                raise
+
+    def close(self) -> None:
+        """Close both readers and then the helper pin, preserving the first error."""
+        closers = [self.output.close, self.errors.close]
+        if self.pin is not None:
+            closers.append(self.pin.close)
+        for close in closers:
+            try:
+                close()
+            except (OSError, RuntimeError) as error:
+                self.operation["close_failure"] = {
+                    "class": type(error).__name__,
+                    "errno": error.errno if isinstance(error, OSError) else None,
+                }
+                if self.failure is None:
+                    self.failure = error
+
+    def finish(self) -> None:
+        """Finalize diagnostics before closing handles, including cancellation."""
+        self.operation["completed_monotonic"] = time.monotonic()
+        try:
+            self.stop()
+            self.retain()
+        except (OSError, RuntimeError, ValueError, TypeError) as error:
+            self.operation["diagnostic_failure"] = {
+                "class": type(error).__name__,
+                "errno": error.errno if isinstance(error, OSError) else None,
+            }
+            if self.failure is None:
+                self.failure = error
+        finally:
+            self.close()
+        if self.failure is not None:
+            raise self.failure
+
+    def run(self, deadline: float) -> tuple[subprocess.Popen[bytes], bytes]:
+        """Preserve any original failure before fallible finalization."""
+        try:
+            payload = self.execute(deadline)
+        except BaseException as error:
+            self.failure = error
+            self.operation["status"] = (
+                "timed-out"
+                if isinstance(error, subprocess.TimeoutExpired)
+                else "failed"
+            )
+            raise
+        else:
+            self.operation["status"] = "returned"
+        finally:
+            self.finish()
+        if self.child is None or payload is None:
+            message = "Xenia first-use helper did not return complete output"
+            raise ProbeError(message)
+        return self.child, payload
+
+
+def _metadata_output(
+    arguments: list[str],
+    *,
+    role: str,
+    directory: Path | None,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[bytes, bytes, int]:
+    """Own a five-second informational child and retain bytes before reduction."""
+    command = _MetadataCommand(
+        arguments, role=role, directory=directory, environment=environment
     )
-    version = parse_retroarch_version(metadata.stdout + "\n" + metadata.stderr)
+    try:
+        stdout, stderr = command.execute()
+    except BaseException as error:
+        command.failure = error
+        raise
+    finally:
+        command.finish()
+    child = command.child
+    if child is None or child.returncode is None or stdout is None or stderr is None:
+        message = "Owned metadata child did not complete"
+        raise ProbeError(message)
+    return stdout, stderr, child.returncode
+
+
+def backend_versions(
+    case: EmulatorCase,
+    *,
+    directory: Path | None = None,
+) -> dict[str, str]:
+    """Read stock metadata only; this never launches content or supplies exit proof."""
+    stdout, stderr, code = _metadata_output(
+        ["/usr/bin/retroarch", "--version"],
+        role="retroarch",
+        directory=directory,
+    )
+    if code:
+        raise subprocess.CalledProcessError(
+            code,
+            ["/usr/bin/retroarch", "--version"],
+            output=stdout,
+            stderr=stderr,
+        )
+    version = parse_retroarch_version(
+        (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
+    )
     core = ctypes.CDLL(case.core_path)
     core.retro_get_system_info.argtypes = [ctypes.POINTER(CoreInfo)]
     core.retro_get_system_info.restype = None
@@ -793,21 +1264,21 @@ def parse_duckstation_version(output: str, exit_code: int) -> dict[str, object]:
 
 def duckstation_identity(
     selection: ImageSelection = LEGACY_SELECTION,
+    *,
+    directory: Path | None = None,
 ) -> dict[str, object]:
     """Observe installed Qt metadata without content, a display or firmware."""
-    metadata = subprocess.run(
+    stdout, stderr, code = _metadata_output(
         ["/usr/bin/duckstation-qt", "-version"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5,
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        role="duckstation",
+        directory=directory,
+        environment={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
     )
     return {
         "variant": "duckstation-qt",
         "executable": "/usr/bin/duckstation-qt",
         "reported_version": parse_duckstation_version(
-            metadata.stdout + "\n" + metadata.stderr, metadata.returncode
+            (stdout + b"\n" + stderr).decode("utf-8", errors="replace"), code
         ),
         "package_source": dict(DUCKSTATION_PACKAGE_SOURCE)
         if selection.release == "43.1"
@@ -882,38 +1353,19 @@ def xemu_identity(
     with tempfile.TemporaryDirectory(
         prefix="xemu-metadata-", dir=directory
     ) as temporary:
-        child = subprocess.Popen(  # noqa: S603  # Fixed stock executable, owned config argv.
+        stdout, stderr, code = _metadata_output(
             [
                 "/usr/bin/xemu",
                 "-config_path",
                 str(Path(temporary) / "xemu.toml"),
                 "-version",
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            role="xemu",
+            directory=directory,
         )
-        if child.stdout is None:
-            message = "Private xemu metadata pipe missing"
-            raise ProbeError(message)
-        output = PrivateOutput(child.stdout)
-        try:
-            code = child.wait(timeout=5)
-            raw = output.read_complete(timeout=0.25)
-            if raw is None:
-                message = "Actual xemu metadata output incomplete"
-                raise ProbeError(message)
-            version = parse_xemu_version(raw.decode("utf-8", errors="replace"), code)
-        finally:
-            try:
-                if child.poll() is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait(timeout=1)
-            finally:
-                output.close()
+        version = parse_xemu_version(
+            (stdout + b"\n" + stderr).decode("utf-8", errors="replace"), code
+        )
     return {
         "variant": "xemu",
         "executable": "/usr/bin/xemu",
@@ -1166,8 +1618,9 @@ def rendered_content(path: Path) -> bool:
         width, height = image.size
         if width < MIN_RENDER_WIDTH or height < MIN_RENDER_HEIGHT:
             return False
-        # Ignore window borders and peripheral bezels. Content need not animate.
-        center = image.crop((width // 4, height // 4, width * 3 // 4, height * 3 // 4))
+        # Ignore side bezels and outer borders without cutting off a dark
+        # game's HUD or terrain merely because its vertical center is black.
+        center = image.crop((width // 4, height // 8, width * 3 // 4, height * 7 // 8))
         colors = center.convert("RGB").getcolors(maxcolors=16)
         return colors is None or len(colors) >= MIN_RENDER_COLORS
 
@@ -2078,7 +2531,7 @@ class EmulatorProbe:
         *,
         roms_view: Path = ROMS,
         catalog_path: Path = CATALOG,
-        reproduction: Path = Path("/home/retro/.native-control/selection.json"),
+        reproduction: Path = Path("/home/retro") / NATIVE_REPLAY_RECORD,
         reproduce_required: bool = False,
         case: str = "nes-fceumm",
         image_selection: ImageSelection = LEGACY_SELECTION,
@@ -2123,7 +2576,7 @@ class EmulatorProbe:
         self.guid: str
         self.bios_files: dict[str, tuple[str, str]]
         self.xemu_topology: dict[str, object] | None = None
-        self.launcher: subprocess.Popen[bytes] | None = None
+        self.launcher: subprocess.Popen[bytes] | SourceLogLauncher | None = None
         self.launcher_output: PrivateOutput | None = None
         self.launcher_start: int | None = None
         self.emulator_termination: str | None = None
@@ -2183,7 +2636,7 @@ class EmulatorProbe:
             raise ProbeError(message)
         return self.emulator_fd
 
-    def active_launcher(self) -> subprocess.Popen[bytes]:
+    def active_launcher(self) -> subprocess.Popen[bytes] | SourceLogLauncher:
         """Borrow the launcher created by this attempt, never find one by name."""
         if self.launcher is None:
             message = "Owned launcher missing"
@@ -2244,6 +2697,7 @@ class EmulatorProbe:
             "assertions": ASSERTIONS,
             "previous_boundary": previous,
             "observed": time.monotonic(),
+            "clock": clock_record(),
             "probe": {"pid": os.getpid(), "start": process_stat(os.getpid())[1]},
             "launcher": (
                 {
@@ -2288,8 +2742,10 @@ class EmulatorProbe:
                     "first_use",
                     "first_use_operation",
                     "readiness_observation",
+                    "legacy_mapper_before_chord",
                     "legacy_reset_helper",
                     "failure_observation",
+                    "original_failure",
                     "cleanup",
                 )
                 if key in self.result
@@ -2417,7 +2873,8 @@ class EmulatorProbe:
             version=definition["version"],
         )
         self.pad = pad
-        sysname = evdev._uinput.get_sysname(pad.fd)  # noqa: SLF001 - stock retained creator identity.
+        # Preserve the stock binding's creator ioctl and error behavior.
+        sysname = evdev._uinput.get_sysname(pad.fd)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         source = wait_for(
             "suite native gamepad forwarding",
             lambda: next(
@@ -2916,7 +3373,7 @@ class EmulatorProbe:
                 msg = "Stock firmware API missing"
                 raise ProbeError(msg)
             # The inspected stock module exposes only this private finder.
-            found = module._find_bios()  # noqa: SLF001
+            found = module._find_bios()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self.result["prerequisites"] = {
             "bios": {"status": "missing" if not found else "available"}
         }
@@ -2988,6 +3445,30 @@ class EmulatorProbe:
             message = "Generated DuckStation renderer differs from selected variant"
             raise ProbeError(message)
 
+    def _duckstation_log_writer(self, pid: int, info: os.stat_result) -> bool:
+        """Distinguish an actual writable log descriptor from this observer."""
+        opened = False
+        for item in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                other = item.stat()
+                if (other.st_dev, other.st_ino) != (info.st_dev, info.st_ino):
+                    continue
+                fields = (
+                    Path(f"/proc/{pid}/fdinfo/{item.name}")
+                    .read_text(encoding="ascii")
+                    .splitlines()
+                )
+                flags = next(
+                    (row.split()[1] for row in fields if row.startswith("flags:")),
+                    None,
+                )
+                require(flags is not None, "DuckStation log writer flags unavailable")
+                if flags is not None and int(flags, 8) & os.O_ACCMODE != os.O_RDONLY:
+                    opened = True
+            except FileNotFoundError:
+                continue
+        return opened
+
     def duckstation_renderer(self) -> bool:
         """Bind the private log inode while alive.
 
@@ -2998,6 +3479,11 @@ class EmulatorProbe:
         if pinned is None:
             message = "Pinned DuckStation process missing"
             raise ProbeError(message)
+        require(
+            live(self.emulator_descriptor())
+            and process_stat(pinned.pid)[1] == pinned.start,
+            "Original DuckStation writer identity unavailable",
+        )
         if self.duckstation_log_fd is not None:
             return True
         path = DUCKSTATION_SETTINGS.parent / "duckstation.log"
@@ -3010,18 +3496,17 @@ class EmulatorProbe:
             if not (
                 stat.S_ISREG(info.st_mode)
                 and info.st_nlink == 1
+                and info.st_dev == DUCKSTATION_SETTINGS.parent.stat().st_dev
                 and info.st_uid == os.getuid()
             ):
                 message = "Unsafe DuckStation backend log"
                 raise ProbeError(message)
-            # Only a file opened by this pinned emulator can supply activation.
-            opened = False
-            for item in Path(f"/proc/{pinned.pid}/fd").iterdir():
-                try:
-                    other = item.stat()
-                    opened |= (other.st_dev, other.st_ino) == (info.st_dev, info.st_ino)
-                except FileNotFoundError:
-                    continue
+            opened = self._duckstation_log_writer(pinned.pid, info)
+            require(
+                live(self.emulator_descriptor())
+                and process_stat(pinned.pid)[1] == pinned.start,
+                "DuckStation writer changed during descriptor acquisition",
+            )
             if not opened:
                 return False
             self.duckstation_log_fd = descriptor
@@ -3031,8 +3516,173 @@ class EmulatorProbe:
                 os.close(descriptor)
         return True
 
-    def finalize_duckstation_renderer(self) -> None:
-        """Interpret the pinned log after normal emulator and launcher completion."""
+    def _natural_duckstation_settlement(
+        self,
+        *,
+        launcher: SourceLogLauncher,
+        first: dict[str, object],
+        deadline: float | None,
+        poll: float,
+    ) -> dict[str, object] | None:
+        """Join only the original reaper, with no signals or new exit budget."""
+        if deadline is None or time.monotonic() >= deadline:
+            return None
+        proof = first
+        while True:
+            if self._admit_duckstation_exit_sample(launcher, proof):
+                self.permission()
+                return proof if time.monotonic() < deadline else None
+            if not self._await_duckstation_exit_sample(proof):
+                break
+            self.permission()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # After EOF only the original Popen can report the reaper's exit.
+            # Reopening its numeric PID can race with the original child dying.
+            watch = [] if proof.get("report_eof") is True else [launcher.channel]
+            select.select(watch, [], [], min(poll, remaining))
+            if time.monotonic() >= deadline:
+                break
+            proof = launcher.observation()
+        return None
+
+    def _admit_duckstation_exit_sample(
+        self, launcher: SourceLogLauncher, proof: dict[str, object]
+    ) -> bool:
+        evidence = (
+            self.duckstation_source_exit_evidence(launcher)
+            if self.stock.legacy and proof.get("status") == "abnormal-descendant"
+            else None
+        )
+        return source_log_exit_admitted(
+            proof, mapper_exit=evidence, emulator_pid=self.pinned_emulator().pid
+        )
+
+    def _await_duckstation_exit_sample(self, proof: dict[str, object]) -> bool:
+        status = proof.get("status")
+        return status in ("unsettled", "terminal-pending") or (
+            self.stock.legacy
+            and status == "abnormal-descendant"
+            and (
+                proof.get("report_eof") is not True
+                or _record(proof["supervisor"]).get("code") is None
+            )
+        )
+
+    def _publish_duckstation_source_log(self, descriptor: int, payload: bytes) -> None:
+        """Retain the pinned bytes and timeline in the existing private receipt."""
+        pinned = self.pinned_emulator()
+        publication = {
+            "schema": 1,
+            "pid": pinned.pid,
+            "start": pinned.start,
+            "stdout_base64": base64.b64encode(payload[:65536]).decode("ascii"),
+            "sample_bytes": min(len(payload), 65536),
+            "sample_truncated": os.fstat(descriptor).st_size > MAX_METADATA_BYTES,
+            "settlement": self.result["source_log_settlement"],
+        }
+        if isinstance(self.launcher, SourceLogLauncher):
+            evidence = self.duckstation_source_exit_evidence(self.launcher)
+            if evidence:
+                publication["source_log_exit_evidence"] = evidence
+        publish_json(
+            self.directory / "duckstation-source-log-private.json", publication
+        )
+
+    def duckstation_source_exit_evidence(
+        self, launcher: SourceLogLauncher
+    ) -> dict[str, object]:
+        """Join an observed mapper to its wait without classifying the exit."""
+        evidence = launcher.exit_evidence()
+        mapper = self.result.get("legacy_mapper_before_chord")
+        if evidence and isinstance(mapper, dict):
+            evidence["legacy_mapper_before_chord"] = mapper
+            chord = self.result.get("chord")
+            if (
+                isinstance(chord, dict)
+                and chord.get("pressed") is True
+                and chord.get("released") is True
+            ):
+                evidence["chord_started_ns"] = chord.get("started_ns")
+            reaps = evidence.get("abnormal_reaps")
+            if isinstance(reaps, list) and mapper.get("status") == "observed":
+                evidence["legacy_mapper_wait_match"] = any(
+                    isinstance(reap, dict)
+                    and reap["pid"] == mapper["pid"]
+                    and reap["start"] == mapper["start"]
+                    for reap in reaps
+                )
+        return evidence
+
+    def _duckstation_source_boundary(
+        self, descriptor: int, *, allow_forced: bool = False
+    ) -> tuple[SourceLogLauncher, tuple[ProcessIdentity, int], dict[str, object]]:
+        """Verify the original launcher, writer mount and pinned log descriptor."""
+        containment = validate_duckstation_logs(
+            DUCKSTATION_SETTINGS.parent,
+            expected_mount=_record(self.result["source_log_containment"]),
+        )
+        launcher = self.active_launcher()
+        if (
+            not isinstance(launcher, SourceLogLauncher)
+            or launcher.identity is None
+            or launcher.pidfd is None
+            or (self.forced and not allow_forced)
+        ):
+            message = "Original source-log lifecycle boundary missing"
+            raise ProbeError(message)
+        fdinfo = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
+        require(
+            f"mnt_id:\t{containment['mount_id']}" in fdinfo.splitlines(),
+            "Pinned DuckStation log is outside the original bounded mount",
+        )
+        return launcher, (launcher.identity, launcher.pidfd), containment
+
+    def _publish_duckstation_log_after_error(
+        self, descriptor: int, payload: bytes, error: Exception
+    ) -> None:
+        """Keep a publication failure secondary to the original collection error."""
+        try:
+            self._publish_duckstation_source_log(descriptor, payload)
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            LookupError,
+            TypeError,
+        ) as publication_error:
+            error.add_note(
+                "Private DuckStation source-log publication failed: "
+                f"{type(publication_error).__name__}, "
+                f"errno={getattr(publication_error, 'errno', None)}"
+            )
+
+    def _retain_refused_duckstation_log(
+        self, descriptor: int, unsettled: dict[str, object]
+    ) -> None:
+        """Recheck containment and retain the partial bytes without waiting for EOF."""
+        payload = b""
+        try:
+            payload = os.pread(descriptor, 65536, 0)
+            _, _, containment = self._duckstation_source_boundary(
+                descriptor, allow_forced=True
+            )
+            unsettled["partial_containment"] = containment
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as error:
+            unsettled["partial_failure"] = {
+                "operation": "recheck-source-log",
+                "class": type(error).__name__,
+                "errno": getattr(error, "errno", None),
+            }
+            self._publish_duckstation_log_after_error(descriptor, payload, error)
+            raise
+        self._publish_duckstation_source_log(descriptor, payload)
+
+    def finalize_duckstation_renderer(
+        self, *, deadline: float | None = None, poll: float = ExitBudgets().poll
+    ) -> None:
+        """Retain a checked partial sample or require timely terminal settlement."""
         descriptor = self.duckstation_log_fd
         pinned = self.emulator_identity
         if pinned is None:
@@ -3041,8 +3691,76 @@ class EmulatorProbe:
         if descriptor is None:
             message = "Pinned DuckStation backend log missing"
             raise ProbeError(message)
+        termination = _record(self.result.get("termination_observation", {}))
+        first = _record(termination.get("source_log_supervision", {}))
+        failed: dict[str, object] = {
+            "status": "failed",
+            "writer_settled": False,
+            "read_eof": False,
+            "exit_deadline": deadline,
+            "initial_supervision": termination.get("source_log_supervision"),
+        }
+        self.result["source_log_settlement"] = failed
+        if deadline is None and (
+            (self.control == "pre-chord-death" and self.forced)
+            or isinstance(self.result.get("expected_refusal"), dict)
+        ):
+            self._retain_refused_duckstation_log(descriptor, failed)
+            return
+        payload = b""
+        try:
+            # Retain the original inode even if quota/path acquisition fails later.
+            payload = os.pread(descriptor, 65536, 0)
+            launcher, writer, mount = self._duckstation_source_boundary(descriptor)
+            proof = self._natural_duckstation_settlement(
+                launcher=launcher, first=first, deadline=deadline, poll=poll
+            )
+            if proof is not None:
+                failed["supervision"] = proof
+            payload, settlement = settled_source_log(
+                descriptor=descriptor,
+                directory=DUCKSTATION_SETTINGS.parent,
+                writers=((pinned, self.emulator_descriptor()), writer),
+                supervisor=proof or {},
+                mapper_exit=(
+                    self.duckstation_source_exit_evidence(launcher)
+                    if self.stock.legacy
+                    else None
+                ),
+            )
+            validate_duckstation_logs(
+                DUCKSTATION_SETTINGS.parent,
+                expected_mount=_record(self.result["source_log_containment"]),
+            )
+            if proof is not None:
+                self.permission()
+            completed = time.monotonic()
+            if proof is None:
+                del settlement["supervision"]
+            if deadline is not None and completed >= deadline:
+                settlement.update(status="failed", read_eof=False, late=True)
+            self.result["source_log_settlement"] = {
+                **failed,
+                **mount,
+                **settlement,
+                "completed_monotonic": completed,
+            }
+            require(
+                settlement["status"] == "passed",
+                "DuckStation source-log writer did not settle",
+            )
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError) as error:
+            self._publish_duckstation_log_after_error(descriptor, payload, error)
+            raise
+        self._publish_duckstation_source_log(descriptor, payload)
+        self._admit_duckstation_renderer(payload, pinned)
+
+    def _admit_duckstation_renderer(
+        self, payload: bytes, pinned: ProcessIdentity
+    ) -> None:
+        """Require actual backend activation in the original settled log."""
         selected = self.case.renderer
-        mode = active_backend(os.pread(descriptor, 1024 * 1024 + 1, 0))
+        mode = active_backend(payload)
         if mode is None:
             message = "Actual DuckStation active backend evidence missing"
             raise ProbeError(message)
@@ -3113,8 +3831,13 @@ class EmulatorProbe:
                     ".m3u",
                 ):
                     continue
-                info = (self.roms_view / member.relative_path).stat()
-                selected.add((info.st_dev, info.st_ino))
+                if self.case.backend == "duckstation":
+                    # A replacement at the same path is not the selected inode.
+                    device, inode, _, _ = member.identity
+                else:
+                    info = (self.roms_view / member.relative_path).stat()
+                    device, inode = info.st_dev, info.st_ino
+                selected.add((device, inode))
         disc_open = False
         for path in Path(f"/proc/{self.pinned_emulator().pid}/fd").iterdir():
             try:
@@ -3126,6 +3849,16 @@ class EmulatorProbe:
                     disc_open = True
             except FileNotFoundError:
                 continue
+        if disc_open and "media_consumption" not in self.result:
+            write_selection(self.directory / "observed-selection.json", self.selection)
+            self.result["media_consumption"] = {
+                "identity": self.selection.identity,
+                "actor": {
+                    "pid": self.pinned_emulator().pid,
+                    "start": self.pinned_emulator().start,
+                },
+                "method": "original-actor-open-member-device-inode",
+            }
         return disc_open
 
     def standalone_output(self) -> bool:
@@ -3431,11 +4164,13 @@ class EmulatorProbe:
     def xenia_live_environment(self) -> dict[str, str]:
         """Observe warm readiness and inherited stock/NVIDIA policy before input."""
         environment = xenia.observer_environment(self.pinned_emulator().pid)
-        readiness = WinebusReadiness(
+        readiness = checked_readiness(
             prefix=xenia_process.PREFIX,
-            wine64=Path(self.stock.wine),
+            wine=Path(self.stock.wine),
             environment=environment,
-        ).ensure_ready()
+            directory=self.directory,
+            label=f"{self.xenia_phase}-warm",
+        )
         require(readiness == "ready", "Actual warm Xenia prefix readiness refused")
         self.result["warm_readiness"] = {
             "status": readiness,
@@ -3485,6 +4220,57 @@ class EmulatorProbe:
             self.release_input()
         self.xenia_wait(2)
 
+    def finish_windows_observer(
+        self,
+        *,
+        observer: subprocess.Popen[bytes],
+        output: PrivateOutput,
+        errors: PrivateOutput,
+        complete_payload: bytes | None,
+    ) -> None:
+        """Stop the Windows observer, retain original output, then close readers."""
+        try:
+            if observer.poll() is None:
+                os.killpg(observer.pid, signal.SIGTERM)
+                try:
+                    observer.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(observer.pid, signal.SIGKILL)
+                    observer.wait(timeout=2)
+        finally:
+            try:
+                sampled, state = output.snapshot_original()
+                retained = complete_payload if complete_payload is not None else sampled
+                error_bytes, error_state = errors.snapshot_original()
+                publish_json(
+                    self.directory
+                    / ("xenia-" + self.xenia_phase + "-windows-observer.json"),
+                    {
+                        "schema": 1,
+                        "returncode": observer.returncode,
+                        "output_state": state,
+                        "bytes": len(retained),
+                        "truncated": (
+                            complete_payload is None and state["truncated"] is True
+                        )
+                        or len(retained) > xenia.MAX_BYTES,
+                        "stdout_base64": base64.b64encode(
+                            retained[: xenia.MAX_BYTES]
+                        ).decode("ascii"),
+                        "stderr_state": error_state,
+                        "stderr_bytes": len(error_bytes),
+                        "stderr_base64": base64.b64encode(error_bytes).decode("ascii"),
+                        "stdout_eof": state["eof"] is True,
+                        "stderr_eof": error_state["eof"] is True,
+                        "exit_observed": observer.returncode is not None,
+                    },
+                )
+            finally:
+                try:
+                    output.close()
+                finally:
+                    errors.close()
+
     def xenia_guest_input(self) -> None:
         """Sample real Windows input and retain independent before/action captures.
 
@@ -3494,17 +4280,29 @@ class EmulatorProbe:
         self.xenia_wait(15)
         self.checkpoint("xenia-" + self.xenia_phase + "-before-input")
         environment = self.xenia_live_environment()
-        observer = subprocess.Popen(  # noqa: S603 - immutable stock Wine and explicitly admitted installed diagnostic asset.
-            [self.stock.wine, str(xenia.OBSERVER), "--duration-ms", "10000"],
-            env=environment,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        if observer.stdout is None:
-            message = "Windows observer output pipe missing"
-            raise ProbeError(message)
-        output = PrivateOutput(observer.stdout)
+        output, stdout_writer = PrivateOutput.open_pipe()
+        try:
+            errors, stderr_writer = PrivateOutput.open_pipe()
+        except BaseException:
+            os.close(stdout_writer)
+            output.close()
+            raise
+        try:
+            observer = subprocess.Popen(  # noqa: S603 - exact installed diagnostic asset under stock Wine.
+                [self.stock.wine, str(xenia.OBSERVER), "--duration-ms", "10000"],
+                env=environment,
+                stdout=stdout_writer,
+                stderr=stderr_writer,
+                start_new_session=True,
+            )
+        except BaseException:
+            output.close()
+            errors.close()
+            raise
+        finally:
+            os.close(stdout_writer)
+            os.close(stderr_writer)
+        complete_payload: bytes | None = None
         try:
 
             def discovered() -> bool:
@@ -3517,10 +4315,18 @@ class EmulatorProbe:
             self.xenia_input_sequence()
             self.checkpoint("xenia-" + self.xenia_phase + "-after-input")
             observer.wait(timeout=10)
-            payload = output.read_complete(timeout=1)
-            require(payload is not None, "Windows observer output incomplete")
+            output_deadline = time.monotonic() + 1
+            complete_payload = output.read_complete(timeout=1)
+            remaining = output_deadline - time.monotonic()
+            complete_errors = (
+                errors.read_complete(timeout=remaining) if remaining > 0 else None
+            )
+            require(
+                complete_payload is not None and complete_errors is not None,
+                "Windows observer output incomplete",
+            )
             self.result["windows_observer"] = xenia.observed_input(
-                payload or b"", observer.returncode
+                complete_payload or b"", observer.returncode
             )
             _record(self.result["native_device_consumption"])["windows_samples"] = (
                 "raw-and-mapped-press-axis-release"
@@ -3538,35 +4344,18 @@ class EmulatorProbe:
                 "physical_client": "not-tested",
             }
         finally:
-            self.release_input()
-            if observer.poll() is None:
-                os.killpg(observer.pid, signal.SIGTERM)
-                try:
-                    observer.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    os.killpg(observer.pid, signal.SIGKILL)
-                    observer.wait(timeout=2)
-            payload, state = output.snapshot_available()
-            retained = payload or b""
-            publish_json(
-                self.directory
-                / ("xenia-" + self.xenia_phase + "-windows-observer.json"),
-                {
-                    "schema": 1,
-                    "returncode": observer.returncode,
-                    "output_state": state,
-                    "bytes": len(retained),
-                    "truncated": len(retained) > xenia.MAX_BYTES,
-                    "stdout_base64": base64.b64encode(
-                        retained[: xenia.MAX_BYTES]
-                    ).decode("ascii"),
-                },
-            )
-            output.close()
+            try:
+                self.release_input()
+            finally:
+                self.finish_windows_observer(
+                    observer=observer,
+                    output=output,
+                    errors=errors,
+                    complete_payload=complete_payload,
+                )
 
-    def launch(self, arguments: Sequence[str]) -> None:
-        """Start the owned stock launcher after validating media identity."""
-        self.permission()
+    def _validate_launch_selection(self) -> None:
+        """Revalidate the selected media immediately before the stock launch."""
         verified = read_selection(
             self.directory / "selection.json",
             self.roms_view,
@@ -3576,26 +4365,24 @@ class EmulatorProbe:
         if self.case.system == "mrboom":
             shipped = select_stock_mrboom(self.roms_view)
             require(
-                (
-                    verified.system,
-                    verified.entry,
-                    verified.members,
-                )
-                == (
-                    shipped.system,
-                    shipped.entry,
-                    shipped.members,
-                ),
+                (verified.system, verified.entry, verified.members)
+                == (shipped.system, shipped.entry, shipped.members),
                 "Shipped MrBoom content changed before stock launch",
             )
         require(
             verified == self.selection,
             "Selected media identity changed before stock launch",
         )
-        if self.stock.legacy and (
-            self.case.system == "mrboom" or self.case.backend == "xenia-canary"
-        ):
-            self.prepare_legacy_default_context()
+
+    def _validate_source_log_before_launch(self) -> None:
+        """Recheck the private bounded writer mount before stock creation."""
+        validate_duckstation_logs(
+            DUCKSTATION_SETTINGS.parent,
+            expected_mount=_record(self.result["source_log_containment"]),
+        )
+
+    def _launcher_configuration(self) -> tuple[list[str], dict[str, str] | None]:
+        """Apply only the selected backend's existing launcher configuration."""
         environment = None
         prefix = [self.stock.launcher]
         if self.case.backend == "xenia-canary":
@@ -3613,6 +4400,7 @@ class EmulatorProbe:
                 os.environ,
                 selection=self.stock.selection,
             )
+            self._validate_source_log_before_launch()
         elif self.case.system == "mrboom" and self.mrboom_display == "x11":
             # Disposable MrBoom-only stock setting chooses RetroArch's context;
             # SDL_VIDEODRIVER alone only configures a context already using SDL.
@@ -3621,43 +4409,208 @@ class EmulatorProbe:
             ) as configuration:
                 configuration.write("\nmrboom.retroarch.video_context_driver=gl_sdl\n")
             environment = {**os.environ, "SDL_VIDEODRIVER": "x11"}
-        # Explicit negative control only. Stock configgen must reject this
-        # unavailable core before any emulator can supply passing observations.
-        core = (
-            "gow-native-absent" if self.control == "launcher-error" else self.case.core
+        return prefix, environment
+
+    def launch(self, arguments: Sequence[str]) -> None:
+        """Start the owned stock launcher after validating media identity."""
+        self.permission()
+        self._validate_launch_selection()
+        if self.stock.legacy and (
+            self.case.system == "mrboom" or self.case.backend == "xenia-canary"
+        ):
+            self.prepare_legacy_default_context()
+        prefix, environment = self._launcher_configuration()
+        lookup_control = self.control == "launcher-error"
+        launcher_clock = None
+        if lookup_control:
+            require(
+                self.case.backend == "libretro",
+                "Stock lookup control requires libretro",
+            )
+            launcher_clock = clock_record()
+            self.boundary = "stock-launcher"
+        emulator = STOCK_UNKNOWN_EMULATOR if lookup_control else self.case.backend
+        # Start the sole bounded consumer before the launcher can emit or exit.
+        require(
+            self.launcher is None or self.launcher.poll() is not None,
+            "Prior owned stock launcher is still running",
         )
-        # Drain unchanged stock logging into bounded private memory. Only the
-        # selected Xenia experiment retains a bounded owner-only diagnostic copy.
-        self.launcher = subprocess.Popen(  # noqa: S603  # Stock launcher, validated media argv.
-            [
+        self.launcher = None
+        self.launcher_start = None
+        self.launcher_output, writer = PrivateOutput.open_pipe()
+        started = time.monotonic()
+        operation: dict[str, object] = {
+            "status": "entered",
+            "started_monotonic": started,
+            "output_observation": "ready-before-creation",
+            "role": "stock-launcher",
+        }
+        if lookup_control:
+            operation["clock"] = launcher_clock
+            operation["request"] = {
+                "path": prefix[0],
+                "system": self.case.system,
+                "emulator": emulator,
+                "core": self.case.core,
+                "selection_identity": self.selection.identity,
+            }
+        self.result["launcher_operation"] = operation
+        try:
+            name = (
+                "xenia-" + self.xenia_phase + "-stock-launcher-operation.json"
+                if self.case.backend == "xenia-canary"
+                else "stock-launcher-operation.json"
+            )
+            publish_json(self.directory / name, operation)
+            command = [
                 *prefix,
                 "-system",
                 self.case.system,
                 "-rom",
                 str(LAUNCH_ROMS / self.selection.entry),
                 "-emulator",
-                self.case.backend,
+                emulator,
                 "-core",
-                core,
+                self.case.core,
                 *arguments,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=environment,
+            ]
+            if self.case.backend == "duckstation":
+                self.launcher = SourceLogLauncher.start(
+                    command=command, stdout=writer, env=environment
+                )
+            else:
+                self.launcher = subprocess.Popen(  # noqa: S603 - stock launcher, validated media argv.
+                    command, stdout=writer, stderr=subprocess.STDOUT, env=environment
+                )
+        finally:
+            os.close(writer)
+        if isinstance(self.launcher, SourceLogLauncher):
+            operation["supervisor"] = {
+                "pid": self.launcher.owner.pid,
+                "start": self.launcher.owner_start,
+            }
+            self._observe_source_log_launcher()
+            if self.desktop is None:
+                self.open_desktop()
+            return
+        self._record_direct_launcher(
+            launcher=self.launcher, operation=operation, lookup_control=lookup_control
         )
-        if self.launcher.stdout is None:
-            message = "Private launcher pipe missing"
-            raise ProbeError(message)
-        self.launcher_output = PrivateOutput(self.launcher.stdout)
-        self.launcher_start = process_stat(self.active_launcher().pid)[1]
+        if lookup_control:
+            self.result["intentional_fault"] = {
+                "control": self.control,
+                "boundary": "stock-launcher",
+                "applied": True,
+                "emulator": emulator,
+                "core": self.case.core,
+                "launcher": {"pid": self.launcher.pid, "start": self.launcher_start},
+            }
+            self._wait_for_stock_lookup_refusal(started)
         if (
             self.stock.legacy or self.case.backend != "libretro"
         ) and self.desktop is None:
             self.open_desktop()
 
+    def _record_direct_launcher(
+        self,
+        *,
+        launcher: subprocess.Popen[bytes],
+        operation: dict[str, object],
+        lookup_control: bool,
+    ) -> None:
+        """Bind an early refusal even if the owned, unreaped child is a zombie."""
+        operation["pid"] = launcher.pid
+        try:
+            self.launcher_start = (
+                unreaped_child_identity(launcher)[1]
+                if lookup_control
+                else process_stat(launcher.pid)[1]
+            )
+        except (ProcessLookupError, FileNotFoundError):
+            operation["process_coverage"] = "missed"
+        except OSError as error:
+            operation["process_coverage"] = "unavailable"
+            operation["observation_error"] = {
+                "class": type(error).__name__,
+                "errno": error.errno,
+            }
+            raise
+        else:
+            operation.update(process_coverage="observed", start=self.launcher_start)
+        operation["status"] = "returned"
+
+    def _wait_for_stock_lookup_refusal(self, started: float) -> None:
+        """Observe the owned launcher's natural lookup exit before cleanup."""
+        launcher = self.active_launcher()
+        output = self.launcher_output
+        require(
+            self.launcher_start is not None and self.launcher_start > 0,
+            "Original stock lookup launcher identity unavailable",
+        )
+        if output is None:
+            message = "Private stock lookup output unavailable"
+            raise ProbeError(message)
+        budgets = ExitBudgets()
+        deadline = started + budgets.startup
+        while time.monotonic() < deadline:
+            self.permission()
+            code = launcher.poll()
+            if code is not None:
+                remaining = deadline - time.monotonic()
+                complete = (
+                    output.read_complete(timeout=remaining) if remaining > 0 else None
+                )
+                if (
+                    complete is not None
+                    and time.monotonic() < deadline
+                    and self.stock.rejects_unknown_emulator(complete, code)
+                ):
+                    self.retain_launcher_output()
+                    self.retain_boundary("launcher-exit")
+                    if time.monotonic() >= deadline:
+                        break
+                    raise TransitionError(STOCK_LOOKUP_REFUSAL)
+                message = "Original launcher did not prove the stock lookup refusal"
+                raise TransitionError(message)
+            self.pin_emulator()
+            if self.emulator_identity is not None:
+                message = "Unexpected emulator launched during stock lookup control"
+                raise TransitionError(message)
+            time.sleep(max(0, min(budgets.poll, deadline - time.monotonic())))
+        message = "Stock lookup launcher deadline expired"
+        raise TransitionError(message)
+
+    def _observe_source_log_launcher(self) -> dict[str, object]:
+        """Bind only the original stock child reported on the private channel."""
+        launcher = self.active_launcher()
+        if not isinstance(launcher, SourceLogLauncher):
+            message = "DuckStation stock launch supervisor missing"
+            raise ProbeError(message)
+        proof = launcher.observation()
+        if not self.termination_observed:
+            self.result["source_log_supervision"] = proof
+        errno = proof["errno"]
+        if isinstance(errno, int):
+            message = "DuckStation supervised stock launch failed"
+            raise OSError(errno, message)
+        if launcher.identity is not None and self.launcher_start is None:
+            self.launcher_start = launcher.identity.start
+            operation = _record(self.result["launcher_operation"])
+            operation.update(
+                pid=launcher.pid,
+                start=launcher.identity.start,
+                process_coverage="observed",
+                status="returned",
+            )
+        return proof
+
     def validate_emulator_command(self, path: Path) -> None:
         """Require stock backend argv before accepting a candidate child process."""
-        command = (path / "cmdline").read_bytes().split(b"\0")
+        payload = (path / "cmdline").read_bytes()
+        if not payload and self.case.backend == "duckstation":
+            message = "Process arguments not yet observable"
+            raise ArgumentsPendingError(message)
+        command = payload.split(b"\0")
         if self.case.backend == "libretro":
             require(
                 b"-L" in command
@@ -3696,7 +4649,7 @@ class EmulatorProbe:
             require(
                 arguments[:3] == [b"-batch", b"-nogui", b"--"]
                 and len(arguments) == DUCKSTATION_ARGUMENT_FIELDS
-                and bool(arguments[3])
+                and arguments[3] == os.fsencode(LAUNCH_ROMS / self.selection.entry)
                 and arguments[4] == b""
                 and (visual is not None)
                 == (self.case.renderer == "OpenGL" and self.stock.legacy),
@@ -3797,81 +4750,35 @@ class EmulatorProbe:
             actor.close()
 
     def xenia_first_use(self) -> None:
-        """Decline only the verified first-use browser question in owned state."""
-        argv = [self.stock.wine, str(xenia.OBSERVER.with_name("xenia-first-use.exe"))]
+        """Run the owned helper with early bounded readers inside its ten seconds."""
+        argv = [self.stock.wine, str(xenia.FIRST_USE)]
         environment = xenia.observer_environment(self.pinned_emulator().pid)
+        started = time.monotonic()
+        deadline = started + 10
         operation: dict[str, object] = {
             "requested_argv": argv,
             "timeout_seconds": 10,
-            "started_monotonic": time.monotonic(),
+            "started_monotonic": started,
+            "deadline_monotonic": deadline,
             "status": "attempted",
+            "process_coverage": "not-observed",
         }
         self.result["first_use_operation"] = operation
-
-        def retain_output(
-            stdout: bytes, stderr: bytes, returncode: int | None, *, timed_out: bool
-        ) -> None:
-            operation.update(
-                status="timed-out" if timed_out else "returned",
-                completed_monotonic=time.monotonic(),
-                returncode=returncode,
-                stdout_bytes=len(stdout),
-                stderr_bytes=len(stderr),
-            )
-            publish_json(
-                self.directory / "xenia-first-use-private.json",
-                {
-                    "returncode": returncode,
-                    "timed_out": timed_out,
-                    "stdout_base64": base64.b64encode(
-                        stdout[:MAX_FIRST_USE_BYTES]
-                    ).decode("ascii"),
-                    "stdout_truncated": len(stdout) > MAX_FIRST_USE_BYTES,
-                    "stderr_base64": base64.b64encode(stderr[: xenia.MAX_BYTES]).decode(
-                        "ascii"
-                    ),
-                    "stderr_truncated": len(stderr) > xenia.MAX_BYTES,
-                },
-            )
-
-        try:
-            result = subprocess.run(  # noqa: S603 - Immutable stock Wine and the explicitly admitted first-use diagnostic asset.
-                argv,
-                env=environment,
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            try:
-                retain_output(
-                    error.stdout or b"", error.stderr or b"", None, timed_out=True
-                )
-            except (OSError, RuntimeError, ValueError, TypeError) as retention_error:
-                operation["retention_failure"] = {
-                    "category": type(retention_error).__name__,
-                    "errno": (
-                        retention_error.errno
-                        if isinstance(retention_error, OSError)
-                        else None
-                    ),
-                }
-            raise
-        retain_output(result.stdout, result.stderr, result.returncode, timed_out=False)
-        self.result["first_use"] = {
-            "status": "failed",
-            "returncode": result.returncode,
-            "stdout_bytes": len(result.stdout),
-            "stderr_bytes": len(result.stderr),
-        }
+        command = _XeniaFirstUseCommand(
+            argv=argv,
+            environment=environment,
+            directory=self.directory,
+            operation=operation,
+        )
+        child, payload = command.run(deadline)
         require(
-            len(result.stdout) <= MAX_FIRST_USE_BYTES,
+            len(payload) <= MAX_FIRST_USE_BYTES,
             "Xenia first-use response exceeds bound",
         )
-        observation = _record(json.loads(result.stdout))
+        observation = _record(json.loads(payload))
         self.result["first_use"] = observation
         require(
-            result.returncode == 0
+            child.returncode == 0
             and observation
             == {
                 "schema": 1,
@@ -3885,16 +4792,21 @@ class EmulatorProbe:
 
     def record_backend_identity(self) -> None:
         """Publish stock binary and core identities only after process pinning."""
+        previous_boundary = self.boundary
+        self.boundary = "backend-metadata"
         if self.case.backend == "libretro":
             self.result["backend_identity"] = {
                 "executable": self.case.executable,
                 "core_path": str(self.core_path),
                 "core": self.case.core,
                 "core_info": str(self.info_path),
-                **backend_versions(self.case),
+                **backend_versions(self.case, directory=self.directory),
             }
         elif self.case.backend == "duckstation":
-            self.result["backend_identity"] = duckstation_identity(self.stock.selection)
+            self.result["backend_identity"] = duckstation_identity(
+                self.stock.selection,
+                directory=self.directory,
+            )
         elif self.case.backend == "xenia-canary":
             require(
                 filecmp.cmp(self.case.executable, xenia_process.CANARY, shallow=False),
@@ -3923,6 +4835,7 @@ class EmulatorProbe:
                     ),
                     "argv": command_line(pinned.pid),
                 }
+        self.boundary = previous_boundary
 
     def _pin_emulator_descriptor(
         self, path: Path, pid: int, parent: int, start: int
@@ -3954,15 +4867,45 @@ class EmulatorProbe:
                 self.emulator_pinned_at = time.monotonic()
             self.emulator_fd = fd
             self.emulator_identity = ProcessIdentity(pid, start)
+            if self.case.backend == "duckstation":
+                self._retain_duckstation_actor(pid=pid, parent=parent, descriptor=fd)
             self.record_backend_identity()
-            if self.case.backend == "xenia-canary" and self.xenia_phase == "fresh":
-                self.xenia_first_use()
         except BaseException:
             if self.case.backend == "xenia-canary":
                 self._record_xenia_candidate(path, "descriptor-failure")
             if self.emulator_fd != fd:
                 os.close(fd)
             raise
+
+    def _retain_duckstation_actor(
+        self, *, pid: int, parent: int, descriptor: int
+    ) -> None:
+        """Bind the provider receipt to the same live stock launcher pidfd."""
+        launcher = self.active_launcher()
+        if (
+            not isinstance(launcher, SourceLogLauncher)
+            or launcher.identity is None
+            or launcher.pidfd is None
+            or not live(launcher.pidfd)
+            or process_stat(launcher.pid)
+            != (launcher.owner.pid, launcher.identity.start)
+            or parent != launcher.pid
+        ):
+            message = "DuckStation emulator lacks original stock launcher ancestry"
+            raise ProbeError(message)
+        provider_actor = actor_receipt(
+            pid=pid,
+            launcher=launcher.pid,
+            media=str(LAUNCH_ROMS / self.selection.entry),
+            media_identity=self.selection.identity,
+            renderer=self.case.renderer,
+            legacy=self.stock.legacy,
+        )
+        require(
+            live(launcher.pidfd) and live(descriptor),
+            "DuckStation actor changed during provider attribution",
+        )
+        publish_json(self.directory / "duckstation-provider-actor.json", provider_actor)
 
     def _record_xenia_candidate(self, path: Path, stage: str) -> None:
         """Retain bounded predicate resamples, never alternate admission authority."""
@@ -4030,14 +4973,35 @@ class EmulatorProbe:
             self.case.executable
         ).name:
             return False
-        # A shebang may inherit a wrapper basename before its interpreter runs.
-        return self.case.backend != "duckstation" or (path / "exe").resolve() == Path(
-            self.case.executable
-        )
+        if self.case.backend == "duckstation":
+            return self._duckstation_candidate(path)
+        return True
+
+    def _duckstation_candidate(self, path: Path) -> bool:
+        """Match argv and executable on one live discovery candidate."""
+        candidate = OwnedProcess(int(path.name))
+        try:
+            try:
+                command = command_line(candidate.pid)
+            except ValueError as error:
+                if candidate.valid():
+                    raise
+                raise ProcessLookupError(candidate.pid) from error
+            # Stock's simultaneous -version child is metadata, not the game.
+            return (
+                command[-4:]
+                == ["-batch", "-nogui", "--", str(LAUNCH_ROMS / self.selection.entry)]
+                and (path / "exe").resolve() == Path(self.case.executable)
+                and candidate.valid()
+            )
+        finally:
+            candidate.close()
 
     def pin_emulator(self) -> None:
         """Pin the stock ELF child with expected command and start ticks."""
-        if self.emulator_fd is not None:
+        if self.emulator_fd is not None or (
+            isinstance(self.launcher, SourceLogLauncher) and self.launcher_start is None
+        ):
             return
         if self.case.backend == "xenia-canary":
             self.result["xenia_processes"] = xenia.process_observations(
@@ -4060,6 +5024,9 @@ class EmulatorProbe:
                 ):
                     continue
                 self._pin_emulator_descriptor(path, pid, parent, start)
+            except ArgumentsPendingError:
+                # Do not select another actor from this incomplete discovery pass.
+                return
             except (FileNotFoundError, ProcessLookupError):
                 continue
             else:
@@ -4411,7 +5378,9 @@ class EmulatorProbe:
         final = self.final_identity
         pending, removed = drain_input_events(descriptor)
         require(
-            not pending and not removed and not _bits(descriptor, 0x80604518, 96),
+            not pending
+            and not removed
+            and not read_ioctl_bits(descriptor=descriptor, request=0x80604518, size=96),
             "Live default-context check requires the neutral original final",
         )
         # The stock env shebang has a second exec before Python. Start its
@@ -4473,7 +5442,9 @@ class EmulatorProbe:
             require(
                 not extra
                 and not removed
-                and not _bits(descriptor, 0x80604518, 96)
+                and not read_ioctl_bits(
+                    descriptor=descriptor, request=0x80604518, size=96
+                )
                 and self.final_identity == final
                 and not LEGACY_CONTEXT.exists()
                 and _record(reader()) == baseline,
@@ -4759,8 +5730,10 @@ class EmulatorProbe:
                 "log_observation": duckstation_startup_failure(output),
             }
 
-    def observe_termination(self, launcher_code: int | None) -> None:
-        """Retain pinned process completion and bounded optional log diagnostics."""
+    def observe_termination(
+        self, launcher_code: int | None, *, supervision: dict[str, object] | None = None
+    ) -> None:
+        """Freeze the first original exits before reading optional console output."""
         if (
             self.termination_observed
             or launcher_code is None
@@ -4772,6 +5745,26 @@ class EmulatorProbe:
             message = "Private launcher output missing"
             raise ProbeError(message)
         self.termination_observed = True
+        termination: dict[str, object] = {
+            "mechanism": "pidfd-and-stock-launcher",
+            "launcher": {
+                "pid": self.active_launcher().pid,
+                "start": self.launcher_start,
+                "code": launcher_code,
+            },
+            "emulator": {
+                "pid": self.pinned_emulator().pid,
+                "start": self.pinned_emulator().start,
+                "live": False,
+            },
+            "launcher_source": self.stock.launcher_source,
+        }
+        if supervision is not None:
+            termination.update(
+                observed_monotonic=time.monotonic(),
+                source_log_supervision=supervision,
+            )
+            self.result["termination_observation"] = termination
         output = self.launcher_output.read_complete(timeout=0.25)
         classification: dict[str, object] = {
             "status": "stream-unavailable",
@@ -4796,24 +5789,13 @@ class EmulatorProbe:
                 classification["warnings"] = list(decision.warnings)
             if decision.logging_error is not None:
                 classification["logging_error"] = asdict(decision.logging_error)
-        self.result["termination_observation"] = {
-            "mechanism": "pidfd-and-stock-launcher",
-            "kind": self.emulator_termination or "unavailable",
-            "classification": classification,
-            "private_output": self.launcher_output.observation(),
-            "launcher": {
-                "pid": self.active_launcher().pid,
-                "start": self.launcher_start,
-                "code": launcher_code,
-            },
-            "emulator": {
-                "pid": self.pinned_emulator().pid,
-                "start": self.pinned_emulator().start,
-                "live": False,
-            },
-            "launcher_source": self.stock.launcher_source,
-            "complete": self.emulator_termination is not None,
-        }
+        termination.update(
+            kind=self.emulator_termination or "unavailable",
+            classification=classification,
+            private_output=self.launcher_output.observation(),
+            complete=self.emulator_termination is not None,
+        )
+        self.result["termination_observation"] = termination
         self.retain_boundary("launcher-exit")
 
     def observe_pinned_lifetime(self, pinned: ProcessIdentity) -> bool:
@@ -4857,10 +5839,42 @@ class EmulatorProbe:
             raise
         return alive
 
+    def _launch_rendered_content(self) -> bool:
+        """Sample pixels only when an existing checkpoint does not supply proof."""
+        checkpoint = (
+            "xenia-cold-emulator-before-exit"
+            if self.case.backend == "xenia-canary" and self.xenia_phase == "cold"
+            else "emulator-before-exit"
+        )
+        if checkpoint in self.captures:
+            return True
+        candidate = self.directory / "render-sample.png"
+        self.capture_image(candidate)
+        try:
+            return rendered_content(candidate)
+        finally:
+            candidate.unlink()
+
+    def _first_use_at_owned_window(
+        self, pinned: ProcessIdentity, active: int | None
+    ) -> None:
+        """Join the guest's initialized Wine connection before opening a client."""
+        if (
+            self.case.backend == "xenia-canary"
+            and self.xenia_phase == "fresh"
+            and active == pinned.pid
+            and "first_use_operation" not in self.result
+        ):
+            # A pinned Wine preloader can precede server initialization. An
+            # owned X11 window (including the disclaimer itself) proves the
+            # guest has connected before the helper opens its own Wine client.
+            self.xenia_first_use()
+
     def observe_launch_output(
         self, pinned: ProcessIdentity, active: int | None, *, ready: bool
     ) -> tuple[bool, bool, int | None]:
         """Require backend, native-device and window evidence before pixel proof."""
+        self._first_use_at_owned_window(pinned, active)
         content = False
         if self.case.backend == "libretro":
             core_loaded = any(
@@ -4874,20 +5888,7 @@ class EmulatorProbe:
             if self.case.backend == "duckstation":
                 core_loaded = self.duckstation_renderer() and core_loaded
         if core_loaded and active == pinned.pid and ready and self.native_consumption():
-            checkpoint = (
-                "xenia-cold-emulator-before-exit"
-                if self.case.backend == "xenia-canary" and self.xenia_phase == "cold"
-                else "emulator-before-exit"
-            )
-            if checkpoint not in self.captures:
-                candidate = self.directory / "render-sample.png"
-                self.capture_image(candidate)
-                try:
-                    content = rendered_content(candidate)
-                finally:
-                    candidate.unlink()
-            else:
-                content = True
+            content = self._launch_rendered_content()
         if (
             self.control == "early-native-exit"
             and content
@@ -4896,12 +5897,46 @@ class EmulatorProbe:
             # Native shortcut input deliberately precedes the no-exit barrier.
             # It is a failing control, not guest self-exit qualification.
             self.guide_start()
+            self.result["intentional_fault"] = {
+                "control": self.control,
+                "boundary": "before-no-exit-barrier",
+                "applied": True,
+                "pid": pinned.pid,
+                "start": pinned.start,
+            }
         if self.control == "pre-chord-death" and core_loaded:
             self.forced = True
             signal.pidfd_send_signal(self.emulator_descriptor(), signal.SIGTERM)
+            self.result["intentional_fault"] = {
+                "control": self.control,
+                "boundary": "before-chord",
+                "applied": True,
+                "pid": pinned.pid,
+                "start": pinned.start,
+            }
         if self.control == "withhold-readiness":
+            if content and active == pinned.pid and ready and core_loaded:
+                self.result["intentional_fault"] = {
+                    "control": self.control,
+                    "boundary": "readiness",
+                    "applied": True,
+                    "actual_content": True,
+                    "actual_active": pinned.pid,
+                    "pid": pinned.pid,
+                    "start": pinned.start,
+                }
             content = False
         if self.control == "wrong-window":
+            if content and active == pinned.pid and ready and core_loaded:
+                self.result["intentional_fault"] = {
+                    "control": self.control,
+                    "boundary": "active-window",
+                    "applied": True,
+                    "actual_content": True,
+                    "actual_active": pinned.pid,
+                    "pid": pinned.pid,
+                    "start": pinned.start,
+                }
             active = None
         return core_loaded, content, active
 
@@ -5131,15 +6166,31 @@ class EmulatorProbe:
         mode = load_producer_mode(Path(os.environ["GOW_SESSION_MODE_FILE"]))
         return capture_native(path, mode)
 
+    def _launcher_code(self, supervision: dict[str, object] | None) -> int | None:
+        """Read the unmodified stock status independently of descendant settlement."""
+        if supervision is None:
+            return self.active_launcher().poll()
+        code = _record(supervision["launcher"]).get("code")
+        launcher_code = code if type(code) is int else None
+        if supervision["status"] in ("lost", "malformed") and launcher_code is None:
+            message = "DuckStation stock launch supervisor evidence lost"
+            raise ProbeError(message)
+        return launcher_code
+
     def observe(self) -> Observation:
         """Sample pinned process, native consumption and render assertions."""
+        supervision = (
+            self._observe_source_log_launcher()
+            if isinstance(self.launcher, SourceLogLauncher)
+            else None
+        )
         self.pin_emulator()
         pinned = self.emulator_identity
         alive = self.emulator_fd is not None and live(self.emulator_descriptor())
-        launcher_code = self.active_launcher().poll()
+        launcher_code = self._launcher_code(supervision)
         self.observe_launch_failure(launcher_code)
         self.observe_startup_failure()
-        self.observe_termination(launcher_code)
+        self.observe_termination(launcher_code, supervision=supervision)
         observing_launch = "chord" not in self.result
         active = (
             self.desktop.active_pid()
@@ -5213,16 +6264,20 @@ class EmulatorProbe:
         ):
             name = "xenia-cold-emulator-before-exit"
         if name not in self.captures:
-            capture = self.capture_image(self.directory / (name + ".png"))
+            path = self.directory / (name + ".png")
+            capture = self.capture_image(path)
             if name in (
                 "emulator-before-exit",
                 "xenia-cold-emulator-before-exit",
                 "mrboom-title",
-            ):
-                require(
-                    rendered_content(self.directory / (name + ".png")),
-                    "Emulator output became blank at exit barrier",
-                )
+            ) and not rendered_content(path):
+                message = "Emulator output became blank at exit barrier"
+                if name == "mrboom-title":
+                    raise ProbeError(message)
+                # X11 publishes without overwriting. Leave the checkpoint
+                # name free for another capture after readiness returns.
+                path.unlink()
+                raise BlankCheckpointError
             self.captures[name] = capture
             if (
                 name == "mrboom-title"
@@ -5302,13 +6357,50 @@ class EmulatorProbe:
             "start": pinned.start,
         }
 
-    def legacy_press_chord(self, codes: Sequence[int]) -> None:
-        """Hold the original ordinary pad chord and always release owned input."""
+    def _legacy_menu_modifier_seconds(self) -> float:
+        """Use the original RetroArch actor's selected hotkey block policy."""
+        pinned = self.pinned_emulator()
+        proc = Path(f"/proc/{pinned.pid}")
+        require(
+            self.observe_pinned_lifetime(pinned)
+            and (proc / "exe").samefile(self.case.executable),
+            "Pinned MrBoom emulator changed before its menu chord",
+        )
+        frames = inspect_retroarch_hotkey_delay(
+            argv=command_line(pinned.pid),
+            cwd=(proc / "cwd").resolve(strict=True),
+        )
+        require(
+            self.observe_pinned_lifetime(pinned),
+            "Pinned MrBoom emulator exited before its menu chord",
+        )
+        # Like the maintained shortcut service, allow one tick for input phase.
+        ticks = frames + 1
+        available = (
+            LEGACY_CHORD_SECONDS
+            - LEGACY_CHORD_HOLD_SECONDS
+            - LEGACY_CHORD_QUIET_SECONDS
+        )
+        require(
+            ticks < available * MRBOOM_CORE_HZ,
+            "Selected hotkey delay exceeds the original legacy chord bound",
+        )
+        return ticks / MRBOOM_CORE_HZ
+
+    def legacy_press_chord(
+        self, guide: int, button: int, *, modifier_seconds: float
+    ) -> None:
+        """Send an ordinary owned-pad chord and release it even on revocation."""
+        pad = self.active_pad()
         try:
-            for code in codes:
-                self.active_pad().write(1, code, 1)
-            self.active_pad().syn()
-            held_until = time.monotonic() + 0.25
+            pad.write(1, guide, 1)
+            if modifier_seconds:
+                pad.syn()
+                time.sleep(modifier_seconds)
+                self.permission()
+            pad.write(1, button, 1)
+            pad.syn()
+            held_until = time.monotonic() + LEGACY_CHORD_HOLD_SECONDS
             while time.monotonic() < held_until:
                 self.permission()
                 time.sleep(0.025)
@@ -5349,20 +6441,26 @@ class EmulatorProbe:
         )
         pending, removed = drain_input_events(descriptor)
         require(
-            not pending and not removed and not _bits(descriptor, 0x80604518, 96),
+            not pending
+            and not removed
+            and not read_ioctl_bits(descriptor=descriptor, request=0x80604518, size=96),
             "Legacy final is not neutral before the stock chord",
         )
-        codes = [
-            self.definition["guide_code"],
+        modifier_seconds = (
+            self._legacy_menu_modifier_seconds() if action == "menu" else 0
+        )
+        button = (
             self.definition["buttons"][0]
             if action == "menu"
-            else self.definition["start_code"],
-        ]
+            else self.definition["start_code"]
+        )
         started = time.monotonic()
-        self.legacy_press_chord(codes)
+        self.legacy_press_chord(
+            self.definition["guide_code"], button, modifier_seconds=modifier_seconds
+        )
         expected = [[1, key, value] for value in (1, 0) for key in keys]
         raw: list[list[int]] = []
-        deadline = started + 2
+        deadline = started + LEGACY_CHORD_SECONDS
         while True:
             self.permission()
             batch, removed = drain_input_events(descriptor)
@@ -5378,7 +6476,7 @@ class EmulatorProbe:
                 break
             require(time.monotonic() < deadline, "Legacy stock chord output timed out")
             time.sleep(0.01)
-        time.sleep(0.05)
+        time.sleep(LEGACY_CHORD_QUIET_SECONDS)
         batch, removed = drain_input_events(descriptor)
         raw.extend(batch)
         events = [event for event in raw if event[0] == 1]
@@ -5386,7 +6484,7 @@ class EmulatorProbe:
         require(
             not removed
             and events == expected
-            and not _bits(descriptor, 0x80604518, 96)
+            and not read_ioctl_bits(descriptor=descriptor, request=0x80604518, size=96)
             and all(
                 action == "exit"
                 and event[0] == LEGACY_EXIT_RELATIVE_EVENT
@@ -5563,17 +6661,78 @@ class EmulatorProbe:
             hook_receipt=_record(receipt) if receipt is not None else None,
         )
 
+    def observe_legacy_mapper_before_chord(self, launcher: SourceLogLauncher) -> None:
+        """Identify the actual stock mapper without retaining its arguments."""
+        observation: dict[str, object] = {"status": "unavailable"}
+        self.result["legacy_mapper_before_chord"] = observation
+        try:
+            sources = [
+                source.get("source_pid")
+                for source in self.shortcut_sources()
+                if source.get("name") == "evmapy" and source.get("role") == "shortcut"
+            ]
+            pid = sources[0] if len(sources) == 1 else None
+            if type(pid) is not int or pid <= 0:
+                return
+            with contextlib.ExitStack() as owned:
+                owner = OwnedProcess(launcher.owner.pid)
+                owned.callback(owner.close)
+                if owner.start != launcher.owner_start:
+                    return
+                mapper = OwnedProcess(pid, parent=owner)
+                owned.callback(mapper.close)
+                proc = Path(f"/proc/{pid}")
+                script = Path("/usr/bin/evmapy").stat()
+                executable = (proc / "exe").stat()
+                python = Path("/usr/bin/python").stat()
+                if (
+                    command_line(pid) != ["/usr/bin/python", "/usr/bin/evmapy"]
+                    or not os.path.samestat(
+                        script, (proc / "root/usr/bin/evmapy").stat()
+                    )
+                    or not os.path.samestat(executable, python)
+                    or not os.path.samestat(
+                        (proc / "ns/pid").stat(), Path("/proc/self/ns/pid").stat()
+                    )
+                    or not mapper.valid()
+                    or not owner.valid()
+                    or process_stat(pid) != (owner.pid, mapper.start)
+                ):
+                    return
+                observation.update(
+                    status="observed",
+                    pid=pid,
+                    start=mapper.start,
+                    executable=[executable.st_dev, executable.st_ino],
+                    script=[script.st_dev, script.st_ino],
+                )
+        except (OSError, ValueError, ProbeError):
+            # Supplemental only: unreadable or ambiguous identity is not a pass
+            # and must not hold the actor or interfere with the stock chord.
+            return
+
     def guide_start(self) -> bool:
         """Return true only after native Guide+Start press and release complete."""
         self.permission()
+        if self.stock.legacy and isinstance(self.launcher, SourceLogLauncher):
+            self.observe_legacy_mapper_before_chord(self.launcher)
         self.retain_boundary("before-chord")
         self.permission()
         require(
             live(self.emulator_descriptor()), "Emulator died at native chord boundary"
         )
         if self.control == "withhold-chord":
+            self.result["intentional_fault"] = {
+                "control": self.control,
+                "boundary": "native-chord",
+                "applied": True,
+                "pressed": False,
+                "released": False,
+            }
             return False
-        if self.case.backend == "xenia-canary":
+        # The early-exit control tests the stock exit chord during startup,
+        # not Canary's later guest-input observation and screenshot sequence.
+        if self.case.backend == "xenia-canary" and self.control != "early-native-exit":
             self.xenia_guest_input()
         if (
             self.case.system == "mrboom"
@@ -5599,6 +6758,8 @@ class EmulatorProbe:
             "pressed": False,
             "released": False,
         }
+        if self.stock.legacy and isinstance(self.launcher, SourceLogLauncher):
+            _record(self.result["chord"])["started_ns"] = time.monotonic_ns()
         for code in codes:
             self.active_pad().write(self.evdev.ecodes.EV_KEY, code, 1)
         self.active_pad().syn()
@@ -5624,31 +6785,67 @@ class EmulatorProbe:
                 self.active_pad().write(self.evdev.ecodes.EV_ABS, code, 0)
             self.active_pad().syn()
 
-    def retain_launcher_output(self) -> None:
-        """Retain selected bounded private bytes before clearing owned observers."""
+    def retain_launcher_output(self, *, settled: bool = False) -> None:
+        """Keep immutable pre-teardown bytes separate from final reader settlement."""
         if self.case.backend == "xenia-canary":
             name = "xenia-" + self.xenia_phase + "-launcher-private.json"
-        elif self.case.system == "mrboom" and self.result["status"] == "failed":
+        elif (
+            self.case.system == "mrboom"
+            and self.result["status"] == "failed"
+            and self.control != "launcher-error"
+        ):
             name = "mrboom-launcher-private.json"
         else:
-            return
+            name = "launcher-output-private.json"
+        if settled:
+            name = (
+                "xenia-" + self.xenia_phase + "-launcher-settled-private.json"
+                if self.case.backend == "xenia-canary"
+                else "launcher-output-settled-private.json"
+            )
         destination = self.directory / name
         if self.launcher_output is not None and not destination.exists():
-            payload, state = self.launcher_output.snapshot_available()
-            retained = payload or b""
+            if settled:
+                self.launcher_output.read_complete(timeout=0.25)
+            retained, state = self.launcher_output.snapshot_original()
             publish_json(
                 destination,
                 {
                     "schema": 1,
                     "output_state": state,
+                    "settlement_observation": settled,
+                    "exit_observed": self.launcher is not None
+                    and self.launcher.poll() is not None,
+                    "stdout_eof": state["eof"],
+                    "stderr_eof": state["eof"],
+                    "stderr_merged": True,
+                    "launcher": {
+                        "pid": self.launcher.pid if self.launcher is not None else None,
+                        "start": self.launcher_start,
+                        "returncode": self.launcher.poll()
+                        if self.launcher is not None
+                        else None,
+                    },
                     "bytes": len(retained),
                     "truncated": state["truncated"] is True
-                    or len(retained) > xenia.MAX_BYTES,
+                    or len(retained) > MAX_METADATA_BYTES,
                     "stdout_base64": base64.b64encode(
-                        retained[: xenia.MAX_BYTES]
+                        retained[:MAX_METADATA_BYTES]
                     ).decode("ascii"),
                 },
             )
+            if settled:
+                self.result["launcher_output_settlement"] = {
+                    "exit_observed": self.launcher is not None
+                    and self.launcher.poll() is not None,
+                    "stdout_eof": state["eof"],
+                    "stderr_eof": state["eof"],
+                    "private_output": state,
+                }
+                require(
+                    state["eof"] is True and state["read_failed"] is False,
+                    "Required stock launcher output did not reach EOF",
+                )
 
     def stock_completion_receipt(self) -> dict[str, object]:
         """Select synchronous43 return or independently dispatched44 completion."""
@@ -5755,13 +6952,15 @@ class EmulatorProbe:
                 }
             )
             if phase == "fresh":
-                check = WinebusReadiness(
+                readiness = checked_readiness(
                     prefix=xenia_process.PREFIX,
-                    wine64=Path(self.stock.wine),
+                    wine=Path(self.stock.wine),
                     environment=os.environ,
+                    directory=self.directory,
+                    label="settled-cold",
                 )
                 require(
-                    check.ensure_ready() == "ready",
+                    readiness == "ready",
                     "Cold initialized Xenia prefix not ready",
                 )
                 subprocess.run(  # noqa: S603 - same immutable stock server and owned-prefix wait, never termination.
@@ -5798,8 +6997,64 @@ class EmulatorProbe:
         )
         self.result["status"] = "passed"
 
+    def retain_resolution_contract(self, deadline: float) -> None:
+        """Retain required MrBoom mode evidence within its normal render budget."""
+        self.result["resolution_contract"] = collect_resolution_contract(
+            selection=self.stock.selection,
+            directory=self.directory,
+            deadline=deadline,
+        )
+
+    def _collect_resolution_then_launch(
+        self, deadline: float, *, arguments: Sequence[str], clock: Clock
+    ) -> None:
+        """Use the same startup budget without aging the running v44 intro."""
+        self.retain_resolution_contract(deadline)
+        if clock.now() >= deadline:
+            message = "Emulator transition deadline expired"
+            raise TransitionError(message)
+        self.launch(arguments)
+
+    def _prepare_backend(self) -> None:
+        """Admit backend prerequisites before creating the native controller."""
+        if self.case.backend == "duckstation":
+            self.duckstation_firmware()
+            self.prepare_duckstation_renderer()
+        elif self.case.backend == "xemu":
+            self.xemu_prerequisites()
+            if not self.stock.legacy:
+                self.open_desktop()
+            self.result["backend_identity"] = xemu_identity(
+                directory=self.directory,
+                selection=self.stock.selection,
+                native_desktop=self.desktop,
+            )
+
+    def run_emulator_lifecycle(self, lifecycle: EmulatorLifecycle) -> None:
+        """Keep stock completion before any DuckStation-only terminal wait."""
+        transition = lifecycle.run()
+        self.result["transition"] = transition
+        if self.stock.legacy and self.case.system == "mrboom":
+            self.complete_legacy_mrboom_display(transition)
+        deadline = lifecycle.exit_deadline
+        if self.case.backend == "duckstation":
+            transition["exit_deadline"] = deadline
+        if not self.stock.legacy and self.case.backend in ("duckstation", "xemu"):
+            self.result["stock_completion"] = self.stock_completion_receipt()
+        if self.case.backend == "duckstation":
+            if deadline is None:
+                message = "DuckStation exit deadline missing"
+                raise ProbeError(message)
+            self.finalize_duckstation_renderer(
+                deadline=deadline, poll=lifecycle.budgets.poll
+            )
+
     def run(self) -> None:
         """Execute stock launch and the observed shortcut-exit contract."""
+        if self.case.backend == "duckstation":
+            containment = contain_duckstation_logs(DUCKSTATION_SETTINGS.parent)
+            publish_json(self.directory / "source-log-containment.json", containment)
+            self.result["source_log_containment"] = containment
         self.wait_permission()
         package = "configgen" if self.stock.legacy else "batocera_launch"
         origin = importlib.util.find_spec(package)
@@ -5821,37 +7076,43 @@ class EmulatorProbe:
             self.catalog_path,
         ]
         self.integrity.record_evidence(paths)
+        self.boundary = "media-selection"
         if not self.select():
             return
-        if self.case.backend == "duckstation":
-            self.duckstation_firmware()
-            self.prepare_duckstation_renderer()
-        elif self.case.backend == "xemu":
-            self.xemu_prerequisites()
-            if not self.stock.legacy:
-                self.open_desktop()
-            self.result["backend_identity"] = xemu_identity(
-                directory=self.directory,
-                selection=self.stock.selection,
-                native_desktop=self.desktop,
-            )
+        self.boundary = "emulator-startup"
+        self._prepare_backend()
         arguments = self.create_pad()
         if self.case.backend == "xenia-canary":
             self.run_xenia(arguments)
             return
-        self.launch(arguments)
+        clock = Clock()
+        before_output = self.retain_resolution_contract
+        if (
+            self.case.system == "mrboom"
+            and not self.stock.legacy
+            and self.control == "none"
+            and os.environ.get("GOW_PARENT_INPUT_CHECKPOINT") != "1"
+        ):
+            before_output = partial(
+                self._collect_resolution_then_launch, arguments=arguments, clock=clock
+            )
+        else:
+            self.launch(arguments)
         lifecycle = (
-            MrBoomLifecycle(runtime=self, clock=Clock(), selection=self.stock.selection)
+            MrBoomLifecycle(
+                runtime=self,
+                clock=clock,
+                selection=self.stock.selection,
+                before_output=before_output,
+            )
             if self.case.system == "mrboom"
-            else EmulatorLifecycle(runtime=self, clock=Clock(), budgets=ExitBudgets())
+            else EmulatorLifecycle(
+                runtime=self,
+                clock=clock,
+                budgets=ExitBudgets(),
+            )
         )
-        self.result["transition"] = lifecycle.run()
-        if self.stock.legacy and self.case.system == "mrboom":
-            self.complete_legacy_mrboom_display(_record(self.result["transition"]))
-        if self.case.backend == "duckstation":
-            self.finalize_duckstation_renderer()
-        if not self.stock.legacy and self.case.backend in ("duckstation", "xemu"):
-            self.result["stock_completion"] = self.stock_completion_receipt()
+        self.run_emulator_lifecycle(lifecycle)
         if self.case.backend != "libretro":
             display = _record(
                 _record(self.result["transition"])["stock_launch_display"]
@@ -5884,7 +7145,18 @@ class EmulatorProbe:
                     failures.append("Pinned emulator teardown timed out")
             except OSError:
                 failures.append("Pinned emulator teardown failed")
+        self._stop_launcher(failures)
+
+    def _stop_launcher(self, failures: list[str]) -> None:
+        """Stop the stock child or ask the test-only reaper to clean its scope."""
         child = self.launcher
+        if isinstance(child, SourceLogLauncher):
+            try:
+                if not child.stop():
+                    failures.append("Owned stock launch supervisor settlement failed")
+            except OSError:
+                failures.append("Owned stock launch supervisor teardown failed")
+            return
         if child is not None and child.poll() is None:
             try:
                 child.terminate()
@@ -5896,13 +7168,21 @@ class EmulatorProbe:
             except (OSError, subprocess.SubprocessError):
                 failures.append("Owned launcher teardown failed")
 
-    def close_process_observers(self, failures: list[str]) -> None:
-        """Close private launcher bytes and owned process or log descriptors."""
+    def _close_launcher_output(self, failures: list[str]) -> None:
+        """Retain final launcher settlement before closing its private reader."""
         if self.launcher_output is not None:
+            try:
+                self.retain_launcher_output(settled=True)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                failures.append("Private stock launcher settlement retention failed")
             try:
                 self.launcher_output.close()
             except (OSError, RuntimeError):
                 failures.append("Private stock launcher observation close failed")
+
+    def close_process_observers(self, failures: list[str]) -> None:
+        """Close private launcher bytes and owned process or log descriptors."""
+        self._close_launcher_output(failures)
         for name, fd in (
             ("emulator_fd", self.emulator_fd),
             ("final_fd", self.final_fd),
@@ -5915,6 +7195,14 @@ class EmulatorProbe:
                     setattr(self, name, None)
                 except OSError:
                     failures.append("Owned process descriptor close failed")
+        if isinstance(self.launcher, SourceLogLauncher):
+            evidence = self.duckstation_source_exit_evidence(self.launcher)
+            if evidence:
+                self.result["source_log_exit_evidence"] = evidence
+            try:
+                self.launcher.close()
+            except OSError:
+                failures.append("Stock launch supervisor observation close failed")
         if self.case.backend == "xenia-canary" and self.xenia_sessions and not failures:
             self.xenia_sessions[-1]["process_observers_closed"] = True
 
@@ -6046,6 +7334,15 @@ class EmulatorProbe:
         except OSError as error:
             diagnostic["publication_error"] = {"errno": error.errno}
 
+    def _retain_partial_duckstation_log(self) -> None:
+        """Retain pinned bytes without reopening the acceptance checkpoint."""
+        if self.duckstation_log_fd is None or "source_log_settlement" in self.result:
+            return
+        with contextlib.suppress(
+            OSError, RuntimeError, ValueError, LookupError, TypeError
+        ):
+            self.finalize_duckstation_renderer()
+
     def close(self) -> list[str]:
         """Close owned resources without counting forced teardown as exit."""
         failures = []
@@ -6070,6 +7367,7 @@ class EmulatorProbe:
             self.retain_launcher_output()
         except (OSError, RuntimeError, ValueError, TypeError):
             failures.append("Private stock launcher retention failed")
+        self._retain_partial_duckstation_log()
         self.stop_owned_processes(failures)
         self.close_process_observers(failures)
         try:
@@ -6145,6 +7443,55 @@ def main() -> int:
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
         signal.signal(signum, interrupted)
     signal.alarm(240)
+    try:
+        return execute_probe(probe)
+    finally:
+        signal.alarm(0)
+
+
+def _probe_failure_category(error: Exception) -> str:
+    """Classify an already retained failure without changing its precedence."""
+    return (
+        "os"
+        if isinstance(error, OSError)
+        else "subprocess"
+        if isinstance(error, subprocess.SubprocessError)
+        else "transition"
+        if isinstance(error, TransitionError)
+        else "probe"
+        if isinstance(error, ProbeError)
+        else "media"
+        if isinstance(error, MediaError)
+        else "python"
+    )
+
+
+def _retain_original_probe_failure(probe: EmulatorProbe, error: Exception) -> None:
+    """Save the original refusal before attempting any failure publication."""
+    failure: dict[str, object] = {
+        "operation": probe.boundary,
+        "class": type(error).__name__,
+        "message": str(error)[:65536],
+        "errno": error.errno if isinstance(error, OSError) else None,
+    }
+    probe.result["original_failure"] = failure
+    if causes := input_lease_refusal_causes(error):
+        failure["causes"] = causes
+    if isinstance(error, MediaError) and error.code is not None:
+        failure["code"] = error.code
+        failure["mismatch_fields"] = list(error.mismatch_fields)
+    notes: object = getattr(error, "__notes__", None)
+    if isinstance(notes, list) and all(isinstance(note, str) for note in notes):
+        failure["notes"] = notes
+
+
+def execute_probe(probe: EmulatorProbe) -> int:
+    """Execute and serialize a configured owned probe, including early refusals.
+
+    The entry point admits disposable state before this boundary. Failed reports
+    retain only fields actually reached; missing later session arrays stay absent.
+    """
+    directory, control = probe.directory, probe.control
     published = False
 
     def final_boundary(name: str) -> None:
@@ -6172,27 +7519,17 @@ def main() -> int:
         ET.ParseError,
         subprocess.SubprocessError,
     ) as error:
-        # Never persist arbitrary exceptions containing selected private paths.
+        _retain_original_probe_failure(probe, error)
         probe.result["errors"] = [
             "Native emulator observation failed",
             type(error).__name__,
         ]
-        if isinstance(error, (TransitionError, ProbeError)):
+        if isinstance(error, (TransitionError, ProbeError, MediaError)):
             _strings(probe.result["errors"]).append(str(error))
         probe.result["status"] = "failed"
         probe.result["failure_observation"] = {
             "boundary": probe.boundary,
-            "category": (
-                "os"
-                if isinstance(error, OSError)
-                else "subprocess"
-                if isinstance(error, subprocess.SubprocessError)
-                else "transition"
-                if isinstance(error, TransitionError)
-                else "probe"
-                if isinstance(error, ProbeError)
-                else "python"
-            ),
+            "category": _probe_failure_category(error),
             "errno": error.errno if isinstance(error, OSError) else None,
         }
         if probe.process_observation_failure is not None:
@@ -6200,8 +7537,39 @@ def main() -> int:
                 probe.process_observation_failure
             )
         final_boundary("failure")
+        fault = probe.result.get("intentional_fault")
+        expected = {
+            "withhold-readiness": ("Emulator transition deadline expired",),
+            "wrong-window": ("Emulator transition deadline expired",),
+            "withhold-chord": (
+                "MrBoom stock exit press/release incomplete"
+                if probe.case.core == "mrboom"
+                else "Native Guide+Start press/release incomplete",
+            ),
+            "pre-chord-death": (
+                "Launcher exited before native chord",
+                "Pinned emulator changed or died before chord",
+            ),
+            "early-native-exit": (
+                "Launcher exited before native chord",
+                "Pinned emulator changed or died before chord",
+            ),
+            "launcher-error": (STOCK_LOOKUP_REFUSAL,),
+        }
+        if (
+            isinstance(error, TransitionError)
+            and isinstance(fault, dict)
+            and fault.get("applied") is True
+            and fault.get("control") == control
+            and str(error) in expected.get(control, ())
+        ):
+            probe.result["expected_refusal"] = {
+                "control": control,
+                "boundary": fault.get("boundary"),
+                "condition": str(error),
+                "status": "observed",
+            }
     finally:
-        signal.alarm(0)
         final_boundary("cleanup-start")
         try:
             probe.close()

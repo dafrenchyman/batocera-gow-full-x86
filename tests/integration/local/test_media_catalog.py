@@ -1,62 +1,205 @@
 """Host-only stock catalog and mount configuration behavior."""
 
-import json
 from pathlib import Path
 
 import pytest
 
+from batocera_gow.host.media_qualification import load_cases
+from batocera_gow.host.native_matrix import advertised_coverage
 from batocera_gow.runtime.media_catalog import (
-    DEFAULT_CATALOG,
+    Catalog,
     CatalogError,
+    SystemRecord,
     array,
     emulator_cases,
     load_catalog,
     object_record,
-    reconcile_inventory,
+    parse_systems,
 )
 from batocera_gow.runtime.mounted_media import ContentRoots, EffectiveMount, MediaError
 from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
 
-CATALOG_FIXTURES = Path("tests/assets/media/catalog")
+SAMPLE_XML = b"""<systemList>
+  <system>
+    <name>demo</name><fullname>Example console</fullname>
+    <path>/userdata/roms/demo</path><extension>.rom  .ZIP</extension>
+    <command>emulatorlauncher -system %SYSTEM% -rom %ROM%</command>
+    <emulators>
+      <emulator name="libretro">
+        <cores><core>first</core><core>second</core></cores>
+      </emulator>
+      <emulator name="standalone"/>
+    </emulators>
+  </system>
+  <system>
+    <name>other</name><fullname>Another console</fullname>
+    <path>/userdata/roms/other</path><extension>.rom</extension>
+    <command>batocera-launch -system %SYSTEM% -rom %ROM%</command>
+    <emulators>
+      <emulator name="libretro"><cores><core>first</core></cores></emulator>
+    </emulators>
+  </system>
+  <system>
+    <name>imageviewer</name><fullname>Pictures</fullname>
+    <path>/userdata/screenshots</path><extension>.png</extension>
+    <command>imageviewer %ROM%</command>
+  </system>
+</systemList>"""
 
 
-def test_catalog_reconciles_all_advertised_mappings_and_actual_directories() -> None:
-    """Retained research and stock declarations agree on every mapping."""
-    catalog = load_catalog()
-    inventory = json.loads(
-        (CATALOG_FIXTURES / "packaged-system-inventory.json").read_text(
-            encoding="utf-8"
-        )
+def test_parser_preserves_fields_backend_shapes_and_both_launcher_forms() -> None:
+    """Representative XML decodes records, not authenticated stock provenance."""
+    systems = parse_systems(SAMPLE_XML)
+    assert systems == (
+        SystemRecord(
+            system="demo",
+            fullname="Example console",
+            directory="/userdata/roms/demo",
+            extensions=(".rom", ".ZIP"),
+            backends=(
+                ("libretro", "first"),
+                ("libretro", "second"),
+                ("standalone", ""),
+            ),
+            command="emulatorlauncher -system %SYSTEM% -rom %ROM%",
+        ),
+        SystemRecord(
+            system="other",
+            fullname="Another console",
+            directory="/userdata/roms/other",
+            extensions=(".rom",),
+            backends=(("libretro", "first"),),
+            command="batocera-launch -system %SYSTEM% -rom %ROM%",
+        ),
+        SystemRecord(
+            system="imageviewer",
+            fullname="Pictures",
+            directory="/userdata/screenshots",
+            extensions=(".png",),
+            backends=(),
+            command="imageviewer %ROM%",
+        ),
     )
-    candidates = json.loads(
-        (CATALOG_FIXTURES / "fixture-candidate-catalog.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    reconcile_inventory(catalog, inventory, candidates)
-    assert catalog.counts() == (253, 98, 233, 477)
-    assert catalog.system("megadrive").directory == "/userdata/roms/megadrive"
-    assert catalog.system("imageviewer").directory == "/userdata/screenshots"
-    assert not catalog.system("imageviewer").rom_relative_directory
+    catalog = Catalog(systems=systems, catalog_id="representative-only", revision=None)
+    # The repeated libretro/first pair is unique once but mapped in two systems.
+    assert catalog.counts() == (3, 2, 3, 4)
+    assert catalog.system("demo").rom_relative_directory == "demo"
+    assert catalog.system("imageviewer").rom_relative_directory is None
     with pytest.raises(CatalogError, match="Unknown system"):
-        catalog.system("not-a-stock-system")
+        catalog.system("unknown")
 
 
-def test_v44_catalog_retains_actual_mappings_and_refuses_cross_release_bytes() -> None:
-    """Selected44 catalog admits stock cases, never another release's catalog."""
-    selection = ImageSelection("44", "v3", "stock-labwc")
-    path = Path("tests/assets/media/stock-es_systems-v44.cfg")
+@pytest.mark.parametrize(
+    ("original", "replacement", "message"),
+    [
+        (b"</systemList>", b"", "malformed"),
+        (b"<name>other</name>", b"<name>demo</name>", "Duplicate system"),
+        (b"<name>demo</name>", b"", "nonempty"),
+        (b"<fullname>Example console</fullname>", b"<fullname/>", "nonempty"),
+        (b"<path>/userdata/roms/demo</path>", b"", "nonempty"),
+        (b"<extension>.rom  .ZIP</extension>", b"<extension/>", "nonempty"),
+        (
+            b"<command>emulatorlauncher -system %SYSTEM% -rom %ROM%</command>",
+            b"",
+            "nonempty",
+        ),
+        (b'name="standalone"', b'name=""', "nonempty"),
+        (b"<core>second</core>", b"<core/>", "nonempty"),
+    ],
+)
+def test_parser_refuses_malformed_duplicate_and_missing_fields(
+    original: bytes, replacement: bytes, message: str
+) -> None:
+    """Bad declarations refuse at decoding, before selected-stock admission."""
+    with pytest.raises(CatalogError, match=message):
+        parse_systems(SAMPLE_XML.replace(original, replacement))
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "/userdata/screenshots",
+        "/userdata/library",
+        "/userdata/roms",
+        "/userdata/roms/../secret",
+    ],
+)
+def test_non_rom_or_parent_traversal_directories_are_not_media_roots(
+    directory: str,
+) -> None:
+    """A parsed declaration alone cannot authorize another mounted directory."""
+    system = parse_systems(
+        SAMPLE_XML.replace(b"/userdata/roms/demo", directory.encode())
+    )[0]
+    assert system.rom_relative_directory is None
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ImageSelection("43.1", "generic", "xwayland-openbox"),
+        ImageSelection("44", "v3", "stock-labwc"),
+    ],
+)
+def test_real_catalog_supports_selected_cases_and_complete_host_reporting(
+    selection: ImageSelection,
+) -> None:
+    """Actual release commands, backend formats and advertised rows stay usable."""
+    contract = StockContract(selection)
+    path = Path("tests/assets/media") / contract.catalog_asset
     catalog = load_catalog(path, selection=selection)
-    assert catalog.counts() == (256, 104, 242, 487)
-    assert catalog.revision is None
-    assert catalog.system("nes").command.startswith("batocera-launch ")
+    assert catalog.catalog_id == contract.catalog_id
+    assert catalog.system("nes").command.startswith(Path(contract.launcher).name + " ")
     assert ("libretro", "fceumm") in catalog.system("nes").backends
     assert ("duckstation", "duckstation") in catalog.system("psx").backends
     assert ("xemu", "xemu") in catalog.system("xbox").backends
-    with pytest.raises(CatalogError, match="provenance"):
-        load_catalog(DEFAULT_CATALOG, selection=selection)
-    with pytest.raises(CatalogError, match="provenance"):
-        load_catalog(path)
+    assert catalog.system("megadrive").rom_relative_directory == "megadrive"
+    assert catalog.system("imageviewer").rom_relative_directory is None
+    cases = load_cases(catalog_path=path, selection=selection)
+    nes = next(case for case in cases if case.identifier == "nes-fceumm")
+    assert (nes.backend, nes.core) == ("libretro", "fceumm")
+    assert ".nes" in nes.formats
+    report = advertised_coverage(["nes-fceumm"], ["nes-fceumm"], selection=selection)
+    systems = [object_record(row) for row in array(report["systems"])]
+    assert [row["system"] for row in systems] == [
+        system.system for system in catalog.systems
+    ]
+    mappings = [object_record(row) for row in array(report["mappings"])]
+    nes_mapping = next(
+        row
+        for row in mappings
+        if (row["system"], row["backend"], row["core"]) == ("nes", "libretro", "fceumm")
+    )
+    assert nes_mapping["status"] == "qualified-selected"
+    assert any(
+        row["system"] == "imageviewer" and row["disposition"] == "non-ROM-category"
+        for row in systems
+    )
+    other = (
+        ImageSelection("44", "v3", "stock-labwc")
+        if contract.legacy
+        else ImageSelection("43.1", "generic", "xwayland-openbox")
+    )
+    with pytest.raises(CatalogError, match="mapping totals"):
+        load_catalog(path, selection=other)
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ImageSelection("43.1", "generic", "xwayland-openbox"),
+        ImageSelection("44", "v3", "stock-labwc"),
+    ],
+)
+def test_representative_xml_cannot_pass_selected_stock_admission(
+    tmp_path: Path, selection: ImageSelection
+) -> None:
+    """The parser seam is not a small-catalog bypass for stock consumers."""
+    path = tmp_path / "representative.cfg"
+    path.write_bytes(SAMPLE_XML)
+    with pytest.raises(CatalogError, match="mapping totals"):
+        load_catalog(path, selection=selection)
 
 
 @pytest.mark.parametrize(
@@ -92,35 +235,6 @@ def test_selected_cases_require_all_nine_stock_variants(
     else:
         assert "/usr/wine/wine-proton/bin/wine" in wine
         assert "/usr/wine/wine-proton/lib/wine/x86_64-unix/wine64-preloader" in wine
-
-
-def test_lost_mapping_and_wrong_provenance_are_rejected() -> None:
-    """Removed backends and altered provenance cannot pass reconciliation."""
-    catalog = load_catalog()
-    inventory = object_record(
-        json.loads(
-            (CATALOG_FIXTURES / "packaged-system-inventory.json").read_text(
-                encoding="utf-8"
-            ),
-        ),
-    )
-    candidates = object_record(
-        json.loads(
-            (CATALOG_FIXTURES / "fixture-candidate-catalog.json").read_text(
-                encoding="utf-8"
-            ),
-        ),
-    )
-    systems = array(inventory["systems"])
-    damaged = object_record(systems[0])
-    damaged["emulators"] = []
-    systems[0] = damaged
-    inventory["systems"] = systems
-    with pytest.raises(CatalogError, match="mapping"):
-        reconcile_inventory(catalog, inventory, candidates)
-    candidates["stock_catalog_id"] = "wrong-release:generic:stock-catalog"
-    with pytest.raises(CatalogError, match="provenance"):
-        reconcile_inventory(catalog, inventory, candidates)
 
 
 def test_mount_configuration_does_not_require_local_host_paths_or_ssh() -> None:

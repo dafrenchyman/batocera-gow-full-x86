@@ -22,11 +22,15 @@ from batocera_gow.host.native_integration import (
 )
 from batocera_gow.host.native_matrix import review_xenia_report
 from batocera_gow.host.native_remote import NativeError, record, sequence
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.diagnostics.xenia import observed_input
+from batocera_gow.runtime.emulator_lifecycle import PrivateOutput
+from batocera_gow.runtime.integration_cases import get_case
 from batocera_gow.runtime.media_catalog import emulator_case, load_catalog
 from batocera_gow.runtime.selection import ImageSelection
 from batocera_gow.runtime.stock_contract import StockContract
 
+from .audio_fixtures import audio_health
 from .mrboom_host_fixtures import legacy_mrboom_probe, mrboom_probe, mutable_receipt
 from .test_native_integration import FakeClock, World, config, fixture_png
 from .test_xenia_native import encode, samples
@@ -63,7 +67,7 @@ def review_report() -> dict[str, object]:
     return {
         "schema": 1,
         "status": "passed",
-        "tier": "xenia-smoke",
+        "selectors": ["xenia/canary"],
         "image": "sha256:" + "d" * 64,
         "build_id": "f" * 32,
         **ImageSelection("44", "v3", "stock-labwc").record(),
@@ -74,8 +78,7 @@ def review_report() -> dict[str, object]:
             "wolf_started": "fixture",
             "wolf_running": True,
             "pulse_socket": True,
-            "pulse_sinks": 1,
-            "pulse_sources": 1,
+            "pulse_audio": audio_health(),
         },
         "cases": [
             {
@@ -130,6 +133,7 @@ def apply_judgment_fault(fault: str, decisions: dict[str, object]) -> None:
         "machine-failed",
         "cleanup-failed",
         "health-failed",
+        "audio-proof-missing",
         "overlay",
         "blank-reviewer",
     ],
@@ -153,6 +157,10 @@ def test_review_requires_independent_fresh_and_cold_render_and_response(
         report["cleanup_complete"] = False
     elif fault == "health-failed":
         report["service_health"] = {"status": "failed"}
+    elif fault == "audio-proof-missing":
+        health = record(report["service_health"])
+        health.pop("pulse_audio")
+        report["service_health"] = {**health, "pulse_sinks": 1, "pulse_sources": 1}
     elif fault == "overlay":
         report["experimental_overlay"] = True
     elif fault == "blank-reviewer":
@@ -340,27 +348,44 @@ def xenia_probe() -> tuple[dict[str, object], dict[str, object]]:
     return probe, receipts
 
 
+def publish_windows_observation(*, root: Path, payload: bytes, phase: str) -> Path:
+    """Record a real local child's fixture bytes through the Canary publisher."""
+    probe = EmulatorProbe(root, case=CASE)
+    probe.xenia_phase = phase
+    echo = Path(__file__).parent / "native_executable_fixtures/native_request_child.py"
+    with subprocess.Popen(  # noqa: S603 - fixed in-tree fixture, payload on stdin.
+        [
+            sys.executable,
+            str(echo),
+            "echo-result",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        assert child.stdin is not None
+        assert child.stdout is not None
+        assert child.stderr is not None
+        output = PrivateOutput(child.stdout)
+        errors = PrivateOutput(child.stderr)
+        child.stdin.write(payload)
+        child.stdin.close()
+        child.wait(timeout=3)
+        complete = output.read_complete(timeout=1)
+        assert complete == payload
+        assert errors.read_complete(timeout=1) == b""
+        probe.finish_windows_observer(
+            observer=child, output=output, errors=errors, complete_payload=complete
+        )
+    return root / f"xenia-{phase}-windows-observer.json"
+
+
 def published_xenia_files(tmp_path: Path) -> tuple[Path, Path]:
     """Retain private filesystem evidence over modeled native observations."""
     root = tmp_path / "native"
     root.mkdir(mode=0o700, parents=True)
     probe, receipts = xenia_probe()
     payload = encode(samples())
-    observer = {
-        "schema": 1,
-        "returncode": 0,
-        "truncated": False,
-        "bytes": len(payload),
-        "stdout_base64": base64.b64encode(payload).decode(),
-        "output_state": {
-            "overflow": False,
-            "read_failed": False,
-            "cancelled": False,
-            "truncated": False,
-            "eof": True,
-            "available": True,
-        },
-    }
     blobs = {
         CASE + "-emulator-probe.json": json.dumps(
             selected_probe_evidence(probe)
@@ -377,9 +402,11 @@ def published_xenia_files(tmp_path: Path) -> tuple[Path, Path]:
         CASE + "-selected.log": b"synthetic selected diagnostic",
         **{CASE + "-" + name: fixture_png() for name in CAPTURES},
         **{
-            CASE + "-xenia-" + phase + "-windows-observer.json": json.dumps(
-                observer
-            ).encode()
+            CASE + "-xenia-" + phase + "-windows-observer.json": (
+                publish_windows_observation(
+                    root=tmp_path, payload=payload, phase=phase
+                ).read_bytes()
+            )
             for phase in ("fresh", "cold")
         },
     }
@@ -390,7 +417,7 @@ def published_xenia_files(tmp_path: Path) -> tuple[Path, Path]:
     report = review_report()
     report.update(
         run_id="2" * 32,
-        tier="xbox360-smoke",
+        selectors=["xenia/canary"],
         source="e" * 40,
         stock_sha256="c" * 64,
         render_node="/dev/dri/renderD128",
@@ -483,6 +510,40 @@ def apply_session_fault(fault: str, probe: dict[str, object]) -> None:
     probe["xenia_sessions"] = sessions
 
 
+def apply_artifact_fault(fault: str, root: Path) -> None:
+    """Change one captured file without altering the case's claimed outcome."""
+    if fault == "missing-frame":
+        (root / (CASE + "-xenia-cold-after-input.png")).unlink()
+    elif fault == "callback":
+        path = root / (CASE + "-stock-game-stop-receipt.json")
+        receipts = json.loads(path.read_bytes())
+        receipts["cold"]["independent"] = False
+        path.write_bytes(json.dumps(receipts).encode())
+    elif fault.startswith("observer-"):
+        path = root / (CASE + "-xenia-cold-windows-observer.json")
+        observer = json.loads(path.read_bytes())
+        state = observer["output_state"]
+        if fault == "observer-copy":
+            payload = encode(samples()[:2] + samples()[-1:])
+            observer.update(
+                stdout_base64=base64.b64encode(payload).decode(), bytes=len(payload)
+            )
+            state.update(
+                retained_bytes=len(payload),
+                snapshot_bytes=len(payload),
+                observed_bytes=len(payload),
+            )
+        elif fault == "observer-missing-count":
+            del state["retained_bytes"]
+        elif fault == "observer-count-mismatch":
+            state["snapshot_bytes"] -= 1
+        elif fault == "observer-open-stream":
+            state["eof"] = False
+        else:
+            state["draining"] = True
+        path.write_bytes(json.dumps(observer).encode())
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -492,6 +553,10 @@ def apply_session_fault(fault: str, probe: dict[str, object]) -> None:
         "missing-cold",
         "discovery-only",
         "observer-copy",
+        "observer-missing-count",
+        "observer-count-mismatch",
+        "observer-open-stream",
+        "observer-still-draining",
         "callback",
         "warm",
         "gpu",
@@ -515,22 +580,8 @@ def test_artifact_review_replays_complete_native_proof_before_publication(
     probe_path = raw.parent / (CASE + "-emulator-probe.json")
     probe = json.loads(probe_path.read_bytes())
     apply_session_fault(fault, probe)
-    if fault == "missing-frame":
-        (raw.parent / (CASE + "-xenia-cold-after-input.png")).unlink()
-    elif fault == "observer-copy":
-        path = raw.parent / (CASE + "-xenia-cold-windows-observer.json")
-        observer = json.loads(path.read_bytes())
-        payload = encode(samples()[:2] + samples()[-1:])
-        observer.update(
-            stdout_base64=base64.b64encode(payload).decode(), bytes=len(payload)
-        )
-        path.write_bytes(json.dumps(observer).encode())
-    elif fault == "callback":
-        path = raw.parent / (CASE + "-stock-game-stop-receipt.json")
-        receipts = json.loads(path.read_bytes())
-        receipts["cold"]["independent"] = False
-        path.write_bytes(json.dumps(receipts).encode())
-    elif fault == "overlay":
+    apply_artifact_fault(fault, raw.parent)
+    if fault == "overlay":
         report["cases"][0]["isolation"]["effective_mounts"].append(
             {
                 "destination": "/opt/gow-full-x86/batocera_gow",
@@ -739,6 +790,8 @@ def test_failed_xenia_collection_retains_original_producer_before_refusal(
 ) -> None:
     """Persist the actual failed probe, then refuse completion and qualification."""
     probe = failed_selection_probe()
+    probe["unsupported_environment"] = {"ENV_VALUE": "must-not-be-retained"}
+    probe["opaque_configuration"] = {"private_setting": "must-not-be-retained"}
     settings = dataclasses.replace(
         config(),
         image_selection=V44,
@@ -749,7 +802,6 @@ def test_failed_xenia_collection_retains_original_producer_before_refusal(
         inventory={
             path: {"path": path} for path in emulator_case(CASE).inventory_paths(V44)
         },
-        windows_sdl_probe=tmp_path / "observer.exe",
     )
     staged = {
         "emulator-probe.json": json.dumps(probe).encode(),
@@ -784,6 +836,7 @@ def test_failed_xenia_collection_retains_original_producer_before_refusal(
         run_id="5" * 32,
     )
     try:
+        coordinator.active_definition = get_case("xenia/canary")
         case = coordinator.make_case(CASE)
         with pytest.raises(
             NativeError, match="Independent stock gameStop receipt unavailable"
@@ -884,11 +937,11 @@ def test_stale_selection_refuses_review_before_publication(
         "overlay",
     ],
 )
-def test_expanded_xenia_replay_requires_consumable_independent_exact_review(
+def test_historical_xenia_review_requires_consumable_independent_exact_proof(
     tmp_path: Path,
     fault: str,
 ) -> None:
-    """The public qualification loader cannot promote raw or changed Xenia proof."""
+    """Historical specialized proof remains consumable, not current qualification."""
     raw, stock = published_xenia_files(tmp_path)
     directory = review_xenia_artifacts(
         report_path=raw,
@@ -899,6 +952,10 @@ def test_expanded_xenia_replay_requires_consumable_independent_exact_review(
     )
     reviewed = directory / "report.json"
     document = json.loads(reviewed.read_bytes())
+    if fault == "other-image":
+        document["image"] = "sha256:" + "9" * 64
+    elif fault == "other-build":
+        document["build_id"] = "9" * 32
     if fault == "unreviewed":
         document["cases"][0]["visual_acceptance"] = "unreviewed"
     elif fault == "false-review":
@@ -910,61 +967,76 @@ def test_expanded_xenia_replay_requires_consumable_independent_exact_review(
     elif fault == "overlay":
         document["experimental_overlay"] = True
     reviewed.write_bytes(json.dumps(document).encode())
-    inventory = record(json.loads(stock.read_bytes())["entries"])
+    if fault == "other-media":
+        path = directory / (CASE + "-selection.json")
+        selected = json.loads(path.read_bytes())
+        selected["identity"] = "9" * 32
+        path.write_bytes(json.dumps(selected).encode())
+    if fault == "none":
+        admitted = consume_native_review(
+            report_path=raw,
+            reviewed_path=reviewed,
+            stock_manifest=stock,
+            project_root=PROJECT_ROOT,
+        )
+        assert admitted["acceptance_complete"] is True
+        proof = json.loads((directory / (CASE + "-qualification.json")).read_bytes())
+        identity = proof["qualification"]["identity"]
+        assert identity["case"] == CASE
+        assert identity["media"] == "1" * 32
+        assert identity["build_id"] == "f" * 32
+        assert identity["image_profile"] == "batocera-v44-v3"
+        assert (directory / "original-report.json").read_bytes() == raw.read_bytes()
+    else:
+        with pytest.raises((NativeError, OSError, ValueError, KeyError)):
+            consume_native_review(
+                report_path=raw,
+                reviewed_path=reviewed,
+                stock_manifest=stock,
+                project_root=PROJECT_ROOT,
+            )
+
+
+def test_historical_xenia_review_cannot_be_promoted_to_current_qualification(
+    tmp_path: Path,
+) -> None:
+    """The schema3/settled-context loader does not adopt an old review fixture."""
+    raw, stock = published_xenia_files(tmp_path)
+    directory = review_xenia_artifacts(
+        report_path=raw,
+        stock_manifest=stock,
+        reviewer="independent",
+        judgments=judgments(),
+        project_root=PROJECT_ROOT,
+    )
+    document = json.loads((directory / "report.json").read_bytes())
     settings = dataclasses.replace(
-        config("expanded"),
+        config(("xenia/canary",)),
         image=document["image"],
         source=document["source"],
         build_id=document["build_id"],
         image_selection=V44,
         catalog=load_catalog(
-            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=V44
+            Path("tests/assets/media/stock-es_systems-v44.cfg"),
+            selection=V44,
         ),
-        inventory=inventory,
-        requested_mode=dataclasses.replace(config().requested_mode, width=1, height=1),
-        windows_sdl_probe=tmp_path / "explicit-observer.exe",
+        inventory=record(json.loads(stock.read_bytes())["entries"]),
     )
-    if fault == "other-image":
-        settings = dataclasses.replace(settings, image="sha256:" + "9" * 64)
-    elif fault == "other-build":
-        settings = dataclasses.replace(settings, build_id="9" * 32)
-    elif fault == "other-media":
-        path = directory / (CASE + "-selection.json")
-        selected = json.loads(path.read_bytes())
-        selected["identity"] = "9" * 32
-        path.write_bytes(json.dumps(selected).encode())
-    artifacts = Artifacts(tmp_path / "next", "3" * 32)
     clock = FakeClock()
     world = World(clock)
-    coordinator = Coordinator(
-        config=settings,
-        transport=world,
-        clock=clock,
-        artifacts=artifacts,
-        run_id="3" * 32,
-    )
-    try:
-        proof = directory / (CASE + "-qualification.json")
-        if fault == "none":
-            qualified = coordinator.load_qualification(proof)
-            assert qualified.identity.case == CASE
-            assert qualified.identity.media == "1" * 32
-            assert qualified.identity.build_id == "f" * 32
-            assert qualified.identity.image_profile == "batocera-v44-v3"
-            assert qualified.selection == {
-                "schema": 1,
-                "system": "xbox360",
-                "identity": "1" * 32,
-                "entry": "xbox360/synthetic.iso",
-            }
-            assert qualified.proof_path == str(proof)
-            assert (directory / "original-report.json").read_bytes() == raw.read_bytes()
-        else:
-            with pytest.raises((NativeError, OSError, ValueError, KeyError)):
-                coordinator.load_qualification(proof)
-        assert world.requests == []
-    finally:
-        artifacts.close()
+    with Artifacts(tmp_path / "next", "3" * 32) as artifacts:
+        coordinator = Coordinator(
+            config=settings,
+            transport=world,
+            clock=clock,
+            artifacts=artifacts,
+            run_id="3" * 32,
+        )
+        with pytest.raises(
+            NativeError, match="Unsupported current integration report contract"
+        ):
+            coordinator.load_qualification(directory / (CASE + "-qualification.json"))
+    assert world.requests == []
 
 
 def test_xenia_collection_preserves_both_exclusive_boundary_publications(
@@ -981,7 +1053,6 @@ def test_xenia_collection_preserves_both_exclusive_boundary_publications(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=V44
         ),
         inventory=inventory,
-        windows_sdl_probe=tmp_path / "observer.exe",
     )
     staged = {
         "xenia-fresh-emulator-before-chord.json": b'{"phase":"fresh"}',
@@ -1016,6 +1087,7 @@ def test_xenia_collection_preserves_both_exclusive_boundary_publications(
         run_id="4" * 32,
     )
     try:
+        coordinator.active_definition = get_case("xenia/canary")
         case = coordinator.make_case(CASE)
         coordinator.collect(case, 2)
         for name, data in staged.items():

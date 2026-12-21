@@ -23,6 +23,7 @@ def main() -> int:
     # Nothing above opens a receipt or /proc path that could occupy closed fd0.
     null = Path(os.devnull).stat()
     observed["null_rdev"] = null.st_rdev
+    observed["debug"] = os.environ.get("GOW_DEBUG")
     role, destination, status = sys.argv[1:]
     if role == "application":
         descendant = subprocess.run(  # noqa: S603 - fixed maintained observer, no shell.

@@ -92,12 +92,6 @@ class EmulatorCase:
         return self.system + "-" + self.core + suffix
 
     @property
-    def tier(self) -> str:
-        """Return the explicit native subset selector."""
-        suffix = "-vulkan" if self.renderer == "Vulkan" else ""
-        return self.system + suffix + "-smoke"
-
-    @property
     def core_path(self) -> str:
         """Return the exact packaged core, never a similarly named variant."""
         return "/usr/lib/libretro/" + self.core + "_libretro.so"
@@ -147,11 +141,6 @@ def emulator_case(identifier: str) -> EmulatorCase:
             return case
     msg = "Unsupported native emulator case"
     raise ValueError(msg)
-
-
-def emulator_tier(tier: str) -> EmulatorCase | None:
-    """Return the implemented case for a tier, or None for non-emulator tiers."""
-    return next((case for case in EMULATOR_CASES if case.tier == tier), None)
 
 
 class CatalogError(ValueError):
@@ -230,40 +219,21 @@ class Catalog:
         )
 
 
-def _backends(value: object) -> tuple[tuple[str, str], ...]:
-    pairs: list[tuple[str, str]] = []
-    for raw in array(value):
-        record = object_record(raw)
-        name = text(record.get("name"))
-        cores = array(record.get("cores"))
-        pairs.extend((name, text(core)) for core in cores)
-        if not cores:
-            pairs.append((name, ""))
-    if len(pairs) != len(set(pairs)):
-        msg = "Duplicate backend/core mapping"
-        raise CatalogError(msg)
-    return tuple(pairs)
-
-
-def load_catalog(
-    path: Path = DEFAULT_CATALOG,
-    *,
-    selection: ImageSelection = LEGACY_SELECTION,
-) -> Catalog:
-    """Read maintained declarations and enforce their selected release totals.
+def parse_systems(original: bytes) -> tuple[SystemRecord, ...]:
+    """Decode XML declarations without admitting them as a selected stock catalog.
 
     Args:
-        path: Original-byte stock XML catalog, not operator configuration.
-        selection: Declared release whose original stock bytes must match.
+        original: XML bytes containing system declarations.
+
+    Returns:
+        Ordered system records, with emulator/core order and command text intact.
+        These records carry no stock provenance or release admission.
 
     Raises:
-        CatalogError: If provenance, declarations or catalog totals disagree.
-        OSError: If the catalog cannot be read.
+        CatalogError: If XML is malformed, required fields are empty or IDs repeat.
     """
-    contract = StockContract(selection)
-    original = path.read_bytes()
     try:
-        document = ET.fromstring(original)  # noqa: S314 - maintained stock catalog bytes, not operator XML.
+        document = ET.fromstring(original)  # noqa: S314 - maintained catalog bytes, not operator XML.
     except ET.ParseError as error:
         msg = "Stock catalog XML is malformed"
         raise CatalogError(msg) from error
@@ -286,53 +256,36 @@ def load_catalog(
                 text(entry.findtext("command")),
             )
         )
-    catalog = Catalog(tuple(systems), contract.catalog_id, contract.revision)
     if len({system.system for system in systems}) != len(systems):
         msg = "Duplicate system ID"
         raise CatalogError(msg)
+    return tuple(systems)
+
+
+def load_catalog(
+    path: Path = DEFAULT_CATALOG,
+    *,
+    selection: ImageSelection = LEGACY_SELECTION,
+) -> Catalog:
+    """Read maintained stock declarations and enforce selected release totals.
+
+    Totals are coarse admission diagnostics, not authentication of exact bytes.
+
+    Args:
+        path: Original-byte stock XML catalog, not operator configuration.
+        selection: Declared release whose mapping totals must match.
+
+    Raises:
+        CatalogError: If declarations or selected catalog totals disagree.
+        OSError: If the catalog cannot be read.
+    """
+    contract = StockContract(selection)
+    catalog = Catalog(
+        systems=parse_systems(path.read_bytes()),
+        catalog_id=contract.catalog_id,
+        revision=contract.revision,
+    )
     if catalog.counts() != contract.catalog_counts:
         msg = "Stock catalog provenance or mapping totals disagree"
         raise CatalogError(msg)
     return catalog
-
-
-def reconcile_inventory(
-    catalog: Catalog, inventory: object, candidates: object
-) -> None:
-    """Require exact equality to both retained research inventories.
-
-    Raises:
-        CatalogError: If provenance, IDs, extensions or mappings changed.
-    """
-    records = (object_record(inventory), object_record(candidates))
-    if (
-        records[0].get("source_catalog_id") != catalog.catalog_id
-        or records[1].get("stock_catalog_id") != catalog.catalog_id
-        or any(
-            record.get("upstream_revision") != catalog.revision for record in records
-        )
-    ):
-        msg = "Research provenance mismatch"
-        raise CatalogError(msg)
-    expected = {
-        system.system: (system.extensions, system.backends)
-        for system in catalog.systems
-    }
-    for record, ext_key, backend_key in (
-        (records[0], "extensions", "emulators"),
-        (records[1], "advertised_extensions", "advertised_emulators"),
-    ):
-        found: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {}
-        for value in array(record.get("systems")):
-            entry = object_record(value)
-            identifier = text(entry.get("system"))
-            if identifier in found:
-                msg = "Duplicate research ID"
-                raise CatalogError(msg)
-            found[identifier] = (
-                tuple(text(ext) for ext in array(entry.get(ext_key))),
-                _backends(entry.get(backend_key)),
-            )
-        if found != expected:
-            msg = "Research ID/extension/backend mapping mismatch"
-            raise CatalogError(msg)

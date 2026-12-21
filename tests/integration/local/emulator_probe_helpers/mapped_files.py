@@ -1,4 +1,4 @@
-"""Hold real read-only mappings until the parent closes its private stdin."""
+"""Hold real read-only mappings until a private unmap request or stdin closure."""
 
 import mmap
 import sys
@@ -15,6 +15,10 @@ def main() -> None:
                 mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
             )
         sys.stdout.write("ready\n")
+        sys.stdout.flush()
+        request = sys.stdin.buffer.readline()
+    if request == b"unmap\n":
+        sys.stdout.write("unmapped\n")
         sys.stdout.flush()
         sys.stdin.buffer.readline()
 

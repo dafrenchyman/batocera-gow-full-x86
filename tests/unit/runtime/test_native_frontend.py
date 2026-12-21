@@ -16,15 +16,20 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from itertools import chain, repeat
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TextIO
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from batocera_gow.host import native_remote
-from batocera_gow.runtime import native_frontend, resources
+from batocera_gow.host.native_remote import NativeError
+from batocera_gow.host.native_review_judgments import validate_case_judgments
+from batocera_gow.runtime import native_frontend, resolution_contract, resources
 from batocera_gow.runtime.input_transport import OwnedProcess
+from batocera_gow.runtime.integration_cases import get_case
 from batocera_gow.runtime.native_diagnostics import DiagnosticError, process_identity
 from batocera_gow.runtime.native_frontend import (
     NativeFrontend,
@@ -34,8 +39,8 @@ from batocera_gow.runtime.native_frontend import (
     inspect_keyboard_configuration,
     native_status,
 )
-from batocera_gow.runtime.resolution_adapter import ProducerMode
-from batocera_gow.runtime.selection import profile_selection
+from batocera_gow.runtime.resolution_adapter import ProducerMode, load_producer_mode
+from batocera_gow.runtime.selection import ImageSelection, profile_selection
 from batocera_gow.runtime.session_process import launch_process
 from batocera_gow.runtime.session_timing import (
     TimingInspection,
@@ -585,6 +590,15 @@ class OwnedFrontend:
     pid: int
     parent: subprocess.Popen[bytes]
 
+    def finish_preparing(self) -> None:
+        """Have the original frontend publish the prepared fixture frame."""
+        assert self.parent.stdin is not None
+        assert self.parent.stdout is not None
+        self.parent.stdin.write(b"m")
+        self.parent.stdin.flush()
+        assert select.select([self.parent.stdout], [], [], 5)[0]
+        assert self.parent.stdout.readline() == b"menu\n"
+
     def reparent(self) -> None:
         """Exit the actual parent, then observe the frontend's changed ancestry."""
         original = process_identity(self.pid)
@@ -831,6 +845,20 @@ def test_owned_frontend_amid_inaccessible_processes_keeps_late_failure_nonpassin
         assert capture.read_bytes() == pixels.getvalue()
 
 
+def _menu_frame(*, populated: bool, background: str = "#121417") -> bytes:
+    """Draw a visible menu shell, adding low-contrast labels only when ready."""
+    with Image.new("RGB", (64, 32), background) as frame, io.BytesIO() as encoded:
+        draw = ImageDraw.Draw(frame)
+        draw.line((5, 2, 17, 2), fill="white")
+        draw.rectangle((22, 4, 61, 7), outline="blue")
+        draw.line((2, 29, 12, 29), fill="white")
+        if populated:
+            draw.text((25, 8), "Load Core", fill="#1f2124")
+            draw.text((25, 18), "Playlists", fill="#1f2124")
+        frame.save(encoded, format="PNG")
+        return encoded.getvalue()
+
+
 class FrontendLifecycle(MenuProbe):
     """Keep frontend proc checks and menu cleanup real around synthetic displays."""
 
@@ -845,8 +873,10 @@ class FrontendLifecycle(MenuProbe):
         self.lease = directory / "lease.json"
         self.app_pid = 0
         self.frontend: OwnedFrontend | None = None
-        self.pixels = io.BytesIO()
-        Image.new("RGB", (64, 32), "blue").save(self.pixels, format="PNG")
+        self.pixels = io.BytesIO(_menu_frame(populated=True))
+        self.wayland_frames: Iterator[bytes] = iter(())
+        self.wayland_attempts = 0
+        self.x11_frame: bytes | None = None
 
     def launch(
         self,
@@ -944,6 +974,8 @@ class FrontendLifecycle(MenuProbe):
         if args[0] == "/usr/bin/wlrctl":
             live = [child for child in self.children if child.poll() is None]
             if live:
+                if self.fault == "menu-focus" and self.wayland_attempts >= 2:
+                    return subprocess.CompletedProcess(args, 0, "other: Other\n", "")
                 return subprocess.CompletedProcess(
                     args, 0, "retroarch: RetroArch\n", ""
                 )
@@ -975,6 +1007,23 @@ class FrontendLifecycle(MenuProbe):
                 "",
             )
         assert args[0] == "/usr/bin/grim"
+        return self.screencopy(args)
+
+    def screencopy(self, args: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+        """Model stock grim responses around the real owned menu lifetimes."""
+        if len(self.children) == 1 and self.children[0].poll() is None:
+            self.wayland_attempts += 1
+            if self.wayland_attempts > 1:
+                self.withdraw("menu")
+            return subprocess.CompletedProcess(
+                args, 0, next(self.wayland_frames, self.pixels.getvalue()), b""
+            )
+        if (
+            self.x11_frame is not None
+            and len(self.children) == 2
+            and self.children[1].poll() is None
+        ):
+            return subprocess.CompletedProcess(args, 0, self.x11_frame, b"")
         if len(self.children) == 2 and all(
             child.poll() is not None for child in self.children
         ):
@@ -985,7 +1034,13 @@ class FrontendLifecycle(MenuProbe):
                 raise subprocess.CalledProcessError(1, args)
             if self.fault == "late-png":
                 return subprocess.CompletedProcess(args, 0, b"not a PNG", b"")
-        return subprocess.CompletedProcess(args, 0, self.pixels.getvalue(), b"")
+        staged = self.directory / "fixture-frontend.png"
+        pixels = (
+            staged.read_bytes()
+            if not self.children and staged.exists()
+            else self.pixels.getvalue()
+        )
+        return subprocess.CompletedProcess(args, 0, pixels, b"")
 
 
 def _adapt_menu_display(
@@ -1125,6 +1180,8 @@ def frontend_lifecycle(
     )
     lifecycle.ready.touch()
     monkeypatch.setenv("GOW_SESSION_MODE_FILE", str(producer))
+    monkeypatch.delenv("GOW_INTEGRATION_CASE", raising=False)
+    monkeypatch.delenv("GOW_NATIVE_KEYBOARD", raising=False)
     monkeypatch.setenv("GOW_NATIVE_LEASE", str(lifecycle.lease))
     monkeypatch.setattr(native_frontend, "FRONTEND_READY", lifecycle.ready)
     monkeypatch.setattr(native_frontend, "INPUT_STATUS", lifecycle.status)
@@ -1134,6 +1191,223 @@ def frontend_lifecycle(
         yield lifecycle
     finally:
         lifecycle.close()
+
+
+def _stage_frontend_resolution(
+    lifecycle: FrontendLifecycle, monkeypatch: pytest.MonkeyPatch
+) -> bytes:
+    """Gate fixture pixels on preparation without simulating stock mode operations."""
+    directory = lifecycle.directory
+    loading = directory / "fixture-frontend.png"
+    Image.new("RGB", (64, 32), "red").save(loading, format="PNG")
+    (directory / "fixture-prepared.png").write_bytes(lifecycle.pixels.getvalue())
+
+    def prepare(
+        *, selection: ImageSelection, directory: Path, deadline: float
+    ) -> dict[str, object]:
+        assert selection.release == "44"
+        assert directory == lifecycle.directory
+        assert time.monotonic() < deadline
+        assert lifecycle.frontend is not None
+        if lifecycle.fault != "returned-only":
+            lifecycle.frontend.finish_preparing()
+        lifecycle.withdraw("prepare")
+        if lifecycle.fault == "prepare-deadline":
+            monotonic = time.monotonic
+            elapsed = deadline - monotonic()
+            monkeypatch.setattr(time, "monotonic", lambda: monotonic() + elapsed)
+        return {"status": "passed"}
+
+    monkeypatch.setattr(resolution_contract, "collect_resolution_contract", prepare)
+    return loading.read_bytes()
+
+
+@pytest.mark.parametrize("frame", ["menu", "returned-only"])
+def test_display_observer_reviews_the_post_resolution_pre_consumer_frame(
+    frontend_lifecycle: FrontendLifecycle, monkeypatch: pytest.MonkeyPatch, frame: str
+) -> None:
+    """Review the first retained frame, never a later successful return."""
+    lifecycle = frontend_lifecycle
+    lifecycle.fault = frame
+    loading = _stage_frontend_resolution(lifecycle, monkeypatch)
+    monkeypatch.setenv("GOW_INTEGRATION_CASE", "frontend/display")
+    monkeypatch.delenv("GOW_NATIVE_KEYBOARD", raising=False)
+    directory = lifecycle.directory
+    original = process_identity(lifecycle.app_pid)
+    assert native_frontend.observe_frontend(directory, timeout=5) == 0
+    report = json.loads((directory / "frontend-probe.json").read_bytes())
+    assert report["frontend"]["pid"] == lifecycle.app_pid
+    assert report["frontend"]["start"] == original[1]
+    assert report["frontend"] == report["returned_frontend"]
+    assert [receipt["path"] for receipt in report["captures"]] == [
+        "frontend-ready.png",
+        "retroarch-wayland.png",
+        "retroarch-x11.png",
+        "frontend-returned.png",
+    ]
+    assert report["captures"][0]["visual_review"] == "pending"
+    menu = lifecycle.pixels.getvalue()
+    assert (directory / "frontend-returned.png").read_bytes() == menu
+    ready = (directory / "frontend-ready.png").read_bytes()
+    assert ready == (menu if frame == "menu" else loading)
+
+    definition = get_case("frontend/display")
+    selection = profile_selection("batocera-v44-v3")
+    captures = {
+        item.name
+        for item in definition.evidence(selection)
+        if item.name.endswith(".png")
+    }
+    menu_decision = {
+        "accepted": True,
+        "content": "frontend menu",
+        "description": "Populated menu fixture frame.",
+    }
+    judgments = dict.fromkeys(
+        ("frontend-returned.png", "retroarch-wayland.png", "retroarch-x11.png"),
+        menu_decision,
+    )
+    if frame == "menu":
+        validate_case_judgments(
+            definition=definition,
+            selection=selection,
+            judgments={**judgments, "frontend-ready.png": menu_decision},
+            captures=captures,
+        )
+    else:
+        with pytest.raises(NativeError, match="expected-content"):
+            validate_case_judgments(
+                definition=definition,
+                selection=selection,
+                judgments={
+                    **judgments,
+                    "frontend-ready.png": {
+                        "accepted": True,
+                        "content": "Loading theme",
+                        "description": "Red loading fixture frame.",
+                    },
+                },
+                captures=captures,
+            )
+        with pytest.raises(NativeError, match="Every required capture"):
+            validate_case_judgments(
+                definition=definition,
+                selection=selection,
+                judgments={"frontend-returned.png": menu_decision},
+                captures=captures,
+            )
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("none", None),
+        ("persistent-flat", "Stock Wayland menu entry pane stayed flat until deadline"),
+        ("menu-revoke", "InterruptedError"),
+        ("menu-status", "Native consumer identity/display changed during capture"),
+        ("menu-focus", "Native consumer identity/display changed during capture"),
+    ],
+)
+def test_wayland_menu_capture_refuses_flat_pane_without_waiving_visual_review(
+    frontend_lifecycle: FrontendLifecycle,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    error: str | None,
+) -> None:
+    """Observe original PNG bytes, lease and focus through the public producer."""
+    lifecycle = frontend_lifecycle
+    lifecycle.fault = fault
+    directory = lifecycle.directory
+    incomplete = _menu_frame(populated=False)
+    populated = lifecycle.pixels.getvalue()
+    lifecycle.x11_frame = incomplete
+    lifecycle.wayland_frames = iter((incomplete, populated))
+    if fault == "persistent-flat":
+        # Distinct blank frames must not be mistaken for populated entries.
+        later = _menu_frame(populated=False, background="#252728")
+        lifecycle.wayland_frames = chain((incomplete,), repeat(later))
+        offset = 0.0
+
+        def sleep(delay: float) -> None:
+            nonlocal offset
+            if lifecycle.wayland_attempts:
+                offset += 2
+            else:
+                time.sleep(delay)
+
+        monkeypatch.setattr(
+            native_frontend,
+            "time",
+            SimpleNamespace(monotonic=lambda: time.monotonic() + offset, sleep=sleep),
+        )
+
+    _stage_frontend_resolution(lifecycle, monkeypatch)
+    monkeypatch.setenv("GOW_INTEGRATION_CASE", "frontend/display")
+    assert native_frontend.observe_frontend(directory, timeout=5) == (
+        0 if error is None else 1
+    )
+    report = json.loads((directory / "frontend-probe.json").read_text())
+    assert report["errors"] == ([] if error is None else [error])
+    if error is None:
+        assert (directory / "retroarch-wayland.png").read_bytes() == populated
+        assert (directory / "retroarch-x11.png").read_bytes() == incomplete
+        assert not (directory / "frontend-failure.png").exists()
+        assert [receipt["path"] for receipt in report["captures"]] == [
+            "frontend-ready.png",
+            "retroarch-wayland.png",
+            "retroarch-x11.png",
+            "frontend-returned.png",
+        ]
+        assert report["captures"][1]["visual_review"] == "pending"
+        lifecycle.assert_menus_closed()
+    else:
+        assert report["status"] == "failed"
+        assert [receipt["path"] for receipt in report["captures"]] == [
+            "frontend-ready.png",
+        ]
+        assert report["consumers"] == []
+        assert not (directory / "retroarch-wayland.png").exists()
+        assert not (directory / "retroarch-x11.png").exists()
+        failure_capture = directory / "frontend-failure.png"
+        assert failure_capture.read_bytes() == incomplete
+        assert stat.S_IMODE(failure_capture.stat().st_mode) == 0o600
+        assert len(lifecycle.children) == 1
+        lifecycle.assert_started_menus_closed()
+        menu_log = (directory / "retroarch-wayland.log").read_text()
+        assert "[GL] Vendor: NVIDIA Corporation" in menu_log
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("prepare-exit", "Expected exactly one live owned native frontend executable"),
+        ("prepare-flag", "Native frontend/input identity changed during capture"),
+        ("prepare-status", "Native frontend/input identity changed during capture"),
+        ("prepare-revoke", "InterruptedError"),
+        ("prepare-deadline", "Native frontend capture deadline expired"),
+    ],
+)
+def test_observer_cannot_capture_ready_after_losing_the_initial_candidate(
+    frontend_lifecycle: FrontendLifecycle,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    error: str,
+) -> None:
+    """Refuse identity, lease or deadline loss before capture or input."""
+    lifecycle = frontend_lifecycle
+    lifecycle.fault = fault
+    _stage_frontend_resolution(lifecycle, monkeypatch)
+    monkeypatch.setenv("GOW_INTEGRATION_CASE", "frontend/full")
+    monkeypatch.setenv("GOW_NATIVE_KEYBOARD", "key-menu-once")
+    directory = lifecycle.directory
+    assert native_frontend.observe_frontend(directory, timeout=5) == 1
+    report = json.loads((directory / "frontend-probe.json").read_bytes())
+    assert report["frontend"]["pid"] == lifecycle.app_pid
+    assert report["errors"] == [error]
+    assert report["captures"] == []
+    assert "keyboard_source" not in report
+    assert not (directory / "frontend-ready.png").exists()
+    assert not lifecycle.children
 
 
 @pytest.mark.parametrize(
@@ -1349,6 +1623,8 @@ def test_one_keyboard_cycle_survives_later_consumer_failure(
     """
     lifecycle = frontend_lifecycle
     lifecycle.fault = failure
+    _stage_frontend_resolution(lifecycle, monkeypatch)
+    monkeypatch.setenv("GOW_INTEGRATION_CASE", "frontend/full")
     stock = lifecycle.directory / "stock-input.xml"
     stock.write_text(
         '<inputList><inputConfig type="keyboard" deviceName="Keyboard" '
@@ -1491,20 +1767,55 @@ def test_keyboard_config_symlink_refuses_without_reading_or_rewriting_target(
 def _run_owned_frontend_parent() -> int:
     """Run this maintained helper with the fixture's dropped capabilities."""
     executable = sys.argv[1]
+    gate_read, gate_write = os.pipe()
     pid = os.fork()
     if pid == 0:
+        os.close(gate_write)
+        os.dup2(gate_read, 0)
+        os.close(gate_read)
         os.execv(  # noqa: S606 - the fixture supplies its unique copied interpreter.
             executable,
             [
                 executable,
                 "-S",
                 str(Path(__file__).with_name("native_process_fixture.py")),
+                str(Path(executable).parent),
             ],
         )
-    if os.read(0, 1) != b"r":
-        os.waitpid(pid, 0)
+    os.close(gate_read)
+    with os.fdopen(gate_write, "wb", buffering=0) as gate:
+        while (request := os.read(0, 1)) == b"m":
+            gate.write(request)
+        if request != b"r":
+            os.waitpid(pid, 0)
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(_run_owned_frontend_parent())
+
+
+def test_integration_frontend_refuses_lost_producer_before_mode_operations(
+    frontend_lifecycle: FrontendLifecycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ready pinned frontend cannot pass after required producer evidence is lost."""
+
+    def load_then_remove(path: Path) -> ProducerMode:
+        producer = load_producer_mode(path)
+        path.unlink()
+        return producer
+
+    monkeypatch.setattr(native_frontend, "load_producer_mode", load_then_remove)
+    monkeypatch.setenv("GOW_INTEGRATION_CASE", "frontend/full@720p120")
+    directory = frontend_lifecycle.directory
+    assert native_frontend.observe_frontend(directory, timeout=10) == 1
+    report = json.loads((directory / "frontend-probe.json").read_bytes())
+    resolution = json.loads((directory / "resolution-contract.json").read_bytes())
+    assert report["status"] == "failed"
+    assert report["frontend"]["pid"] == frontend_lifecycle.app_pid
+    assert resolution["status"] == "failed"
+    assert resolution["original_failure"]["class"] == "FileNotFoundError"
+    assert resolution["command_observations"] == []
+    assert report["captures"] == []
+    assert not (directory / "frontend-ready.png").exists()
+    assert not frontend_lifecycle.children

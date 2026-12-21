@@ -16,31 +16,35 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import override
 
 import pytest
 
-from batocera_gow.host import native_preparation, qualify
-from batocera_gow.host.native_artifacts import Artifacts
-from batocera_gow.host.native_freshness import BuildSnapshot, DockerImages
-from batocera_gow.host.native_integration import (
-    Coordinator,
-    review_xemu_artifacts,
-    review_xenia_artifacts,
+from batocera_gow.host import native_preparation, native_remote, qualify
+from batocera_gow.host.integration_report import (
+    read_bound_case_report,
+    validate_saved_run,
 )
+from batocera_gow.host.native_artifacts import Artifacts, read_private_artifact
+from batocera_gow.host.native_freshness import BuildSnapshot, DockerImages
+from batocera_gow.host.native_integration import Coordinator
 from batocera_gow.host.native_matrix import (
-    RECEIVER_CASES,
     aggregate_regression,
+    parent_input_complete,
     validate_mrboom_evidence,
 )
 from batocera_gow.host.native_preparation import NativeSession
 from batocera_gow.host.native_remote import NativeError, record, sequence
+from batocera_gow.host.packaged_check import STARTUP_CASES
 from batocera_gow.host.qualification import Qualification, preservation_evidence
 from batocera_gow.host.qualification_checks import (
     LocalChecks,
     PackagedChecks,
     SystemProcesses,
+    retained_parent_input,
 )
 from batocera_gow.host.settings import HostSettings
+from batocera_gow.runtime import integration_cases
 from batocera_gow.runtime.media_catalog import emulator_cases
 from batocera_gow.runtime.selection import ImageSelection
 from batocera_gow.runtime.stock_contract import StockContract
@@ -49,29 +53,23 @@ from tests.integration.local.mrboom_host_fixtures import (
     legacy_mrboom_probe,
     mrboom_probe,
 )
-from tests.integration.local.test_mrboom_host import published_mrboom_files
 from tests.integration.local.test_native_integration import (
     FakeClock,
+    FixtureTransport,
     World,
     matrix_config,
 )
 from tests.integration.local.test_native_transfer import (
     Images,
     SessionWorld,
+    Target,
     completed_native_receivers,
     native_receiver_config,
 )
 from tests.integration.local.test_parent_input_gate import (
+    ParentProcessTransport,
     completed_parent_gate,
     parent_gate_checks,
-)
-from tests.integration.local.test_xemu_host_review import (
-    guest_judgments,
-    published_xemu_files,
-)
-from tests.integration.local.test_xenia_host_review import (
-    judgments,
-    published_xenia_files,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -236,22 +234,13 @@ def checkout_tree(tmp_path: Path) -> tuple[BuildSnapshot, Path, Path]:
     )
     (root / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\ntestpaths=["tests/safe"]\n'
-        'addopts=["--cov", "--cov-branch"]\nfilterwarnings=["error"]\n'
-        '[tool.coverage.run]\nbranch=true\nsource=["src/batocera_gow"]\nrelative_files=true\n'
-        "[tool.coverage.report]\nexclude_lines=[]\n"
-        "[tool.batocera-gow.coverage]\nminimum=80\n",
+        'filterwarnings=["error"]\n',
         encoding="utf-8",
     )
     (root / "tests/safe").mkdir()
     shutil.copyfile(
         EXECUTABLE_FIXTURES / "application_checks.py",
         root / "tests/safe/test_application.py",
-    )
-    (root / "scripts").mkdir()
-    shutil.copyfile(ROOT / "conftest.py", root / "conftest.py")
-    shutil.copyfile(
-        ROOT / "scripts/check_python_coverage.py",
-        root / "scripts/check_python_coverage.py",
     )
     stage = root / "output/runtime"
     stage.mkdir(parents=True)
@@ -481,47 +470,64 @@ def test_command_rejects_conflicting_image_before_packaged_or_native(
     assert str(tmp_path) not in reports[0].read_text(encoding="utf-8")
 
 
-def test_independent_numeric_gate_fails_after_successful_real_pytest(
+@pytest.mark.parametrize("optional_report", ["absent", "failed"])
+def test_local_success_does_not_require_optional_measurement(
     checkout: tuple[BuildSnapshot, Path, Path],
     tmp_path: Path,
+    optional_report: str,
 ) -> None:
-    """Successful tests cannot waive uncovered application lines."""
+    """Unexecuted lines and unavailable parent reporting cannot fail behavior."""
     snapshot, _, _ = checkout
     shutil.copyfile(
         EXECUTABLE_FIXTURES / "application_uncovered.py",
         snapshot.root / "src/batocera_gow/application.py",
     )
+    if optional_report == "failed":
+        (snapshot.root / "coverage.json").write_bytes(b"not a valid report")
+        (snapshot.root / "coverage-run.json").write_bytes(b"not a valid receipt")
     artifacts = Artifacts(tmp_path / "results", uuid.uuid4().hex)
     try:
         environment = {
             **os.environ,
             "COV_CORE_DATAFILE": str(snapshot.root / ".coverage"),
+            "PYTEST_ADDOPTS": "--cov --cov-report=json:/missing/report.json",
             "COVERAGE_RCFILE": "/missing-parent-coverage-config",
         }
         result = LocalChecks(snapshot.root, SystemProcesses(), environment).run(
             artifacts
         )
-        assert result["status"] == "failed"
+        assert result["status"] == "passed"
         assert record(result["pytest"]) == {"status": "passed", "exit_code": 0}
-        assert record(result["line_gate"]) == {"status": "failed", "exit_code": 1}
-        assert (artifacts.path / "measurement/coverage-run.json").is_file()
-        assert not (snapshot.root / "coverage.json").exists()
+        assert not (artifacts.path / "measurement").exists()
+        if optional_report == "failed":
+            assert (
+                snapshot.root / "coverage.json"
+            ).read_bytes() == b"not a valid report"
+            assert (
+                snapshot.root / "coverage-run.json"
+            ).read_bytes() == b"not a valid receipt"
+        else:
+            assert not (snapshot.root / "coverage.json").exists()
         assert not (snapshot.root / ".coverage").exists()
     finally:
         artifacts.close()
 
 
 class ContainerBoundary:
-    """Model Docker state independently; execute local measurement children for real."""
+    """Model Docker state independently; execute local behavioral children for real."""
 
     def __init__(self, *, failure: str = "none", drift: Path | None = None) -> None:
         """Choose an external fault, never manufacture application/native outcomes."""
         self.system: SystemProcesses = SystemProcesses()
         self.failure: str = failure
         self.drift: Path | None = drift
+        self.images = Images()
+        self.created = 0
         self.container: dict[str, object] | None = None
         self.started: int = 0
         self.removed: int = 0
+        self.case_identifier = ""
+        self.packaged_phase_calls = 0
 
     def run(
         self,
@@ -539,7 +545,9 @@ class ContainerBoundary:
             )
         arguments = list(command[1:])
         code, output = 0, ""
-        if arguments[0] == "create":
+        if arguments[:2] == ["image", "inspect"]:
+            output = json.dumps([self.images.inspect(arguments[2])])
+        elif arguments[0] == "create":
             self._create(arguments, command, timeout)
         elif arguments[:2] == ["container", "inspect"]:
             code, output = (
@@ -547,20 +555,17 @@ class ContainerBoundary:
             )
         elif arguments[0] == "start":
             assert arguments[-1] == "d" * 64
-            assert data is not None
+            assert data is None
             self.started += 1
             if self.drift is not None:
                 self.drift.write_text("changed during packaged phase", encoding="utf-8")
             # This is a Docker process response, not evidence of stock compatibility.
             code = 17 if self.failure == "check" else 0
             output = json.dumps({"status": "failed" if code else "passed"})
+        elif arguments[0] == "cp":
+            code = 19  # Missing installed artifacts are a real consumer failure.
         elif arguments[0] == "rm":
-            assert arguments[-1] == "d" * 64
-            self.removed += 1
-            if self.failure == "cleanup":
-                code = 1
-            else:
-                self.container = None
+            code = self._remove(arguments)
         elif arguments[:2] == ["container", "ls"]:
             output = "d" * 64 if self.container else ""
         else:
@@ -569,21 +574,55 @@ class ContainerBoundary:
             command, code, output, "private stderr must not persist"
         )
 
+    def _remove(self, arguments: list[str]) -> int:
+        """Keep owned Docker state when removal fails."""
+        assert arguments[-1] == "d" * 64
+        self.removed += 1
+        if self.failure == "cleanup":
+            return 1
+        self.container = None
+        return 0
+
     def _create(
         self, arguments: list[str], command: Sequence[str], timeout: float
     ) -> None:
         """Allocate independent state before a possible lost creation response."""
+        self.created += 1
         assert arguments[arguments.index("--network") + 1] == "none"
         assert arguments[arguments.index("--pull") + 1] == "never"
-        assert arguments[-2] == "sha256:" + "a" * 64
+        assert "sha256:" + "a" * 64 in arguments
+        assert arguments[arguments.index("--entrypoint") + 1] == "/usr/bin/python3"
+        assert "/opt/gow-full-x86/integration.py" in arguments
+        assert any(
+            arguments[index : index + 2] == ["--cap-add", "KILL"]
+            for index in range(len(arguments) - 1)
+        )
+        self.case_identifier = arguments[arguments.index("run") + 1]
         assert "--mount" not in arguments
         assert "--volume" not in arguments
         owner = arguments[arguments.index("--label") + 1].split("=", 1)[1]
         self.container = {
             "Id": "d" * 64,
-            "Image": arguments[-2],
-            "Config": {"Labels": {"io.gow.qualify.owner": owner}},
-            "HostConfig": {"NetworkMode": "none"},
+            "Image": "sha256:" + "a" * 64,
+            "Config": {"Labels": {"io.gow.qualify.owner": owner}, "User": "0:0"},
+            "HostConfig": {
+                "NetworkMode": "none",
+                "CapDrop": ["ALL"],
+                "CapAdd": [
+                    "CHOWN",
+                    "DAC_OVERRIDE",
+                    "FOWNER",
+                    "SETUID",
+                    "SETGID",
+                    "KILL",
+                ],
+                "SecurityOpt": ["no-new-privileges"],
+                "IpcMode": "private",
+                "Memory": 4294967296,
+                "MemorySwap": 4294967296,
+                "NanoCpus": 2000000000,
+                "PidsLimit": 512,
+            },
         }
         if self.failure == "foreign":
             self.container["Config"] = {"Labels": {"io.gow.qualify.owner": "foreign"}}
@@ -608,21 +647,90 @@ def test_packaged_consumer_pins_owned_image_and_unwinds_partial_creation(
         result = PackagedChecks(
             "sha256:" + "a" * 64, ["fixture-docker"], boundary, {}
         ).run(artifacts)
-        assert result["status"] == ("passed" if failure == "none" else "failed")
+        assert result["status"] == "failed"
         assert result["cleanup_complete"] is (
             failure not in ("cleanup", "foreign", "late-create")
         )
-        assert boundary.removed == (0 if failure in ("foreign", "late-create") else 1)
-        assert boundary.started == (
-            0 if failure in ("foreign", "lost-create", "late-create") else 1
+        attempts = (
+            1
+            if failure in ("cleanup", "foreign", "late-create")
+            else len(STARTUP_CASES)
         )
-        assert result["owner"]
-        assert result["container_name"]
+        assert boundary.removed == (
+            0 if failure in ("foreign", "late-create") else attempts
+        )
+        assert boundary.started == (
+            0 if failure in ("foreign", "lost-create", "late-create") else attempts
+        )
+        cases = sequence(result["cases"])
+        assert all(
+            record(case)["owner"] and record(case)["container_name"] for case in cases
+        )
         assert "private stderr" not in (
             artifacts.path / "packaged-check.json"
         ).read_text(encoding="utf-8")
     finally:
         artifacts.close()
+
+
+def test_qualification_checks_refuse_before_creating_any_container(
+    tmp_path: Path,
+) -> None:
+    """A stale native recipe blocks even the earlier local packaged checks."""
+    boundary = ContainerBoundary()
+    label = boundary.images.integration_label
+    assert label is not None
+    revisions = json.loads(label)
+    revisions["cases"]["frontend/full"] = 1
+    boundary.images.integration_label = json.dumps(revisions)
+    with Artifacts(tmp_path / "results", uuid.uuid4().hex) as artifacts:
+        result = PackagedChecks(
+            image="sha256:" + "a" * 64,
+            docker=["fixture-docker"],
+            processes=boundary,
+            environment={},
+            selectors=("all",),
+        ).run(artifacts)
+        failure = json.loads(
+            (artifacts.path / "packaged-preparation-private.json").read_bytes()
+        )
+    assert result["status"] == "failed"
+    assert result["cases"] == []
+    assert result["cleanup_complete"] is True
+    assert "frontend/full" in failure["message"]
+    assert boundary.created == 0
+    assert boundary.container is None
+
+
+def use_packaged_component_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the packaged phase only in orchestration/review tests.
+
+    These tests exercise phase barriers, native reduction and review resumption,
+    not Docker or installed system acceptance. Consumer tests above retain the
+    real PackagedChecks.run and reject missing installed artifacts.
+    """
+
+    def run(checks: PackagedChecks, artifacts: Artifacts) -> dict[str, object]:
+        boundary = checks.processes
+        if not isinstance(boundary, ContainerBoundary):
+            message = "Orchestration fixture needs its declared component boundary"
+            raise TypeError(message)
+        boundary.packaged_phase_calls += 1
+        if boundary.drift is not None:
+            boundary.drift.write_text("changed during packaged phase", encoding="utf-8")
+        result: dict[str, object] = {
+            "status": "failed" if boundary.failure == "check" else "passed",
+            "image": checks.image,
+            "cleanup_complete": True,
+            "fixture_only": "packaged-component-result-not-installed-acceptance",
+            "evidence": "packaged-check.json",
+        }
+        artifacts.put(
+            "packaged-check.json", json.dumps(result, sort_keys=True).encode() + b"\n"
+        )
+        return result
+
+    monkeypatch.setattr(PackagedChecks, "run", run)
 
 
 class InterruptedWorld(SessionWorld):
@@ -650,19 +758,78 @@ def assert_phase_progress(
 ) -> None:
     """Require the intended fault's phase, not an earlier accidental failure."""
     local = record(phases["local"])
-    expected = {"local": ("failed", 1, "not-run", 0)}.get(
-        failure, ("passed", 0, "passed", 1)
-    )
+    expected = {"local": ("failed", 1, 0)}.get(failure, ("passed", 0, 1))
     assert local["status"] == expected[0]
     assert record(local["pytest"])["exit_code"] == expected[1]
-    assert record(local["line_gate"])["status"] == expected[2]
-    assert boundary.started == expected[3]
+    assert boundary.packaged_phase_calls == expected[2]
     if failure in ("interrupted", "native-cleanup", "none", "worktree-edit"):
         assert record(phases["packaged"])["status"] == "passed"
         assert world.allocations
     if failure == "interrupted":
         assert isinstance(world, InterruptedWorld)
         assert world.interrupted is True
+
+
+def finite_case_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+    *identifiers: str,
+) -> None:
+    """Bound workflow tests to unchanged maintained recipes, never passing rows."""
+    definitions = tuple(
+        next(case for case in MAINTAINED_CASES if case.id == name)
+        for name in identifiers
+    )
+    monkeypatch.setattr(integration_cases, "CASES", definitions)
+
+
+def selected44_checkout(
+    checkout: tuple[BuildSnapshot, Path, Path],
+) -> tuple[BuildSnapshot, Path, Path]:
+    """Keep local and remote fixture image labels consistent with selected44."""
+    snapshot, manifest, stock = checkout
+    build = json.loads(manifest.read_bytes())
+    build.update(
+        **REVIEW_SELECTION.record(),
+        local_image=(
+            "batocera-gow-full-experiment:"
+            + REVIEW_SELECTION.immutable_tag(snapshot.build_id)
+        ),
+    )
+    manifest.write_bytes(json.dumps(build).encode())
+    return (
+        BuildSnapshot.verify(
+            snapshot.root, manifest, snapshot.runtime, ReviewImages(snapshot.build_id)
+        ),
+        manifest,
+        stock,
+    )
+
+
+def _assert_partial_native_inventory(
+    native_result: dict[str, object],
+    artifacts: Artifacts,
+) -> None:
+    """Keep unavailable backend cases explicit and distinct from acceptance."""
+    assert native_result["full_regression_gate"] is False
+    retained_path = artifacts.path / str(native_result["evidence"])
+    retained = json.loads(retained_path.read_bytes())
+    blocked = {
+        row["case_id"] for row in retained["cases"] if row["status"] == "blocked"
+    }
+    assert blocked == {
+        "nes/fceumm",
+        "snes/snes9x",
+        "megadrive/genesisplusgx",
+        "atari2600/stella",
+        "duckstation/opengl",
+        "duckstation/vulkan",
+        "xemu/stock",
+    }
+    assert all(
+        row["behavior"] == "blocked"
+        for row in retained["cases"]
+        if row["case_id"] in blocked
+    )
 
 
 @pytest.mark.parametrize(
@@ -676,7 +843,9 @@ def test_qualification_runs_real_local_gate_and_maintained_native_service(
     failure: str,
 ) -> None:
     """Phase barriers and native no-media/cleanup survive one complete consumer flow."""
+    use_packaged_component_result(monkeypatch)
     snapshot, manifest, stock = checkout
+    finite_case_inventory(monkeypatch, *matrix_config().selectors)
     if failure == "local":
         shutil.copyfile(
             EXECUTABLE_FIXTURES / "application_failure.py",
@@ -699,8 +868,8 @@ def test_qualification_runs_real_local_gate_and_maintained_native_service(
         try:
             with NativeSession(
                 snapshot,
-                matrix_config(),
-                world,
+                replace(matrix_config(), build_id=snapshot.build_id),
+                FixtureTransport(world),
                 Images(snapshot.build_id),
                 owned,
             ) as session:
@@ -734,12 +903,7 @@ def test_qualification_runs_real_local_gate_and_maintained_native_service(
             assert result["cleanup_complete"] is False
         if failure == "none":
             assert len(world.allocations) == len(world.removals) == 10
-            native_result = record(phases["native"])
-            assert native_result["full_regression_gate"] is False
-            assert record(native_result["backend_counts"])["skipped-no-media"] == 6
-            assert (
-                native_result["emulator_exit_coverage"] == "No emulator exit coverage"
-            )
+            _assert_partial_native_inventory(record(phases["native"]), artifacts)
         saved = (artifacts.path / "qualification-report.json").read_text(
             encoding="utf-8"
         )
@@ -759,7 +923,9 @@ def test_qualification_reduces_legacy_rows_instead_of_carried_green_flags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rewritten aggregate cannot qualify absent eight-phase or emulator proof."""
+    use_packaged_component_result(monkeypatch)
     snapshot, manifest, stock = checkout
+    finite_case_inventory(monkeypatch, *matrix_config().selectors)
     world = SessionWorld()
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     artifacts = Artifacts(tmp_path / "results", uuid.uuid4().hex)
@@ -770,7 +936,11 @@ def test_qualification_reduces_legacy_rows_instead_of_carried_green_flags(
         owned = Artifacts(artifacts.path / "native", uuid.uuid4().hex)
         try:
             with NativeSession(
-                snapshot, matrix_config(), world, Images(snapshot.build_id), owned
+                snapshot,
+                replace(matrix_config(), build_id=snapshot.build_id),
+                FixtureTransport(world),
+                Images(snapshot.build_id),
+                owned,
             ) as session:
                 yield session
             path = owned.path / "session-report.json"
@@ -801,7 +971,8 @@ def test_qualification_reduces_legacy_rows_instead_of_carried_green_flags(
         assert result["full_qualification"] is False
         assert result["status"] == "failed"
         assert (
-            record(record(result["phases"])["native"])["full_regression_gate"] is False
+            record(record(result["phases"])["native"]).get("full_regression_gate")
+            is not True
         )
     finally:
         artifacts.close()
@@ -825,9 +996,19 @@ def test_qualification_automatically_stops_on_actual_parent_input_failure(
     fault: str,
 ) -> None:
     """No frontend or emulator starts after real bad parent-regression input."""
-    snapshot, manifest, stock = checkout
+    use_packaged_component_result(monkeypatch)
+    snapshot, manifest, stock = selected44_checkout(checkout)
+    base_configuration = native_receiver_config()
+    finite_case_inventory(monkeypatch, "parent-input/" + REVIEW_PARENT, "frontend/full")
     boundary = ContainerBoundary()
-    world = SessionWorld(native=True)
+    world = SessionWorld(native=True, build_id=snapshot.build_id)
+    world.reservation_target = ReviewTarget(present=True)
+    configuration = replace(
+        base_configuration,
+        build_id=snapshot.build_id,
+        project_root=snapshot.root,
+        selectors=("all",),
+    )
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     artifacts = Artifacts(tmp_path / "results", uuid.uuid4().hex)
     check = parent_gate_checks(
@@ -835,7 +1016,13 @@ def test_qualification_automatically_stops_on_actual_parent_input_failure(
         image=snapshot.image,
         build_id=snapshot.build_id,
         fault=fault,
+        required_cases=(REVIEW_PARENT,),
+        manifest=integration_cases.manifest_record(REVIEW_SELECTION),
     )
+    check.remote = ParentProcessTransport(
+        tmp_path, fault, manifest=integration_cases.manifest_record(REVIEW_SELECTION)
+    )
+    check.native = configuration
 
     @contextmanager
     def native() -> Iterator[NativeSession]:
@@ -843,9 +1030,9 @@ def test_qualification_automatically_stops_on_actual_parent_input_failure(
         try:
             session = NativeSession(
                 snapshot=snapshot,
-                config=native_receiver_config(),
-                transport=world,
-                images=Images(snapshot.build_id),
+                config=configuration,
+                transport=FixtureTransport(world),
+                images=ReviewImages(snapshot.build_id),
                 artifacts=owned,
             )
             session.parent_input = check
@@ -868,11 +1055,24 @@ def test_qualification_automatically_stops_on_actual_parent_input_failure(
         native_phase = record(record(result["phases"])["native"])
         session_path = artifacts.path / str(native_phase["evidence"])
         retained = record(json.loads(session_path.read_bytes()))
-        parent = record(record(retained["reports"])["parent-input"])
+        parent_id = "parent-input/" + REVIEW_PARENT
+        path, parent_case = read_bound_case_report(
+            root=session_path.parent,
+            binding=record(record(retained["report_evidence"])[parent_id]),
+            case_id=parent_id,
+        )
+        parent = record(
+            json.loads((path.parent / "parent-input-report.json").read_bytes())
+        )
+        assert record(sequence(parent_case["cases"])[0])["status"] == "failed"
         assert parent["status"] == "failed"
         assert parent["exit_code"] == (1 if fault == "fail" else 0)
-        assert retained["selected_cases"] == ["parent-input"]
-        assert retained["parent_input_gate"] is False
+        assert [
+            record(row)["case_id"]
+            for row in sequence(retained["cases"])
+            if record(row)["status"] != "not-run"
+        ] == [parent_id]
+        assert retained["full_regression_gate"] is False
         assert world.allocations == []
         assert retained["cleanup_complete"] is True
     finally:
@@ -885,9 +1085,31 @@ def test_native44_qualification_retains_combined_receivers_before_backend_refusa
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Complete receiver proof cannot qualify unavailable required backend inputs."""
-    snapshot, manifest, stock = checkout
+    use_packaged_component_result(monkeypatch)
+    snapshot, manifest, stock = selected44_checkout(checkout)
+    finite_case_inventory(
+        monkeypatch, "frontend/full", "transport/lifecycle", "nes/fceumm"
+    )
     boundary = ContainerBoundary()
-    world = SessionWorld(native=True)
+
+    class BackendPreflightRefusal(SessionWorld):
+        """Refuse the later backend preflight after two genuine case cleanups."""
+
+        @override
+        def request(
+            self, value: dict[str, object], timeout: float
+        ) -> dict[str, object]:
+            if value["action"] == "preflight" and self.removals == [
+                "frontend",
+                "receivers",
+            ]:
+                self.requests.append(value)
+                message = "Selected backend media mount is unavailable"
+                raise NativeError(message)
+            return super().request(value, timeout)
+
+    world = BackendPreflightRefusal(native=True, build_id=snapshot.build_id)
+    world.reservation_target = ReviewTarget(present=True)
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     artifacts = Artifacts(tmp_path / "results", uuid.uuid4().hex)
 
@@ -897,15 +1119,15 @@ def test_native44_qualification_retains_combined_receivers_before_backend_refusa
         try:
             session = NativeSession(
                 snapshot=snapshot,
-                config=native_receiver_config(),
-                transport=world,
-                images=Images(snapshot.build_id),
+                config=replace(
+                    native_receiver_config(),
+                    build_id=snapshot.build_id,
+                    project_root=snapshot.root,
+                    selectors=("all",),
+                ),
+                transport=FixtureTransport(world),
+                images=ReviewImages(snapshot.build_id),
                 artifacts=owned,
-            )
-            session.parent_input = parent_gate_checks(
-                tmp_path / "parent-suite",
-                image=snapshot.image,
-                build_id=snapshot.build_id,
             )
             with session:
                 yield session
@@ -927,9 +1149,16 @@ def test_native44_qualification_retains_combined_receivers_before_backend_refusa
         native_result = record(phases["native"])
         session_path = artifacts.path / str(native_result["evidence"])
         assert native_result["cleanup_complete"] is True
+        assert native_result["failure"] == "invalid-native-aggregate"
+        with pytest.raises(NativeError, match="incomplete or contradictory"):
+            validate_saved_run(session_path)
         retained_session = record(json.loads(session_path.read_bytes()))
-        reports = record(retained_session["reports"])
-        receiver_report = record(reports["receivers"])
+        bindings = record(retained_session["report_evidence"])
+        _, receiver_report = read_bound_case_report(
+            root=session_path.parent,
+            binding=record(bindings["transport/lifecycle"]),
+            case_id="transport/lifecycle",
+        )
         receiver = record(sequence(receiver_report["cases"])[0])
         assert receiver["status"] == "passed"
         assert [
@@ -947,6 +1176,7 @@ def test_native44_qualification_retains_combined_receivers_before_backend_refusa
             ("stock_command_once_per_stock_release", "passed"),
         ]
         assert world.allocations == world.removals == ["frontend", "receivers"]
+        assert_backend_preflight_refusal(session_path, bindings)
         assert result["cleanup_complete"] is True
         assert native_result["full_regression_gate"] is False
         assert result["full_qualification"] is False
@@ -955,464 +1185,378 @@ def test_native44_qualification_retains_combined_receivers_before_backend_refusa
         artifacts.close()
 
 
+def assert_backend_preflight_refusal(
+    session_path: Path, bindings: dict[str, object]
+) -> None:
+    """Keep the original refusal distinct from earlier passed cases and cleanup."""
+    _, failed = read_bound_case_report(
+        root=session_path.parent,
+        binding=record(bindings["nes/fceumm"]),
+        case_id="nes/fceumm",
+    )
+    failed_case = record(sequence(failed["cases"])[0])
+    assert failed_case["status"] == "failed"
+    refusal = record(failed_case["original_failure"])
+    assert refusal["operation"] == "preflight"
+    assert refusal["message"] == "Selected backend media mount is unavailable"
+
+
+REVIEW_SELECTION = ImageSelection("44", "v3", "stock-labwc")
+REVIEW_PARENT = "test_parent_and_stock_gamepad_menu_exit_without_reflection[wayland]"
+MAINTAINED_CASES = integration_cases.CASES
+REVIEW_CASE_IDS = ("transport/lifecycle",)
+
+
+class ReviewImages(Images):
+    """Declare the selected44 fixture image independently of requested settings."""
+
+    @override
+    def inspect(self, image: str) -> dict[str, object]:
+        observed = super().inspect(image)
+        labels = record(record(observed["Config"])["Labels"])
+        labels.update(
+            {
+                "org.opencontainers.image.version": "44",
+                "io.gow.full-x86.cpu-variant": "v3",
+                "io.gow.full-x86.display-backend": "stock-labwc",
+            }
+        )
+        observed["Config"] = {**record(observed["Config"]), "Labels": labels}
+        return observed
+
+
+class ReviewTarget(Target):
+    """Keep selected44 image inspection separate from disposable session effects."""
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        if value["action"] == "image_status":
+            self.actions.append("image_status")
+            return {
+                "present": True,
+                "image": "sha256:" + "a" * 64,
+                "identity": native_remote.image_identity(
+                    ReviewImages().inspect("sha256:" + "a" * 64)
+                ),
+            }
+        return super().request(value, timeout)
+
+
+class ReviewWorld(SessionWorld):
+    """Use the maintained family producers in a finite selected44 workflow."""
+
+    def __init__(self, inventory: dict[str, object], build_id: str) -> None:
+        """Bind the selected build's inventory to the maintained case producers."""
+        super().__init__(native=True, build_id=build_id)
+        self.inventory = inventory
+        self.reservation_target = ReviewTarget(present=True)
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        if value["action"] == "integrity":
+            if self.current is None:
+                message = "Integrity requires the already allocated case producer"
+                raise AssertionError(message)
+            result = self.current.request(value, timeout)
+            result["inventory"] = self.inventory
+            return result
+        return super().request(value, timeout)
+
+
+def qualification_session_path(original: Path) -> Path:
+    """Follow the original qualification's current private native binding."""
+    document = json.loads(original.read_bytes())
+    return original.parent / str(document["phases"]["native"]["evidence"])
+
+
+def retained_case_path(original: Path, identifier: str) -> Path:
+    """Follow one whole current case origin without assuming a flat artifact tree."""
+    path = qualification_session_path(original)
+    session = json.loads(path.read_bytes())
+    return path.parent / str(session["report_evidence"][identifier]["path"])
+
+
 def review_resume_tree(
     checkout: tuple[BuildSnapshot, Path, Path],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[BuildSnapshot, Path, Path, Path, dict[str, object]]:
-    """Retain completed phases and directly comparable review publications."""
-    snapshot, manifest, stock = checkout
-    raw_path, review_stock, reviewed_path, _ = published_mrboom_files(
-        tmp_path,
-        image=snapshot.image,
-    )
-    raw = record(json.loads(raw_path.read_bytes()))
-    selection = ImageSelection("44", "v3", "stock-labwc")
-    receiver_report, receiver_path = completed_native_receivers(
-        tmp_path / "receivers",
-        replace(
-            native_receiver_config(),
-            image=snapshot.image,
-            source="e" * 40,
-            build_id=snapshot.build_id,
-        ),
-    )
-    reports: dict[str, object] = {
-        name: {
-            "status": "passed",
-            "evidence_complete": True,
-            "cleanup_complete": True,
-            "cases": [
-                {
-                    "name": name,
-                    "status": "passed",
-                    **(
-                        {"visual_acceptance": "accepted"}
-                        if name in ("xbox360-xenia-canary", "xbox-xemu")
-                        else {}
-                    ),
-                }
-            ],
-        }
-        for name in (
-            "frontend",
-            *(case.identifier for case in emulator_cases(selection)),
-        )
-    }
-    reports["mrboom-mrboom"] = raw
-    reports["receivers"] = receiver_report
-    parent_report, parent_path = completed_parent_gate(
-        tmp_path / "parent-suite",
+    """Model resumption outcomes, never current native acceptance.
+
+    Real qualification barriers, retention and promotion execute. Schema0
+    component outcomes cannot pass the strict current native reader.
+    """
+    use_packaged_component_result(monkeypatch)
+    snapshot, manifest, stock = selected44_checkout(checkout)
+    base = native_receiver_config()
+    finite_case_inventory(monkeypatch, *REVIEW_CASE_IDS)
+    configuration = replace(
+        base,
         image=snapshot.image,
         build_id=snapshot.build_id,
+        project_root=snapshot.root,
+        selectors=("all",),
     )
-    reports["parent-input"] = parent_report
-    rows: list[dict[str, object]] = [
-        {
-            "name": name,
-            "status": "passed",
-            "visual_acceptance": (
-                "unreviewed"
-                if name == "mrboom-mrboom"
-                else "accepted"
-                if name in ("xbox360-xenia-canary", "xbox-xemu")
-                else "not-required"
-            ),
-        }
-        for name in (
-            "frontend",
-            "receivers",
-            *(case.identifier for case in emulator_cases(selection)),
-        )
-    ]
-    rows[1] = record(sequence(receiver_report["cases"])[0])
-    receivers = [record(row) for row in sequence(receiver_report["receiver_checks"])]
-    session = {
-        "schema": 2,
-        **aggregate_regression(
-            cases=rows,
-            receivers=receivers,
-            evidence_complete=True,
-            cleanup_complete=True,
-            selection=selection,
-            parent_input=parent_report,
-            image=snapshot.image,
-            build_id=snapshot.build_id,
-        ),
+    world = ReviewWorld(configuration.inventory, snapshot.build_id)
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
+    artifacts = Artifacts(tmp_path / "workflow", uuid.uuid4().hex)
+    component = {
+        "schema": 0,
+        "fixture_only": True,
+        "status": "visual review pending",
         "image": snapshot.image,
         "build_id": snapshot.build_id,
-        **selection.record(),
-        "source": "e" * 40,
-        "stock_sha256": "c" * 64,
-        "frontend_scope": "full",
-        "selection_status": "passed",
-        "full_frontend_receiver_gate": True,
-        "session_error": None,
-        "reports": reports,
-        "cases": rows,
-        "receiver_checks": receivers,
-        "report_evidence": {
-            "parent-input": {"path": str(parent_path.relative_to(tmp_path))},
-            "mrboom-mrboom": {
-                "path": "native/report.json",
-            },
-            "receivers": {
-                "path": str(receiver_path.relative_to(tmp_path)),
-            },
-        },
-    }
-    session_path = tmp_path / "session-report.json"
-    session_path.write_bytes(json.dumps(session).encode())
-    session_path.chmod(0o600)
-    preservation = preservation_evidence(snapshot, manifest, stock)
-    measurement = tmp_path / "measurement"
-    measurement.mkdir(mode=0o700)
-    evidence: dict[str, object] = {}
-    for name in ("coverage.json", "coverage-run.json", ".coverage"):
-        path = measurement / name
-        value = {"name": name, "passed": True}
-        path.write_bytes(json.dumps(value).encode())
-        path.chmod(0o600)
-        if name != ".coverage":
-            evidence[name] = value
-    packaged = {
-        "status": "passed",
+        **REVIEW_SELECTION.record(),
         "cleanup_complete": True,
-        "image": snapshot.image,
-        "evidence": "packaged-check.json",
+        "evidence_complete": True,
+        "acceptance_complete": False,
+        "full_regression_gate": False,
     }
-    packaged_path = tmp_path / "packaged-check.json"
-    packaged_path.write_bytes(json.dumps(packaged).encode())
-    packaged_path.chmod(0o600)
-    report_path = tmp_path / "qualification-report.json"
-    report_path.write_bytes(
+    artifacts.put("native-component.json", json.dumps(component).encode())
+    artifacts.put(
+        "review-component.json",
         json.dumps(
             {
-                "schema": 2,
-                "status": "failed",
-                "full_qualification": False,
-                "image": snapshot.image,
-                "build_id": snapshot.build_id,
-                "cleanup_complete": True,
-                "phases": {
-                    "preservation": preservation,
-                    "local": {
-                        "status": "passed",
-                        "cleanup_complete": True,
-                        "evidence_directory": "measurement",
-                        "evidence": evidence,
-                    },
-                    "packaged": packaged,
-                    "native": {
-                        "status": "failed",
-                        "full_regression_gate": False,
-                        "evidence_complete": True,
-                        "cleanup_complete": True,
-                        "evidence": "session-report.json",
-                    },
-                },
+                "schema": 0,
+                "fixture_only": True,
+                "original": "native-component.json",
+                "outcome": "accepted-component",
+                "not_native_evidence": True,
             }
-        ).encode()
+        ).encode(),
     )
-    report_path.chmod(0o600)
-    return snapshot, report_path, reviewed_path, review_stock, preservation
+    reviewed = artifacts.path / "review-component.json"
+
+    def run_component(_self: NativeSession, *selectors: str) -> dict[str, object]:
+        assert selectors == ("all",)
+        return dict(component)
+
+    def native_component(_self: Qualification) -> dict[str, object]:
+        return {**component, "evidence": "native-component.json"}
+
+    def resume_component(  # noqa: PLR0913 - preserve NativeSession.resume_review's seven independent keyword bindings.
+        *,
+        snapshot: BuildSnapshot,
+        session_path: Path,
+        reviewed_paths: Sequence[Path],
+        stock_manifest: Path,
+        build_id: str,
+        selection: ImageSelection,
+        artifacts: Artifacts,
+    ) -> dict[str, object]:
+        assert snapshot.image == component["image"]
+        assert build_id == component["build_id"]
+        assert selection == REVIEW_SELECTION
+        assert stock_manifest.is_file()
+        assert tuple(reviewed_paths) == (reviewed,)
+        result: dict[str, object] = {
+            **component,
+            "status": "passed",
+            "acceptance_complete": True,
+            "full_regression_gate": True,
+            "original_session_path": str(session_path.resolve()),
+            "review_resumption": "component-only-not-native-proof",
+        }
+        artifacts.put(
+            "original-session-report.json", read_private_artifact(session_path)
+        )
+        artifacts.put("session-report.json", json.dumps(result).encode())
+        return result
+
+    monkeypatch.setattr(NativeSession, "run", run_component)
+    monkeypatch.setattr(Qualification, "_native_evidence", native_component)
+    monkeypatch.setattr(NativeSession, "resume_review", staticmethod(resume_component))
+
+    @contextmanager
+    def native() -> Iterator[NativeSession]:
+        with (
+            Artifacts(artifacts.path / "native", uuid.uuid4().hex) as owned,
+            NativeSession(
+                snapshot,
+                configuration,
+                FixtureTransport(world),
+                ReviewImages(snapshot.build_id),
+                owned,
+            ) as session,
+        ):
+            yield session
+
+    try:
+        boundary = ContainerBoundary()
+        result = Qualification(
+            snapshot,
+            lambda: preservation_evidence(snapshot, manifest, stock),
+            LocalChecks(snapshot.root, boundary, os.environ),
+            PackagedChecks(snapshot.image, ["fixture-docker"], boundary, {}),
+            native,
+            artifacts=artifacts,
+        ).run()
+        assert result["status"] == "visual review pending"
+        assert result["full_qualification"] is False
+        return (
+            snapshot,
+            artifacts.path / "qualification-report.json",
+            reviewed,
+            stock,
+            preservation_evidence(snapshot, manifest, stock),
+        )
+    finally:
+        artifacts.close()
 
 
 @pytest.fixture
 def review_resume_inputs(
-    checkout: tuple[BuildSnapshot, Path, Path], tmp_path: Path
+    checkout: tuple[BuildSnapshot, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[BuildSnapshot, Path, Path, Path, dict[str, object]]:
     """Provide retained review files through their actual construction owner."""
-    return review_resume_tree(checkout, tmp_path)
+    return review_resume_tree(checkout, tmp_path, monkeypatch)
 
 
 def test_review_resumes_qualification_without_replaying_any_phase(
     review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only pending visual acceptance changes, with raw outcomes and bytes immutable."""
-    snapshot, original, reviewed, stock, preservation = review_resume_inputs
+    """Promote component outcomes without replay or native-proof forgery."""
+    snapshot, original, _reviewed, _stock, _preservation = review_resume_inputs
     (snapshot.root / "uv.lock").write_text("later worktree edit", encoding="utf-8")
     before = {
         path: path.read_bytes() for path in original.parent.rglob("*") if path.is_file()
     }
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        result = Qualification.resume_review(
-            snapshot=snapshot,
-            report_path=original,
-            reviewed_paths=(reviewed,),
-            stock_manifest=stock,
-            preservation=preservation,
-            build_id=snapshot.build_id,
-            selection=ImageSelection("44", "v3", "stock-labwc"),
-            artifacts=artifacts,
-        )
+
+    def no_replay(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Resumption must not execute any qualification phase")
+
+    monkeypatch.setattr(NativeSession, "run", no_replay)
+    monkeypatch.setattr(LocalChecks, "run", no_replay)
+    monkeypatch.setattr(PackagedChecks, "run", no_replay)
+    with Artifacts(tmp_path / "derived", uuid.uuid4().hex) as artifacts:
+        result = resume_review_attempt(review_resume_inputs, artifacts)
         assert result["status"] == "passed"
         assert result["full_qualification"] is True
         assert result["review_resumption"] == "local-only-no-phase-replay"
         assert (
             artifacts.path / "original-qualification-report.json"
         ).read_bytes() == before[original]
-        assert Path(str(result["original_qualification_path"])) == original.resolve()
         assert result["phase_evidence_origins"] == {
-            "preservation": str(original.parent.resolve()),
-            "local": str(original.parent.resolve()),
-            "packaged": str(original.parent.resolve()),
+            **{
+                name: str(original.parent.resolve())
+                for name in ("preservation", "local", "packaged")
+            },
             "native": str(artifacts.path.resolve()),
         }
         assert all(path.read_bytes() == data for path, data in before.items())
-        derived = record(
-            json.loads((artifacts.path / "session-report.json").read_bytes())
-        )
-        assert derived["full_regression_gate"] is True
-        assert derived["full_frontend_receiver_gate"] is True
-        assert record(derived["coverage"])["selected_definition_count"] == len(
-            emulator_cases(ImageSelection("44", "v3", "stock-labwc"))
-        )
-        accepted_review = record(record(derived["reviewed_reports"])["mrboom-mrboom"])
-        reviewed_cases = record(accepted_review["report"])["cases"]
-        assert Path(str(accepted_review["path"])).read_bytes() == reviewed.read_bytes()
-        for name, reference in record(derived["report_evidence"]).items():
-            binding = record(reference)
-            path = Path(str(binding["path"]))
-            assert path.is_absolute()
-            raw_report = record(json.loads(path.read_bytes()))
-            if name == "parent-input":
-                assert "raw_evidence" in raw_report
-                raw_report.pop("raw_evidence")
-            assert raw_report == record(derived["reports"])[name]
-        original_session = Path(str(derived["original_session_path"]))
-        assert original_session.read_bytes() == before[original_session]
-        original_cases = record(
-            json.loads((original.parent / "native/report.json").read_bytes())
-        )["cases"]
-        assert reviewed_cases == [
-            {
-                **record(row),
-                "visual_acceptance": "accepted",
-                "visual_review": record(
-                    record(accepted_review["report"])["visual_acceptance"]
-                ),
-            }
-            for row in sequence(original_cases)
-        ]
-    finally:
-        artifacts.close()
+        derived = json.loads((artifacts.path / "session-report.json").read_bytes())
+        assert derived["fixture_only"] is True
+        assert derived["schema"] == 0
+        with pytest.raises(NativeError, match="Unsupported"):
+            validate_saved_run(artifacts.path / "session-report.json")
 
 
-@pytest.mark.parametrize("proof", ["missing-root", "complete"])
-def test_review_recomputes_independent_receiver_gate_from_retained_raw_proof(
+@pytest.mark.parametrize("damage", ["missing-case", "changed-inventory"])
+def test_current_native_reader_never_admits_component_model_evidence(
     review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
-    tmp_path: Path,
-    proof: str,
+    damage: str,
 ) -> None:
-    """Visual review neither trusts stale success nor preserves stale failure."""
-    snapshot, original, reviewed, stock, preservation = review_resume_inputs
-    session_path = original.parent / "session-report.json"
-    session = json.loads(session_path.read_bytes())
-    receiver_report = session["reports"]["receivers"]
-    receiver = receiver_report["cases"][0]
-    if proof == "missing-root":
-        del receiver["native_transport"]["root"]
-    session["full_frontend_receiver_gate"] = proof != "complete"
-    reference = session["report_evidence"]["receivers"]
-    receiver_path = original.parent / reference["path"]
-    receiver_path.write_bytes(json.dumps(receiver_report).encode())
-    session["cases"][1] = receiver
-    session_path.write_bytes(json.dumps(session).encode())
-    qualification = json.loads(original.read_bytes())
-    original.write_bytes(json.dumps(qualification).encode())
-    before = {
-        path: path.read_bytes() for path in original.parent.rglob("*") if path.is_file()
-    }
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        result = Qualification.resume_review(
-            snapshot=snapshot,
-            report_path=original,
-            reviewed_paths=(reviewed,),
-            stock_manifest=stock,
-            preservation=preservation,
-            build_id=snapshot.build_id,
-            selection=ImageSelection("44", "v3", "stock-labwc"),
-            artifacts=artifacts,
-        )
-        assert result["full_qualification"] is (proof == "complete")
-        derived = record(
-            json.loads((artifacts.path / "session-report.json").read_bytes())
-        )
-        assert derived["full_frontend_receiver_gate"] is (proof == "complete")
-        assert derived["full_regression_gate"] is (proof == "complete")
-        assert all(path.read_bytes() == data for path, data in before.items())
-    finally:
-        artifacts.close()
+    """Orchestration component outputs are not versioned complete native cases."""
+    _, original, _, _, _ = review_resume_inputs
+    path = qualification_session_path(original)
+    component = json.loads(path.read_bytes())
+    component["cases"] = (
+        [] if damage == "missing-case" else [{"case_id": "unknown", "status": "passed"}]
+    )
+    path.write_bytes(json.dumps(component).encode())
+    with pytest.raises(NativeError, match="Unsupported"):
+        validate_saved_run(path, require_all=True)
 
 
 @pytest.mark.parametrize("damage", ["root-missing", "consumer-changed"])
-def test_review_resumption_refuses_changed_retained_native_transport_bytes(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
+def test_retained_native_transport_reopens_original_independent_bytes(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     damage: str,
 ) -> None:
-    """Accepted visual review cannot replace missing or changed original raw bytes."""
-    snapshot, original, reviewed, stock, preservation = review_resume_inputs
-    session_path = original.parent / "session-report.json"
-    session = json.loads(session_path.read_bytes())
-    reference = session["report_evidence"]["receivers"]
-    receiver_path = original.parent / reference["path"]
-    receiver_report = session["reports"]["receivers"]
-    assert receiver_report["status"] == "passed"
-    assert [
-        (row["name"], row["status"]) for row in receiver_report["receiver_checks"]
-    ] == [(name, "passed") for name in RECEIVER_CASES]
-    receiver = receiver_report["cases"][0]
-    transport = receiver["native_transport"]
-    assert len(transport["checks"]) == 8
-    assert all(row["status"] == "passed" for row in transport["checks"])
-    root_path = receiver_path.parent / transport["root"]["raw_path"]
-    consumer_path = (
-        receiver_path.parent / "receivers-native-transport-consumers-raw.json"
+    """Strict admission is independent of the orchestration review component."""
+    report, path = completed_native_receivers(
+        tmp_path / "transport", native_receiver_config()
     )
-    assert record(json.loads(root_path.read_bytes()))
-    assert record(json.loads(consumer_path.read_bytes()))
-    before = {
-        path: path.read_bytes() for path in original.parent.rglob("*") if path.is_file()
-    }
-    damaged = root_path if damage == "root-missing" else consumer_path
+    assert validate_saved_run(path)["status"] == "passed"
+    row = record(sequence(report["cases"])[0])
+    proof = record(row["native_transport"])
+    directory = path.parent / str(row["artifact_directory"])
+    target = directory / (
+        str(record(proof["root"])["raw_path"])
+        if damage == "root-missing"
+        else "receivers-native-transport-consumers-raw.json"
+    )
+    assert target.is_file()
     if damage == "root-missing":
-        damaged.unlink()
+        target.unlink()
     else:
-        damaged.write_bytes(b"{}")
-
-    def no_phase_replay(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("Review resumption must not execute a local/packaged/native phase")
-
-    monkeypatch.setattr(native_preparation, "open_native_session", no_phase_replay)
-    monkeypatch.setattr(NativeSession, "run", no_phase_replay)
-    monkeypatch.setattr(LocalChecks, "run", no_phase_replay)
-    monkeypatch.setattr(PackagedChecks, "run", no_phase_replay)
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        with pytest.raises((NativeError, OSError)):
-            Qualification.resume_review(
-                snapshot=snapshot,
-                report_path=original,
-                reviewed_paths=(reviewed,),
-                stock_manifest=stock,
-                preservation=preservation,
-                build_id=snapshot.build_id,
-                selection=ImageSelection("44", "v3", "stock-labwc"),
-                artifacts=artifacts,
-            )
-        assert all(
-            path.read_bytes() == data
-            for path, data in before.items()
-            if path != damaged
-        )
-        if damage == "root-missing":
-            assert not damaged.exists()
-        else:
-            assert damaged.read_bytes() == b"{}"
-        assert not (artifacts.path / "qualification-report.json").exists()
-    finally:
-        artifacts.close()
+        target.write_bytes(b"{}")
+    before = path.read_bytes()
+    with pytest.raises(NativeError):
+        validate_saved_run(path)
+    assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "proof",
-        "partial-review",
-        "wrong-original",
-        "measurement",
-        "failed-exit",
-        "failed-hook",
-    ],
-)
-def test_review_resumption_refuses_changed_or_nonvisual_evidence(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
+@pytest.mark.parametrize("damage", ["behavior", "cleanup", "contract", "probe"])
+def test_retained_case_failure_cannot_be_repaired_by_carried_pass_status(
     tmp_path: Path,
     damage: str,
 ) -> None:
-    """An accepted screenshot review cannot repair tampering or failed machine gates."""
-    snapshot, original, reviewed, stock, preservation = review_resume_inputs
-    if damage == "proof":
-        (reviewed.parent / "mrboom-mrboom-qualification.json").write_bytes(b"{}")
-    elif damage == "partial-review":
-        document = json.loads(reviewed.read_bytes())
-        document["visual_acceptance"]["judgments"].pop("mrboom-title.png")
-        reviewed.write_bytes(json.dumps(document).encode())
-    elif damage == "measurement":
-        (original.parent / "measurement/coverage.json").write_bytes(b"{}")
+    """Reject altered original case proof despite a carried passing status."""
+    report, path = completed_native_receivers(
+        tmp_path / "transport", native_receiver_config()
+    )
+    assert validate_saved_run(path)["status"] == "passed"
+    row = record(sequence(report["cases"])[0])
+    if damage == "probe":
+        files = record(record(row["evidence"])["files"])
+        (
+            path.parent
+            / str(row["artifact_directory"])
+            / str(files["transport-probe.json"])
+        ).write_bytes(b"{}")
     else:
-        session_path = original.parent / "session-report.json"
-        session = json.loads(session_path.read_bytes())
-        raw_path = original.parent / "native/report.json"
-        raw = json.loads(raw_path.read_bytes())
-        if damage == "wrong-original":
-            raw["run_id"] = "different-original"
+        if damage == "behavior":
+            row["behavior"] = "failed"
+        elif damage == "cleanup":
+            row["cleanup"] = {**record(row["cleanup"]), "status": "failed"}
         else:
-            row = raw["cases"][0]
-            row["status"] = "failed"
-            row["errors"] = [damage]
-        raw_path.write_bytes(json.dumps(raw).encode())
-        session["reports"]["mrboom-mrboom"] = raw
-        session_path.write_bytes(json.dumps(session).encode())
-        qualification = json.loads(original.read_bytes())
-        original.write_bytes(json.dumps(qualification).encode())
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        with pytest.raises(NativeError):
-            Qualification.resume_review(
-                snapshot=snapshot,
-                report_path=original,
-                reviewed_paths=(reviewed,),
-                stock_manifest=stock,
-                preservation=preservation,
-                build_id=snapshot.build_id,
-                selection=ImageSelection("44", "v3", "stock-labwc"),
-                artifacts=artifacts,
-            )
-        assert not (artifacts.path / "qualification-report.json").exists()
-    finally:
-        artifacts.close()
+            row["contract_version"] = True
+        report["cases"] = [row, *sequence(report["cases"])[1:]]
+        path.write_bytes(json.dumps(report).encode())
+    with pytest.raises(NativeError):
+        validate_saved_run(path)
 
 
-@pytest.mark.parametrize("failure", ["unrelated-case", "local-phase"])
-def test_visual_review_keeps_unrelated_failures_blocking(
+@pytest.mark.parametrize("failure", ["native-component", "local-phase"])
+def test_review_keeps_unrelated_component_or_local_failures_blocking(
     review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
     tmp_path: Path,
     failure: str,
 ) -> None:
-    """Resumption preserves failed case/phase outcomes instead of repainting success."""
-    snapshot, original, reviewed, stock, preservation = review_resume_inputs
+    """Preserve unrelated native or local failures through review resumption."""
+    _, original, _, _, _ = review_resume_inputs
     document = json.loads(original.read_bytes())
     if failure == "local-phase":
         document["phases"]["local"]["status"] = "failed"
+        original.write_bytes(json.dumps(document).encode())
     else:
-        session_path = original.parent / "session-report.json"
-        session = json.loads(session_path.read_bytes())
-        session["reports"]["frontend"]["cases"][0]["status"] = "failed"
-        session["selection_status"] = "failed"
-        session_path.write_bytes(json.dumps(session).encode())
-    original.write_bytes(json.dumps(document).encode())
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        result = Qualification.resume_review(
-            snapshot=snapshot,
-            report_path=original,
-            reviewed_paths=(reviewed,),
-            stock_manifest=stock,
-            preservation=preservation,
-            build_id=snapshot.build_id,
-            selection=ImageSelection("44", "v3", "stock-labwc"),
-            artifacts=artifacts,
-        )
-        assert result["status"] == "failed"
-        assert result["full_qualification"] is False
-    finally:
-        artifacts.close()
+        path = qualification_session_path(original)
+        component = json.loads(path.read_bytes())
+        component["status"] = "failed"
+        path.write_bytes(json.dumps(component).encode())
+    with Artifacts(tmp_path / "derived", uuid.uuid4().hex) as artifacts:
+        if failure == "native-component":
+            with pytest.raises(NativeError):
+                resume_review_attempt(review_resume_inputs, artifacts)
+        else:
+            result = resume_review_attempt(review_resume_inputs, artifacts)
+            assert result["status"] == "failed"
+            assert result["full_qualification"] is False
 
 
 def test_installed_qualification_cli_resumes_review_without_phase_replay(
@@ -1493,32 +1637,6 @@ def test_installed_qualification_cli_resumes_review_without_phase_replay(
     assert accepted["review_resumption"] == "local-only-no-phase-replay"
 
 
-def test_direct_session_review_accepts_equivalent_stock_metadata(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
-    tmp_path: Path,
-) -> None:
-    """JSON formatting changes do not change retained stock metadata."""
-    snapshot, original, reviewed, stock, _ = review_resume_inputs
-    stock.write_text(
-        json.dumps(json.loads(stock.read_bytes()), indent=2), encoding="utf-8"
-    )
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        result = NativeSession.resume_review(
-            snapshot=snapshot,
-            session_path=original.parent / "session-report.json",
-            reviewed_paths=(reviewed,),
-            stock_manifest=stock,
-            build_id=snapshot.build_id,
-            selection=ImageSelection("44", "v3", "stock-labwc"),
-            artifacts=artifacts,
-        )
-        assert result["full_regression_gate"] is True
-        assert (artifacts.path / "session-report.json").is_file()
-    finally:
-        artifacts.close()
-
-
 def resume_review_attempt(
     inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
     artifacts: Artifacts,
@@ -1537,30 +1655,19 @@ def resume_review_attempt(
     )
 
 
-@pytest.mark.parametrize("kind", ["session", "qualification"])
-def test_review_rejects_chained_derived_attempts(
+def test_review_rejects_chained_derived_qualification(
     review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
     tmp_path: Path,
-    kind: str,
 ) -> None:
-    """An already-derived result is not an immutable original-attempt authority."""
+    """Require an immutable qualification origin rather than a derived chain."""
     _, original, _, _, _ = review_resume_inputs
     document = json.loads(original.read_bytes())
-    if kind == "session":
-        path = original.parent / "session-report.json"
-        session = json.loads(path.read_bytes())
-        session["review_resumption"] = "local-only-no-phase-replay"
-        path.write_bytes(json.dumps(session).encode())
-    else:
-        document["review_resumption"] = "local-only-no-phase-replay"
+    document["review_resumption"] = "local-only-no-phase-replay"
     original.write_bytes(json.dumps(document).encode())
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
+    with Artifacts(tmp_path / "derived", uuid.uuid4().hex) as artifacts:
         with pytest.raises(NativeError):
             resume_review_attempt(review_resume_inputs, artifacts)
         assert not (artifacts.path / "qualification-report.json").exists()
-    finally:
-        artifacts.close()
 
 
 @pytest.mark.parametrize(
@@ -1569,7 +1676,10 @@ def test_review_rejects_chained_derived_attempts(
         "image",
         "build_id",
         "preservation",
-        "measurement-directory",
+        "failed-behavior",
+        "missing-behavior",
+        "missing-behavior-exit",
+        "local-cleanup",
         "packaged-cleanup",
         "native-traversal",
         "native-absolute",
@@ -1588,8 +1698,14 @@ def test_review_revalidates_original_qualification_phase_authorities(
         document[damage] = "different"
     elif damage == "preservation":
         document["phases"]["preservation"]["image"] = "sha256:" + "9" * 64
-    elif damage == "measurement-directory":
-        document["phases"]["local"]["evidence_directory"] = "../measurement"
+    elif damage == "failed-behavior":
+        document["phases"]["local"]["pytest"] = {"status": "failed", "exit_code": 1}
+    elif damage == "missing-behavior":
+        document["phases"]["local"].pop("pytest")
+    elif damage == "missing-behavior-exit":
+        document["phases"]["local"]["pytest"].pop("exit_code")
+    elif damage == "local-cleanup":
+        document["phases"]["local"]["cleanup_complete"] = False
     elif damage == "packaged-cleanup":
         document["phases"]["packaged"]["cleanup_complete"] = False
     else:
@@ -1600,7 +1716,7 @@ def test_review_revalidates_original_qualification_phase_authorities(
             native["evidence"] = (
                 "../session-report.json"
                 if damage == "native-traversal"
-                else str(original.parent / "session-report.json")
+                else str(qualification_session_path(original))
             )
     original.write_bytes(json.dumps(document).encode())
     before = {path: path.read_bytes() for path in (original, reviewed, stock)}
@@ -1610,73 +1726,6 @@ def test_review_revalidates_original_qualification_phase_authorities(
             resume_review_attempt(review_resume_inputs, artifacts)
         assert not (artifacts.path / "qualification-report.json").exists()
         assert all(path.read_bytes() == data for path, data in before.items())
-    finally:
-        artifacts.close()
-
-
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "image",
-        "build_id",
-        "selection",
-        "mrboom-traversal",
-        "other-absolute",
-        "other-content",
-        "raw-identity",
-    ],
-)
-def test_review_revalidates_session_and_every_retained_coordinator(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
-    tmp_path: Path,
-    damage: str,
-) -> None:
-    """Session identity and each immutable raw coordinator are independent evidence."""
-    snapshot, original, reviewed, stock, _ = review_resume_inputs
-    path = original.parent / "session-report.json"
-    session = json.loads(path.read_bytes())
-    identity: dict[str, object] = {
-        "image": "sha256:" + "9" * 64,
-        "build_id": "9" * 32,
-    }
-    if damage in identity:
-        session[damage] = identity[damage]
-    elif damage == "selection":
-        session.update(ImageSelection("43.1", "generic", "xwayland-openbox").record())
-    elif damage == "mrboom-traversal":
-        session["report_evidence"]["mrboom-mrboom"]["path"] = "../native/report.json"
-    elif damage == "raw-identity":
-        raw_path = original.parent / "native/report.json"
-        raw = json.loads(raw_path.read_bytes())
-        raw["build_id"] = "9" * 32
-        raw_path.write_bytes(json.dumps(raw).encode())
-        session["reports"]["mrboom-mrboom"] = raw
-    else:
-        other = original.parent / "frontend-report.json"
-        row = dict(session["reports"]["frontend"])
-        if damage == "other-content":
-            row["status"] = "failed"
-        other.write_bytes(json.dumps(row).encode())
-        other.chmod(0o600)
-        session["report_evidence"]["frontend"] = {
-            "path": str(other) if damage == "other-absolute" else other.name,
-        }
-    path.write_bytes(json.dumps(session).encode())
-    before = path.read_bytes()
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        with pytest.raises(NativeError):
-            NativeSession.resume_review(
-                snapshot=snapshot,
-                session_path=path,
-                reviewed_paths=(reviewed,),
-                stock_manifest=stock,
-                build_id=snapshot.build_id,
-                selection=ImageSelection("44", "v3", "stock-labwc"),
-                artifacts=artifacts,
-            )
-        assert not (artifacts.path / "session-report.json").exists()
-        assert path.read_bytes() == before
     finally:
         artifacts.close()
 
@@ -1710,7 +1759,9 @@ def test_installed_qualification_cli_runs_real_phases_and_keeps_partial_native_f
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Normal authorized CLI execution cannot turn partial native coverage into pass."""
+    use_packaged_component_result(monkeypatch)
     snapshot, manifest, stock = checkout
+    finite_case_inventory(monkeypatch, *matrix_config().selectors)
     boundary = ContainerBoundary()
     world = SessionWorld()
     world.absent = True
@@ -1734,8 +1785,8 @@ def test_installed_qualification_cli_runs_real_phases_and_keeps_partial_native_f
         try:
             with NativeSession(
                 snapshot,
-                matrix_config(),
-                world,
+                replace(matrix_config(), build_id=snapshot.build_id),
+                FixtureTransport(world),
                 Images(snapshot.build_id),
                 owned,
             ) as session:
@@ -1785,8 +1836,9 @@ def test_installed_qualification_cli_runs_real_phases_and_keeps_partial_native_f
     ],
 )
 @pytest.mark.parametrize("fault", ["none", "missing-render-node", "invalid-account"])
+@pytest.mark.parametrize("debug", [None, "0", "1"])
 def test_session_configuration_revalidates_selected_stock_and_settings(
-    tmp_path: Path, fault: str, selection: ImageSelection
+    tmp_path: Path, fault: str, selection: ImageSelection, debug: str | None
 ) -> None:
     """Actual configuration intake preserves shipped-only scope and setting barriers."""
     contract = StockContract(selection)
@@ -1847,9 +1899,12 @@ def test_session_configuration_revalidates_selected_stock_and_settings(
         )
     )
     values = {
+        "BATOCERA_GOW_SSH_TARGET": "test-target",
         "BATOCERA_GOW_RENDER_NODE": "/dev/dri/renderD128",
         "BATOCERA_GOW_VIDEO_CAPS": "video/x-raw(memory:CUDAMemory)",
     }
+    if debug is not None:
+        values["GOW_DEBUG"] = debug
     if selection.display_backend == "xwayland-openbox":
         values.update(
             BATOCERA_GOW_ROMS_ROOT="/ROMs",
@@ -1873,6 +1928,7 @@ def test_session_configuration_revalidates_selected_stock_and_settings(
         )
         assert configured.image_selection == selection
         assert configured.build_id == "f" * 32
+        assert configured.debug == ("1" if debug is None else debug)
         assert (
             configured.inventory[contract.launcher_source]
             == entries[contract.launcher_source]
@@ -1884,9 +1940,13 @@ def test_session_configuration_revalidates_selected_stock_and_settings(
             clock = FakeClock()
             world = World(clock)
             coordinator = Coordinator(configured, world, clock, artifacts, "1" * 32)
+            coordinator.active_definition = integration_cases.get_case(
+                "mrboom/" + expected_display
+            )
             case = coordinator.make_case("mrboom-mrboom")
             environment = sequence(record(case.payload["runner"])["env"])
             assert "GOW_MRBOOM_DISPLAY=" + expected_display in environment
+            assert "GOW_DEBUG=" + ("1" if debug is None else debug) in environment
             assert world.effects == []
             probe, receipt = (
                 (legacy_mrboom_probe(), {})
@@ -1921,244 +1981,128 @@ def test_session_configuration_revalidates_selected_stock_and_settings(
             artifacts.close()
 
 
-@pytest.mark.parametrize(
-    "reviews", ["all", "without-xemu", "without-xenia", "without-mrboom", "duplicate"]
-)
-def test_qualification_requires_all_three_independent_native_reviews(
+def test_pending_resumption_component_never_promotes_full_qualification(
     review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
     tmp_path: Path,
-    reviews: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One reviewed backend never supplies another backend's visual acceptance."""
-    snapshot, original, mrboom_review, stock, preservation = review_resume_inputs
-    xenia_raw, xenia_stock = published_xenia_files(original.parent / "xenia")
-    xenia = json.loads(xenia_raw.read_bytes())
-    xenia.update(image=snapshot.image, build_id=snapshot.build_id)
-    xenia_raw.write_bytes(json.dumps(xenia).encode())
-    stock_record = json.loads(stock.read_bytes())
-    stock_record["entries"].update(json.loads(xenia_stock.read_bytes())["entries"])
-    stock.write_bytes(json.dumps(stock_record).encode())
-    xenia_directory = review_xenia_artifacts(
-        report_path=xenia_raw,
-        stock_manifest=stock,
-        reviewer="independent-xenia-reviewer",
-        judgments=judgments(),
-        project_root=ROOT,
-    )
-    xenia_review = xenia_directory / "report.json"
-    xemu_raw, xemu_stock = published_xemu_files(original.parent / "xemu")
-    xemu = json.loads(xemu_raw.read_bytes())
-    xemu.update(image=snapshot.image, build_id=snapshot.build_id)
-    xemu_raw.write_bytes(json.dumps(xemu).encode())
-    stock_record = json.loads(stock.read_bytes())
-    stock_record["entries"].update(json.loads(xemu_stock.read_bytes())["entries"])
-    stock.write_bytes(json.dumps(stock_record).encode())
-    xemu_directory = review_xemu_artifacts(
-        report_path=xemu_raw,
-        stock_manifest=stock,
-        reviewer="independent-xemu-reviewer",
-        judgments=guest_judgments(),
-        project_root=ROOT,
-    )
-    xemu_review = xemu_directory / "report.json"
-    session_path = original.parent / "session-report.json"
-    session = json.loads(session_path.read_bytes())
-    session["reports"]["xbox360-xenia-canary"] = xenia
-    session["reports"]["xbox-xemu"] = xemu
-    session["report_evidence"]["xbox-xemu"] = {
-        "path": xemu_raw.relative_to(original.parent).as_posix(),
-    }
-    session["report_evidence"]["xbox360-xenia-canary"] = {
-        "path": xenia_raw.relative_to(original.parent).as_posix(),
-    }
-    session["cases"] = [
-        xenia["cases"][0]
-        if row["name"] == "xbox360-xenia-canary"
-        else xemu["cases"][0]
-        if row["name"] == "xbox-xemu"
-        else row
-        for row in session["cases"]
-    ]
-    session_path.write_bytes(json.dumps(session).encode())
-    selected = {
-        "all": (mrboom_review, xenia_review, xemu_review),
-        "without-xemu": (mrboom_review, xenia_review),
-        "without-xenia": (mrboom_review, xemu_review),
-        "without-mrboom": (xenia_review, xemu_review),
-        "duplicate": (xenia_review, xenia_review),
-    }[reviews]
-    artifacts = Artifacts(tmp_path / "multiple-derived", uuid.uuid4().hex)
-    try:
-        if reviews == "duplicate":
-            with pytest.raises(NativeError, match="duplicate"):
-                Qualification.resume_review(
-                    snapshot=snapshot,
-                    report_path=original,
-                    reviewed_paths=selected,
-                    stock_manifest=stock,
-                    preservation=preservation,
-                    build_id=snapshot.build_id,
-                    selection=ImageSelection("44", "v3", "stock-labwc"),
-                    artifacts=artifacts,
-                )
-        else:
-            result = Qualification.resume_review(
-                snapshot=snapshot,
-                report_path=original,
-                reviewed_paths=selected,
-                stock_manifest=stock,
-                preservation=preservation,
-                build_id=snapshot.build_id,
-                selection=ImageSelection("44", "v3", "stock-labwc"),
-                artifacts=artifacts,
-            )
-            assert result["full_qualification"] is (reviews == "all")
-            derived = json.loads((artifacts.path / "session-report.json").read_bytes())
-            assert derived["full_regression_gate"] is (reviews == "all")
-            covered = record(derived["coverage"])
-            if reviews != "all":
-                assert (
-                    covered["qualified_definition_count"]
-                    == len(emulator_cases(ImageSelection("44", "v3", "stock-labwc")))
-                    - 1
-                )
-    finally:
-        artifacts.close()
+    """Keep pending component review nonpassing at the qualification boundary."""
+    _, original, reviewed, _, _ = review_resume_inputs
+    component_path = qualification_session_path(original)
 
+    def pending(  # noqa: PLR0913 - preserve NativeSession.resume_review's seven independent keyword bindings.
+        *,
+        snapshot: BuildSnapshot,
+        session_path: Path,
+        reviewed_paths: Sequence[Path],
+        stock_manifest: Path,
+        build_id: str,
+        selection: ImageSelection,
+        artifacts: Artifacts,
+    ) -> dict[str, object]:
+        assert tuple(reviewed_paths) == (reviewed,)
+        assert stock_manifest.is_file()
+        assert snapshot.build_id == build_id
+        assert selection == REVIEW_SELECTION
+        assert session_path == component_path
+        component = record(json.loads(read_private_artifact(component_path)))
+        artifacts.put("session-report.json", json.dumps(component).encode())
+        return component
 
-def test_review_cli_collects_explicit_native_reviews_without_aliases() -> None:
-    """Both reviews are selected once; the old backend-specific CLI is gone."""
-    arguments = qualify.parse_arguments(
-        [
-            "--resume-review",
-            "original.json",
-            "--reviewed-native",
-            "mrboom.json",
-            "--reviewed-native",
-            "xenia.json",
-        ]
-    )
-    assert arguments.reviewed_native == [Path("mrboom.json"), Path("xenia.json")]
-    with pytest.raises(SystemExit):
-        qualify.parse_arguments(
-            [
-                "--resume-review",
-                "original.json",
-                "--reviewed-mrboom",
-                "old.json",
-            ]
+    monkeypatch.setattr(NativeSession, "resume_review", staticmethod(pending))
+    with Artifacts(tmp_path / "pending-derived", uuid.uuid4().hex) as artifacts:
+        result = resume_review_attempt(review_resume_inputs, artifacts)
+        assert result["full_qualification"] is False
+        assert (
+            record(record(result["phases"])["native"])["status"]
+            == "visual review pending"
         )
 
 
 @pytest.mark.parametrize("fault", ["fail", "skip", "wrong-image", "wrong-build"])
-def test_visual_review_cannot_upgrade_actual_parent_input_failure(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
+def test_actual_parent_failure_cannot_be_promoted_by_an_aggregate_annotation(
+    checkout: tuple[BuildSnapshot, Path, Path],
     tmp_path: Path,
     fault: str,
 ) -> None:
-    """Retained native review keeps genuine process failures and skips blocking."""
-    snapshot, original, _, _, _ = review_resume_inputs
+    """Ignore an aggregate annotation when actual parent process proof failed."""
+    snapshot, _, _ = checkout
     parent, parent_path = completed_parent_gate(
         tmp_path / "failed-parent",
         image=snapshot.image,
         build_id=snapshot.build_id,
         fault=fault,
     )
-    session_path = original.parent / "session-report.json"
-    session = json.loads(session_path.read_bytes())
-    session["reports"]["parent-input"] = parent
-    session["report_evidence"]["parent-input"] = {
-        "path": str(parent_path.relative_to(original.parent)),
-    }
-    session_path.write_text(json.dumps(session), encoding="utf-8")
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        result = resume_review_attempt(review_resume_inputs, artifacts)
-        assert result["full_qualification"] is False
-        assert result["status"] == "failed"
-        derived = json.loads((artifacts.path / "session-report.json").read_bytes())
-        assert derived["parent_input_gate"] is False
-        assert derived["reports"]["parent-input"] == parent
-    finally:
-        artifacts.close()
+    assert parent["status"] == "failed"
+    before = parent_path.read_bytes()
+    parent["full_regression_gate"] = True
+    assert (
+        parent_input_complete(parent, image=snapshot.image, build_id=snapshot.build_id)
+        is False
+    )
+    assert parent_path.read_bytes() == before
 
 
-@pytest.mark.parametrize(
-    "damage",
-    ["missing", "candidate", "cleanup", "xml", "traversal", "absolute"],
-)
-def test_visual_review_requires_retained_original_parent_proof(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
+@pytest.mark.parametrize("damage", ["missing", "candidate", "cleanup", "xml"])
+def test_parent_report_reopens_original_process_and_candidate_proof(
+    checkout: tuple[BuildSnapshot, Path, Path],
     tmp_path: Path,
     damage: str,
 ) -> None:
-    """Neither review acceptance nor an intact success summary replaces raw proof."""
-    _, original, _, _, _ = review_resume_inputs
-    session_path = original.parent / "session-report.json"
-    session = json.loads(session_path.read_bytes())
-    relative = session["report_evidence"]["parent-input"]["path"]
-    parent_path = original.parent / relative
+    """Reopen candidate, cleanup and XML proof before accepting a raw parent result."""
+    snapshot, _, _ = checkout
+    _, path = completed_parent_gate(
+        tmp_path / "parent", image=snapshot.image, build_id=snapshot.build_id
+    )
+    admitted = retained_parent_input(
+        path, image=snapshot.image, build_id=snapshot.build_id
+    )
+    assert admitted["status"] == "passed"
     if damage == "missing":
-        del session["reports"]["parent-input"]
-        del session["report_evidence"]["parent-input"]
-    elif damage in ("traversal", "absolute"):
-        session["report_evidence"]["parent-input"]["path"] = (
-            "../parent-input-report.json" if damage == "traversal" else str(parent_path)
-        )
+        path.unlink()
     elif damage == "xml":
-        path = parent_path.parent / "parent-input.xml"
-        path.write_text("<testsuites/>", encoding="utf-8")
+        (path.parent / "parent-input.xml").write_text("<testsuites/>", encoding="utf-8")
     else:
         name = "candidate.json" if damage == "candidate" else "consumer-cleanup.json"
-        path = next((parent_path.parent / "cases").rglob(name))
-        document = json.loads(path.read_bytes())
-        document.update(
+        artifact = next((path.parent / "cases").rglob(name))
+        value = json.loads(artifact.read_bytes())
+        value.update(
             {"source_overlay": True} if damage == "candidate" else {"absent": False}
         )
-        path.write_text(json.dumps(document), encoding="utf-8")
-    session_path.write_text(json.dumps(session), encoding="utf-8")
-    artifacts = Artifacts(tmp_path / "derived", uuid.uuid4().hex)
-    try:
-        with pytest.raises(NativeError):
-            resume_review_attempt(review_resume_inputs, artifacts)
-        assert not (artifacts.path / "qualification-report.json").exists()
-    finally:
-        artifacts.close()
+        artifact.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(NativeError):
+        retained_parent_input(path, image=snapshot.image, build_id=snapshot.build_id)
 
 
 @pytest.mark.parametrize(
-    "fault",
-    ["none", "missing", "fail", "skip", "wrong-image", "wrong-build"],
+    "fault", ["none", "missing", "fail", "skip", "wrong-image", "wrong-build"]
 )
 def test_native_matrix_requires_actual_exact_normal_parent_outcomes(
-    review_resume_inputs: tuple[BuildSnapshot, Path, Path, Path, dict[str, object]],
+    checkout: tuple[BuildSnapshot, Path, Path],
     tmp_path: Path,
     fault: str,
 ) -> None:
-    """Complete emulator/receiver rows cannot replace a bad parent-input process."""
-    snapshot, original, _, _, _ = review_resume_inputs
-    session = json.loads((original.parent / "session-report.json").read_bytes())
-    parent = session["reports"]["parent-input"]
-    if fault not in ("none", "missing"):
-        parent, _ = completed_parent_gate(
-            tmp_path / "matrix-parent",
-            image=snapshot.image,
-            build_id=snapshot.build_id,
-            fault=fault,
-        )
-    rows = [
-        {**record(row), "visual_acceptance": "accepted"}
-        for row in sequence(session["cases"])
-    ]
+    """Require actual successful normal parent outcomes for this exact build."""
+    snapshot, _, _ = checkout
+    parent, _ = completed_parent_gate(
+        tmp_path / "matrix-parent",
+        image=snapshot.image,
+        build_id=snapshot.build_id,
+        fault="none" if fault == "missing" else fault,
+    )
+    offered = None if fault == "missing" else parent
+    assert parent_input_complete(
+        offered, image=snapshot.image, build_id=snapshot.build_id
+    ) is (fault == "none")
     result = aggregate_regression(
-        cases=rows,
-        receivers=[record(row) for row in sequence(session["receiver_checks"])],
+        cases=[],
+        receivers=[],
         evidence_complete=True,
         cleanup_complete=True,
-        selection=ImageSelection("44", "v3", "stock-labwc"),
-        parent_input=None if fault == "missing" else parent,
+        selection=REVIEW_SELECTION,
+        parent_input=offered,
         image=snapshot.image,
         build_id=snapshot.build_id,
     )
     assert result["parent_input_gate"] is (fault == "none")
-    assert result["full_regression_gate"] is (fault == "none")
+    assert result["full_regression_gate"] is False

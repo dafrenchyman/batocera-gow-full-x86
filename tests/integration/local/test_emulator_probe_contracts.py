@@ -1,5 +1,6 @@
 """Exercise probe decisions with owned files/processes, not native acceptance."""
 
+import base64
 import ctypes
 import errno
 import importlib.machinery
@@ -7,17 +8,19 @@ import importlib.util
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import stat
 import struct
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PosixPath
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -26,7 +29,11 @@ from PIL import Image
 from batocera_gow.runtime.diagnostics import emulator_probe as emulator
 from batocera_gow.runtime.diagnostics import legacy_hotkey_metadata, transport_probe
 from batocera_gow.runtime.diagnostics.transport_probe import ProbeError, object_record
-from batocera_gow.runtime.emulator_lifecycle import MrBoomCompletion, ProcessIdentity
+from batocera_gow.runtime.emulator_lifecycle import (
+    BlankCheckpointError,
+    MrBoomCompletion,
+    ProcessIdentity,
+)
 from batocera_gow.runtime.input_transport import OwnedProcess, process_stat
 from batocera_gow.runtime.media_catalog import emulator_case
 from batocera_gow.runtime.mounted_media import MediaSelection
@@ -39,7 +46,9 @@ from tests.integration.local.emulator_probe_helpers import (
 
 if TYPE_CHECKING:
     from _ctypes import CFuncPtr
-    from ctypes import _Pointer
+
+    # Native callback pointers have no public generic ctypes annotation.
+    from ctypes import _Pointer  # pyright: ignore[reportPrivateUsage]
 
 
 HELPERS = Path(__file__).with_name("emulator_probe_helpers")
@@ -52,6 +61,8 @@ HELPERS = Path(__file__).with_name("emulator_probe_helpers")
         ("small-height", False),
         ("blank", False),
         ("border-only", False),
+        ("bezel-only", False),
+        ("dark-playfield", True),
         ("static-center", True),
         ("many-colors", True),
     ],
@@ -69,6 +80,15 @@ def test_render_evidence_requires_sufficient_nonblank_center_pixels(
         if scenario == "border-only":
             image.paste("white", (0, 0, size[0], 1))
             image.paste("white", (0, 0, 1, size[1]))
+        elif scenario == "bezel-only":
+            image.paste("yellow", (0, 0, 44, size[1]))
+            image.paste("yellow", (212, 0, size[0], size[1]))
+            image.paste("white", (0, 0, size[0], 18))
+            image.paste("white", (0, 210, size[0], size[1]))
+        elif scenario == "dark-playfield":
+            # A static score and terrain leave the middle of the playfield black.
+            image.paste("red", (108, 24, 120, 30))
+            image.paste("orange", (62, 191, 194, 206))
         elif scenario != "blank":
             image.paste("white", (100, 90, 120, 110))
         if scenario == "many-colors":
@@ -93,10 +113,13 @@ def test_exit_checkpoint_publishes_only_nonblank_capture_and_caches_success(
 
     def capture(path: Path) -> dict[str, object]:
         captures.append(path)
-        with Image.new("RGB", (256, 224), "black") as image:
-            if not blank:
+        with (
+            Image.new("RGB", (256, 224), "black") as image,
+            path.open("xb") as stream,
+        ):
+            if not blank or len(captures) > 1:
                 image.paste("white", (100, 90, 120, 110))
-            image.save(path)
+            image.save(stream, format="PNG")
         return {
             "path": path.name,
         }
@@ -104,17 +127,34 @@ def test_exit_checkpoint_publishes_only_nonblank_capture_and_caches_success(
     monkeypatch.setattr(emulator, "capture_checkpoint", capture)
     probe = emulator.EmulatorProbe(tmp_path)
     if blank:
-        with pytest.raises(ProbeError, match="output became blank"):
+        with pytest.raises(BlankCheckpointError, match="output became blank"):
             probe.checkpoint("emulator-before-exit")
         assert probe.captures == {}
-        assert probe.result["status"] == "failed"
-    else:
-        observed = probe.checkpoint("emulator-before-exit")
-        assert probe.checkpoint("emulator-before-exit") == observed
-        assert len(captures) == 1
-        assert observed["path"] == "emulator-before-exit.png"
-        assert probe.captures == {"emulator-before-exit": observed}
-        assert probe.result["status"] == "failed"
+    observed = probe.checkpoint("emulator-before-exit")
+    assert probe.checkpoint("emulator-before-exit") == observed
+    assert len(captures) == (2 if blank else 1)
+    assert observed["path"] == "emulator-before-exit.png"
+    assert probe.captures == {"emulator-before-exit": observed}
+    assert probe.result["status"] == "failed"
+
+
+def test_duckstation_discovery_treats_same_name_zombie_as_departed(
+    tmp_path: Path,
+) -> None:
+    """A retained short-lived metadata child must not abort the probe's scan."""
+    command = shutil.which("true")
+    assert command is not None
+    executable = tmp_path / "duckstation-qt"
+    shutil.copyfile(command, executable)
+    executable.chmod(0o700)
+    probe = emulator.EmulatorProbe(tmp_path, case="psx-duckstation")
+    # This is the copied system fixture, not a path from test input.
+    with subprocess.Popen([executable]) as child:  # noqa: S603
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        process = Path(f"/proc/{child.pid}")
+        assert (process / "comm").read_text().strip() == "duckstation-qt"
+        with pytest.raises(ProcessLookupError):
+            probe.selected_process_candidate(process)
 
 
 @pytest.mark.parametrize("release", ["43.1", "44"])
@@ -166,17 +206,23 @@ def test_duckstation_renderer_records_actual_generated_fastboot(
         case="psx-duckstation",
         image_selection=ImageSelection("44", "v3", "stock-labwc"),
     )
-    probe.emulator_identity = ProcessIdentity(os.getpid(), process_stat(os.getpid())[1])
-    probe.result["prerequisites"] = {"bios": {"status": "available"}}
-    with settings.open("rb") as pinned_log:
-        probe.duckstation_log_fd = pinned_log.fileno()
-        if generated == "true":
-            assert probe.duckstation_renderer() is True
-            bios = object_record(object_record(probe.result["prerequisites"])["bios"])
-            assert bios["fast_boot"] is True
-        else:
-            with pytest.raises(ProbeError, match="fast-boot"):
-                probe.duckstation_renderer()
+    actor = OwnedProcess(os.getpid())
+    try:
+        probe.emulator_identity = ProcessIdentity(actor.pid, actor.start)
+        probe.emulator_fd = actor.fd
+        probe.result["prerequisites"] = {"bios": {"status": "available"}}
+        with settings.open("rb") as pinned_log:
+            probe.duckstation_log_fd = pinned_log.fileno()
+            if generated == "true":
+                assert probe.duckstation_renderer() is True
+                prerequisites = object_record(probe.result["prerequisites"])
+                bios = object_record(prerequisites["bios"])
+                assert bios["fast_boot"] is True
+            else:
+                with pytest.raises(ProbeError, match="fast-boot"):
+                    probe.duckstation_renderer()
+    finally:
+        actor.close()
 
 
 class MetadataChild(subprocess.Popen[bytes]):
@@ -211,7 +257,7 @@ def test_xemu_metadata_uses_disposable_config_and_always_reaps_its_child(
     metadata_children: list[subprocess.Popen[bytes]],
     mode: str,
 ) -> None:
-    """Owned metadata failure cannot overwrite game state or retain private output."""
+    """Metadata failures preserve private output without overwriting game state."""
     game_config = tmp_path / "xemu.toml"
     game_config.write_text("operator game configuration", encoding="utf-8")
     executable = tmp_path / "inventoried-xemu"
@@ -225,7 +271,12 @@ def test_xemu_metadata_uses_disposable_config_and_always_reaps_its_child(
         return executable if path == Path("/usr/bin/xemu") else path
 
     def spawn(
-        arguments: Sequence[str], *, stdout: int, stderr: int
+        arguments: Sequence[str],
+        *,
+        stdout: int,
+        stderr: int,
+        # Preserve Popen's keyword; the fixed helper ignores application metadata env.
+        env: Mapping[str, str] | None = None,  # noqa: ARG001
     ) -> subprocess.Popen[bytes]:
         assert list(arguments[:2]) == ["/usr/bin/xemu", "-config_path"]
         assert list(arguments[3:]) == ["-version"]
@@ -250,9 +301,9 @@ def test_xemu_metadata_uses_disposable_config_and_always_reaps_its_child(
             bufsize=0,
         )
         metadata_children.append(child)
-        assert child.stdout is not None
-        assert select.select([child.stdout], [], [], 3)[0]
-        assert child.stdout.readline() == b"ready\n"
+        deadline = time.monotonic() + 3
+        while not configuration.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
         assert (
             configuration.read_text(encoding="utf-8") == "private helper configuration"
         )
@@ -294,8 +345,16 @@ def test_xemu_metadata_uses_disposable_config_and_always_reaps_its_child(
     assert game_config.read_text(encoding="utf-8") == "operator game configuration"
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "inventoried-xemu",
+        "xemu-metadata-private.json",
         "xemu.toml",
     ]
+    private = object_record(
+        json.loads((tmp_path / "xemu-metadata-private.json").read_bytes())
+    )
+    assert base64.b64decode(str(private["stdout_base64"])).startswith(b"ready\n")
+    assert private["stdout_eof"] is True
+    assert private["stderr_eof"] is True
+    assert private["exit_observed"] is True
 
 
 @pytest.mark.parametrize("missing", ["DISPLAY", "XAUTHORITY"])
@@ -360,15 +419,18 @@ class CoreLibrary:
         (b"FCEUmm", b"private\nfilename", False),
     ],
 )
-def test_backend_version_query_requires_expected_core_and_safe_complete_metadata(
+# Independent ABI case fields and lifecycle fixtures preserve every cleanup path.
+def test_backend_version_query_requires_expected_core_and_safe_complete_metadata(  # noqa: PLR0913
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    metadata_children: list[subprocess.Popen[bytes]],
     name: bytes | None,
     version: bytes | None,
     *,
     valid: bool,
 ) -> None:
     """Exercise metadata consumption through a local pointer ABI and process."""
-    native_run = subprocess.run
+    native_spawn = subprocess.Popen
     library = CoreLibrary(name, version)
     loaded: list[str] = []
 
@@ -379,31 +441,26 @@ def test_backend_version_query_requires_expected_core_and_safe_complete_metadata
     def metadata(
         arguments: Sequence[str],
         *,
-        capture_output: bool,
-        text: bool,
-        check: bool,
-        timeout: float,
-    ) -> subprocess.CompletedProcess[str]:
+        stdout: int,
+        stderr: int,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.Popen[bytes]:
         assert list(arguments) == ["/usr/bin/retroarch", "--version"]
-        assert capture_output
-        assert text
-        assert check
-        return native_run(  # Fixed local metadata transcript producer.
-            [
-                sys.executable,
-                "-I",
-                str(HELPERS / "retroarch_metadata.py"),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=timeout,
+        child = native_spawn(
+            [sys.executable, "-I", str(HELPERS / "retroarch_metadata.py")],
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
         )
+        metadata_children.append(child)
+        return child
 
     monkeypatch.setattr(ctypes, "CDLL", load)
-    monkeypatch.setattr(subprocess, "run", metadata)
+    monkeypatch.setattr(subprocess, "Popen", metadata)
     if valid:
-        observed = emulator.backend_versions(emulator_case("nes-fceumm"))
+        observed = emulator.backend_versions(
+            emulator_case("nes-fceumm"), directory=tmp_path
+        )
         assert observed == {
             "retroarch_version": "1.20.0",
             "core_library": "FCEUmm",
@@ -415,9 +472,16 @@ def test_backend_version_query_requires_expected_core_and_safe_complete_metadata
             ProbeError,
             match=r"core (library identity differs|version metadata missing)",
         ) as rejected:
-            emulator.backend_versions(emulator_case("nes-fceumm"))
+            emulator.backend_versions(emulator_case("nes-fceumm"), directory=tmp_path)
         assert "private" not in str(rejected.value)
     assert loaded == ["/usr/lib/libretro/fceumm_libretro.so"]
+    retained = object_record(
+        json.loads((tmp_path / "retroarch-metadata-private.json").read_bytes())
+    )
+    assert b"private diagnostic" in base64.b64decode(str(retained["stdout_base64"]))
+    assert retained["exit_observed"] is True
+    assert retained["stdout_eof"] is True
+    assert retained["stderr_eof"] is True
 
 
 @pytest.mark.parametrize("release", ["43.1", "44"])
@@ -1881,25 +1945,52 @@ def test_native_xemu_completion_checks_all_surfaces_not_only_active(
         assert completed.hook_receipt is None
 
 
-@pytest.mark.parametrize("fault", ["none", "duplicate", "missing-release", "held"])
-def test_legacy_mrboom_menu_observes_ordinary_pad_final_events(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+@pytest.mark.parametrize(
+    ("fault", "frames", "gap"),
+    [
+        ("none", None, 0.1),
+        ("none", 0, 1 / 60),
+        ("none", 11, 0.2),
+        ("duplicate", None, 0.1),
+        ("missing-release", None, 0.1),
+        ("held", None, 0.1),
+        ("revoked", None, 0.1),
+        ("too-long", 120, 0.0),
+        ("exit", 120, 0.0),
+    ],
+)
+def test_legacy_mrboom_menu_observes_ordinary_pad_final_events(  # noqa: C901, PLR0915 - keep source, permission and final-key assertions at the same input seam.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    frames: int | None,
+    gap: float,
 ) -> None:
-    """Real event-stream reads must reject duplicate, missing or held final keys."""
+    """Prove source frames, the selected delay and independent final-key checks."""
     reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
     packet = struct.Struct("llHHi")
     emitted: list[tuple[int, int, int]] = []
+    syncs: list[tuple[float, int]] = []
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(
+        emulator, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
     guide = 316
-    menu = 304
+    menu = 315 if fault == "exit" else 304
 
     class Pad:
         """Translate only the independently specified ordinary Guide/menu pair."""
 
         fd = writer
 
-        def write(self, kind: int, code: int, value: int) -> None:
-            emitted.append((kind, code, value))
-            if code != menu:
+        def write(self, event_type: int, code: int, value: int) -> None:
+            emitted.append((event_type, code, value))
+            if code != menu or (not value and fault == "revoked"):
                 return
             if not value and fault == "missing-release":
                 return
@@ -1910,37 +2001,52 @@ def test_legacy_mrboom_menu_observes_ordinary_pad_final_events(
 
         def syn(self) -> None:
             """The independent stream is complete at each synthetic frame."""
+            syncs.append((now, len(emitted)))
 
         def close(self) -> None:
             """The test owns both descriptors outside this borrowed pad."""
 
     probe = emulator.EmulatorProbe(tmp_path, case="mrboom-mrboom", mrboom_display="x11")
+    monkeypatch.setattr(type(probe.case), "executable", sys.executable)
+    pid = os.getpid()
+    probe.emulator_identity = ProcessIdentity(pid, process_stat(pid)[1])
+    probe.emulator_fd = os.pidfd_open(pid)
+    main = tmp_path / "retroarch.cfg"
+    main.write_text('video_refresh_rate = "120"\n')
+    command = [sys.executable, "--config", str(main)]
+    if frames is not None:
+        append = tmp_path / "append.cfg"
+        append.write_text(f'input_hotkey_block_delay = "{frames}"\n')
+        command.extend(["--appendconfig", str(append)])
+    monkeypatch.setattr(emulator, "command_line", lambda _pid: command)
     probe.final_event_fd = reader
     probe.final_identity = (os.getpid(), 7, "input7", "/owned/event7", 123)
     module = ModuleType("evdev")
     codes = ModuleType("ecodes")
-    codes.__dict__.update(KEY_LEFTSHIFT=42, KEY_F1=59)
+    codes.__dict__.update(EV_KEY=1, KEY_LEFTSHIFT=42, KEY_F1=59)
     module.__dict__["ecodes"] = codes
     probe.integrity.evdev = module
-    context = {"name": "retroarch", "keys": {"menu": ["KEY_LEFTSHIFT", "KEY_F1"]}}
-    monkeypatch.setattr(probe, "permission", lambda: None)
+    monkeypatch.setattr(probe, "evdev", module, raising=False)
+    action = "exit" if fault == "exit" else "menu"
+    context = {"name": "retroarch", "keys": {action: ["KEY_LEFTSHIFT", "KEY_F1"]}}
+
+    def permission() -> None:
+        if fault == "revoked" and syncs:
+            msg = "permission revoked after Guide-only SYN"
+            raise InterruptedError(msg)
+
+    monkeypatch.setattr(probe, "permission", permission)
     monkeypatch.setattr(probe, "stock_context", lambda: context)
     monkeypatch.setattr(StockContract, "hotkey_context", lambda *_args: context)
     monkeypatch.setattr(probe, "pin_final", lambda _ready: 123)
     monkeypatch.setattr(probe, "legacy_final_reader", lambda: reader)
     monkeypatch.setattr(probe, "input_status", lambda: {"final": {"source_pid": 7}})
-    monkeypatch.setattr(probe, "active_pad", Pad)
-
-    def release_pad() -> None:
-        Pad().write(1, menu, 0)
-        Pad().write(1, guide, 0)
-
-    monkeypatch.setattr(probe, "release_input", release_pad)
+    probe.pad = Pad()
     probe.definition = {
         "name": "owned test pad",
         "guide_code": guide,
         "start_code": 315,
-        "buttons": [menu, guide, 315],
+        "buttons": [304, guide, 315],
         "axes": [],
         "hat": [],
         "expected_sdl_counts": [0, 0, 3],
@@ -1951,26 +2057,45 @@ def test_legacy_mrboom_menu_observes_ordinary_pad_final_events(
     }
     monkeypatch.setattr(
         emulator,
-        "_bits",
-        lambda *_args: [59] if fault == "held" and emitted else [],
-        raising=False,
+        "read_ioctl_bits",
+        lambda **_kwargs: [59] if fault == "held" and emitted else [],
     )
     try:
-        if fault == "none":
-            assert probe.menu() is True
-            receipts = probe.result["menu_chords"]
-            assert isinstance(receipts, list)
-            receipt = object_record(receipts[0])
+        if fault in ("none", "exit"):
+            if action == "menu":
+                assert probe.menu() is True
+                receipts = probe.result["menu_chords"]
+                assert isinstance(receipts, list)
+                receipt = object_record(receipts[0])
+            else:
+                receipt = probe.stock_chord(action)
             assert receipt["events"] == [[1, 42, 1], [1, 59, 1], [1, 42, 0], [1, 59, 0]]
             assert receipt["shortcut_api_used"] is False
             assert emitted[:2] == [(1, guide, 1), (1, menu, 1)]
             assert receipt["neutral"] is True
+            if action == "menu":
+                assert syncs[0] == (0.0, 1)
+                assert syncs[1][0] == pytest.approx(gap)
+                assert syncs[1][1] == 2
+            else:
+                assert syncs[0] == (0.0, 2)
+        elif fault == "too-long":
+            with pytest.raises(ProbeError, match="hotkey delay exceeds"):
+                probe.menu()
+            assert emitted == []
+            return
+        elif fault == "revoked":
+            with pytest.raises(InterruptedError, match="revoked after Guide"):
+                probe.menu()
+            assert syncs[0] == (0.0, 1)
+            assert (1, menu, 1) not in emitted
         else:
             with pytest.raises(ProbeError):
                 probe.menu()
         assert (1, guide, 0) in emitted
         assert (1, menu, 0) in emitted
     finally:
+        os.close(probe.emulator_fd)
         os.close(reader)
         os.close(writer)
 
@@ -2315,8 +2440,8 @@ def legacy_reset_fixture(
     monkeypatch.setattr(probe, "input_status", dict)
     monkeypatch.setattr(
         emulator,
-        "_bits",
-        lambda *_args: [57] if fault == "held" and marker.exists() else [],
+        "read_ioctl_bits",
+        lambda **_kwargs: [57] if fault == "held" and marker.exists() else [],
     )
     probe.legacy_context_reader = context
     try:
@@ -2437,7 +2562,7 @@ def test_legacy_reset_failure_retains_original_child_identity_before_refusal(
         finally:
             pin.close()
         monkeypatch.setattr(probe, "legacy_final_reader", lambda: reader)
-        monkeypatch.setattr(emulator, "_bits", lambda *_args: [])
+        monkeypatch.setattr(emulator, "read_ioctl_bits", lambda **_kwargs: [])
         monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: child)
         with pytest.raises(ProbeError):
             probe.legacy_live_default_check()

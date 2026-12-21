@@ -12,6 +12,7 @@ from unittest.mock import patch
 from batocera_gow.runtime.diagnostics import emulator_probe as module
 from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
+from batocera_gow.runtime.mounted_media import MediaSelection
 
 
 def main() -> None:
@@ -24,7 +25,7 @@ def observe_wrapper(patches: ExitStack) -> None:
     """Hold the wrapper before exec, then attempt pinning with unchanged argv."""
     executable, wrapper = map(Path, sys.argv[1:3])
     renderer, mode = sys.argv[3:5]
-    arguments = ["-batch", "-nogui", "--", "selected.chd"]
+    arguments = ["-batch", "-nogui", "--", "/userdata/roms/psx/selected.chd"]
     if renderer == "OpenGL" and mode != "missing-visual":
         arguments = ["-visual", "0x125", *arguments]
     if mode == "vulkan-visual":
@@ -39,6 +40,7 @@ def observe_wrapper(patches: ExitStack) -> None:
         [str(wrapper), *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
     probe = EmulatorProbe(executable.parent, case="psx-duckstation")
+    probe.selection = MediaSelection("psx", "psx/selected.chd", (), "owned")
     patches.enter_context(
         patch.object(
             probe,
@@ -55,8 +57,15 @@ def observe_wrapper(patches: ExitStack) -> None:
     )
     patches.enter_context(
         patch.object(
-            module, "duckstation_identity", lambda _selection: {"fixture": True}
+            module,
+            "duckstation_identity",
+            # Keep the keyword; this identity fixture isolates wrapper pinning.
+            lambda _selection, *, directory: {"fixture": True},  # noqa: ARG005
         )
+    )
+    # This fixture observes ELF pinning, not the separate provider receipt.
+    patches.enter_context(
+        patch.object(probe, "_retain_duckstation_actor", lambda **_kwargs: None)
     )
     assert child.stdout is not None
     assert child.stdin is not None

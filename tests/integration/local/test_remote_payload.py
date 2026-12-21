@@ -13,6 +13,10 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.host.remote import payload_archive
+from batocera_gow.host.remote_payload.beta_activation import (
+    BETA_PARENT,
+    CURRENT_BETA_RUNNER,
+)
 from batocera_gow.host.remote_payload.json_data import Json, decode, record
 
 IMAGE = "sha256:" + "b" * 64
@@ -35,11 +39,12 @@ def execute_payload(
             "-S",
             "-c",
             bootstrap,
-            base64.b64encode(payload_archive() if archive is None else archive).decode(
-                "ascii"
-            ),
         ],
-        input=payload_request,
+        input=base64.b64encode(
+            payload_archive() if archive is None else archive,
+        ).decode("ascii")
+        + "\n"
+        + payload_request,
         text=True,
         capture_output=True,
         cwd=directory,
@@ -206,3 +211,46 @@ def test_delivered_shared_activation_preserves_failed_restart_state(
             name.endswith(("settings.py", "ssh_config.py", ".env"))
             for name in source.namelist()
         )
+
+
+@pytest.mark.parametrize(
+    ("role", "authorization", "expected_error"),
+    [
+        ("wrong-role", False, "Explicit current-beta transaction identity is required"),
+        (
+            "current-beta-template-copy",
+            "true",
+            "Session interruption authorization must be a boolean",
+        ),
+    ],
+)
+def test_delivered_beta_refusal_keeps_private_original_without_state(
+    tmp_path: Path, role: str, authorization: Json, expected_error: str
+) -> None:
+    """Actual stdlib payload routing retains a beta refusal for the private client."""
+    result = execute_payload(
+        json.dumps(
+            {
+                "action": "read-beta-registration",
+                "deployment_root": str(BETA_PARENT / ("gow-beta-" + "e" * 32)),
+                "local": True,
+                "allow_session_interruption": authorization,
+                "schema": 1,
+                "role": role,
+                "transaction_id": "e" * 32,
+                "template_runner": CURRENT_BETA_RUNNER,
+                "release": "44",
+                "cpu_variant": "v3",
+                "display_backend": "stock-labwc",
+            }
+        ),
+        tmp_path,
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stdout, result.stderr
+    response = record(decode(result.stdout))
+    assert response["ok"] is False
+    failure = record(response["private_failure"])
+    assert failure["class"] == "BetaActivationError"
+    assert failure["message"] == expected_error
+    assert list(tmp_path.iterdir()) == []

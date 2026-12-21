@@ -58,7 +58,8 @@ def reader_edges(directory: Path) -> None:
 
 def log_edges(directory: Path, *, churn: bool) -> None:
     """Keep bounded private bytes after unlink or admitted descendant exit."""
-    log = directory / "xenia.log"
+    log = directory / "system/wine-bottles/xbox360/xenia-canary/xenia.log"
+    log.parent.mkdir(mode=0o700, parents=True)
     payload = b"private actual failure bytes\n"
     log.write_bytes(payload)
     launcher = subprocess.Popen(  # noqa: S603 - Fixed owned process fixture.
@@ -76,7 +77,8 @@ def log_edges(directory: Path, *, churn: bool) -> None:
         child = int(launcher.stdout.readline())
         start = process_stat(launcher.pid)[1]
         original_read = os.pread
-        original_stdio = xenia_bootstrap._stdio  # noqa: SLF001 - Actual OS mutation at the external read boundary.
+        original_readlink = Path.readlink
+        child_stdin = Path(f"/proc/{child}/fd/0")
         child_pidfd = os.pidfd_open(child)
 
         def unlink(descriptor: int, count: int, offset: int) -> bytes:
@@ -84,22 +86,24 @@ def log_edges(directory: Path, *, churn: bool) -> None:
             log.unlink()
             return value
 
-        def disappear(root: Path) -> list[dict[str, object]]:
-            if root.name == str(child):
+        def disappear(path: Path) -> Path:
+            if path == child_stdin:
                 os.kill(child, signal.SIGTERM)
                 assert select.select([child_pidfd], [], [], 2)[0]
-            return original_stdio(root)
+            return original_readlink(path)
 
         try:
             with (
-                patch.object(xenia_bootstrap, "_XENIA_LOG", log),
                 patch.object(
-                    xenia_bootstrap, "_stdio", disappear if churn else original_stdio
+                    Path, "readlink", disappear if churn else original_readlink
                 ),
                 patch.object(os, "pread", original_read if churn else unlink),
             ):
                 result = xenia_bootstrap.snapshot(
-                    (launcher.pid, start), owner_pid=os.getpid(), directory=directory
+                    launcher=(launcher.pid, start),
+                    owner_pid=os.getpid(),
+                    directory=directory,
+                    userdata=directory,
                 )
             summary = result["xenia_log"]
             assert isinstance(summary, dict)

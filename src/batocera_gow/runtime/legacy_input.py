@@ -25,6 +25,7 @@ from .input_transport import (
     no_new_privileges,
     node_identity,
     process_command_matches,
+    process_stat,
     read_pidfile,
     send_message,
     start_process,
@@ -32,7 +33,12 @@ from .input_transport import (
     verify_application,
     write_status,
 )
-from .native_stock_lifecycle import command_line
+from .integration_cases import (
+    CaseDefinition,
+    emulator_probe_command,
+    get_case,
+    native_session_command,
+)
 from .native_transport_diagnostic import (
     TRANSPORT_MODE,
     LegacyDiagnosticOwner,
@@ -40,10 +46,25 @@ from .native_transport_diagnostic import (
     transport_binding,
 )
 from .resources import RUNTIME_ROOT
-from .selection import ImageSelection
+from .selection import LEGACY_SELECTION, ImageSelection
 from .stock_shortcut_service import admit_application_peer, packet, send_packet
 
 NONBLOCKING = False
+_DISPATCHER_STARTUP_FIELDS = 7
+
+
+def _configured_recipe(command: list[str]) -> CaseDefinition | None:
+    """Recognize only the current leaf CMD after the installed entrypoint."""
+    entrypoint = str(RUNTIME_ROOT / "entrypoint.sh")
+    if len(command) != _DISPATCHER_STARTUP_FIELDS or command[0] != entrypoint:
+        return None
+    identifier = command[4]
+    if command[1:] != native_session_command(identifier, root=RUNTIME_ROOT):
+        return None
+    try:
+        return get_case(identifier)
+    except ValueError:
+        return None
 
 
 class Broker:
@@ -62,6 +83,15 @@ class Broker:
         self.monotonic: Callable[[], float] = monotonic
         self.sleep: Callable[[float], None] = sleep
         self.command: list[str] = command
+        definition = _configured_recipe(command)
+        self.suite_probe: list[str] | None = (
+            emulator_probe_command(RUNTIME_ROOT)
+            if definition is not None
+            and definition.adapter == "session"
+            and definition.probe == "emulator"
+            and definition.applicable(LEGACY_SELECTION)
+            else None
+        )
         self.uid: int
         self.gid: int
         self.uid, self.gid = identity
@@ -105,6 +135,7 @@ class Broker:
             "worker_connected": self.worker_ready,
             "sources": sources,
             "pid": os.getpid(),
+            "start": process_stat(os.getpid())[1],
             "app_uid": self.uid,
             "approved_process_ids": sorted(self.tree.records)
             if self.tree is not None
@@ -174,10 +205,10 @@ class Broker:
                 self.discover_process(process, uinput)
 
     def discover_process(self, process: OwnedProcess, uinput: int) -> None:
-        """Inspect one admitted process, tolerating only disappearing kernel state."""
+        """Inspect readable descriptors of one admitted process."""
         try:
             descriptors = list(Path(f"/proc/{process.pid}/fd").iterdir())
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             return
         for descriptor in descriptors:
             try:
@@ -198,7 +229,13 @@ class Broker:
         self, process: OwnedProcess, descriptor: Path, uinput: int
     ) -> None:
         """Transfer an admitted creator FD exactly once, including setup failure."""
-        info = descriptor.stat()
+        try:
+            info = descriptor.stat()
+        except PermissionError:
+            # Procfs can deny metadata for a descendant during a credential
+            # change. No readable identity means no candidate, not a source.
+            # Permission failures after identifying a uinput FD stay fatal.
+            return
         if not stat.S_ISCHR(info.st_mode) or info.st_rdev != uinput:
             return
         number = int(descriptor.name)
@@ -217,20 +254,22 @@ class Broker:
             if name in self.sources:
                 return
             verify_application(process, self.uid, self.gid)
+            # The legacy session spawns the dispatcher as its direct child.
+            # That child execs the probe in place; its own children get no grant.
+            suite = (
+                self.suite_probe is not None
+                and self.tree is not None
+                and self.tree.direct_child(process)
+                and process_command_matches(process, self.suite_probe)
+            )
             transferred = True  # Source owns fd even when its constructor fails.
             self.sources[name] = Source(
-                process,
-                (number, fd),
-                name,
-                self.gid,
+                process=process,
+                creator=(number, fd),
+                name=name,
+                gid=self.gid,
                 publish_shortcuts=True,
-                suite=self.command
-                == [
-                    "/opt/gow-full-x86/entrypoint.sh",
-                    "/usr/bin/python3",
-                    "/opt/gow-full-x86/emulator_probe.py",
-                ]
-                and process_command_matches(process, self.command[1:]),
+                suite=suite,
             )
             self.reload_pending = True
         finally:
@@ -497,12 +536,14 @@ class Broker:
 
     def open_diagnostic_control(self) -> None:
         """Open legacy control before readiness, deferring grants to each command."""
-        expected = [
-            str(RUNTIME_ROOT / "entrypoint.sh"),
-            "/usr/bin/python3",
-            str(RUNTIME_ROOT / "transport_probe.py"),
-        ]
-        if self.command != expected or os.environ.get("GOW_NATIVE_TRANSPORT") is None:
+        if os.environ.get("GOW_NATIVE_TRANSPORT") is None:
+            return
+        definition = _configured_recipe(self.command)
+        if (
+            definition is None
+            or definition.adapter != "session"
+            or definition.probe not in ("receivers", "transport")
+        ):
             return
         selection = ImageSelection.load(RUNTIME_ROOT / "image-selection.json")
         if selection.display_backend != "xwayland-openbox":
@@ -596,13 +637,14 @@ class Broker:
         """Revalidate the live grant and exact receiver before dispatching authority."""
         transport_binding(os.environ)
         admitted = None if self.tree is None else self.tree.records.get(peer.pid)
+        # The dispatcher execs the receiver in place before it sends any requests.
         if (
             admitted is None
             or admitted.start != peer.start
             or not admitted.valid()
-            or command_line(peer.pid)[:2]
-            != ["/usr/bin/python3", str(RUNTIME_ROOT / "transport_probe.py")]
-            or not Path(f"/proc/{peer.pid}/exe").samefile("/usr/bin/python3")
+            or not process_command_matches(
+                peer, ["/usr/bin/python3", str(RUNTIME_ROOT / "transport_probe.py")]
+            )
         ):
             message = "Legacy diagnostic requires the owned installed receiver"
             raise PermissionError(message)

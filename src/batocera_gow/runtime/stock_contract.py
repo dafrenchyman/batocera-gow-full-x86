@@ -1,11 +1,17 @@
 """Inspected stock interfaces for the two explicitly supported image selections."""
 
 import importlib
+import re
 from dataclasses import dataclass
 
 from batocera_gow.runtime.selection import ImageSelection
 
 LEGACY_CONTEXT_ATTRIBUTE = "getHotkeysContext"
+STOCK_UNKNOWN_EMULATOR = "gow-native-absent"
+STOCK_LOOKUP_REFUSAL = "Stock launcher rejected the unknown emulator"
+STOCK_LOOKUP_MAX_BYTES = 64 * 1024
+_LEGACY_LOOKUP_EXIT = 250
+_NATIVE_LOOKUP_EXIT = 203
 
 
 @dataclass(frozen=True)
@@ -25,6 +31,45 @@ class StockContract:
         """Return the inspected stock executable, never an executable-name guess."""
         return (
             "/usr/bin/emulatorlauncher" if self.legacy else "/usr/bin/batocera-launch"
+        )
+
+    def rejects_unknown_emulator(self, output: bytes, returncode: object) -> bool:
+        """Match the original stock lookup exception and wait code for this release.
+
+        The caller must supply the complete bounded output of the original child,
+        invoked with ``STOCK_UNKNOWN_EMULATOR``. A substring anywhere in that
+        output, or a wait status by itself, does not identify a lookup refusal.
+        """
+        if not output or len(output) > STOCK_LOOKUP_MAX_BYTES:
+            return False
+        terminal = output.rstrip(b"\r\n")
+        if self.legacy:
+            return (
+                type(returncode) is int
+                and returncode == _LEGACY_LOOKUP_EXIT
+                and re.search(
+                    rb"(?:\A|\n)configgen\.exceptions\.BatoceraException: "
+                    rb"No generator found for emulator "
+                    + STOCK_UNKNOWN_EMULATOR.encode("ascii")
+                    + rb"(?:\r?\n\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}"
+                    rb" DEBUG \(emulatorlauncher\.py:\d+\):launch "
+                    rb"Exiting configgen with status 250)?\Z",
+                    terminal,
+                )
+                is not None
+            )
+        return (
+            type(returncode) is int
+            and returncode == _NATIVE_LOOKUP_EXIT
+            and re.search(
+                rb"(?:\A|\n)    \| batocera_launch\.exceptions\.UnknownEmulator\r?\n"
+                rb"    \+------------------------------------"
+                rb"(?:\r?\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[DEBUG  \]"
+                rb" \(batocera_launch\.launch:launch:\d+\):"
+                rb" Exiting batocera-launch with status 203)?\Z",
+                terminal,
+            )
+            is not None
         )
 
     @property

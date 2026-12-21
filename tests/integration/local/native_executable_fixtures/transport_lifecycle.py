@@ -38,7 +38,12 @@ from batocera_gow.runtime import native_stock_lifecycle as stock
 from batocera_gow.runtime import native_transport_diagnostic as diagnostic
 from batocera_gow.runtime import stock_shortcut_service as shortcut
 from batocera_gow.runtime import udev_input as udev_module
-from batocera_gow.runtime.input_transport import EventNode, OwnedProcess, Source
+from batocera_gow.runtime.input_transport import (
+    EventNode,
+    OwnedProcess,
+    Source,
+    node_identity,
+)
 from batocera_gow.runtime.native_gamepad import SessionGamepad
 from batocera_gow.runtime.selection import LEGACY_SELECTION
 from batocera_gow.runtime.stock_hotkeys import confine_service, connect_completion
@@ -50,6 +55,7 @@ from tests.integration.local.native_executable_fixtures.shortcut_control import 
 from tests.integration.local.native_executable_fixtures.transport_admission import (
     KernelPad,
     install_peer,
+    legacy_dispatch_command,
 )
 
 MODULE = "tests.integration.local.native_executable_fixtures.transport_lifecycle"
@@ -111,6 +117,7 @@ class Kernel(ProtocolKernel):
         self.source = Device(91, self.directory / "reader", root / "kernel/input91")
         self.real_mknod = os.mknod
         self.final = Device(92, root / "event92", root / "kernel/input92")
+        self.pointer_pad: Device | None = None
         self.devices: tuple[Device, ...] = (self.source, self.final)
         self.extra = root / "extra-input"
         self.extra.write_bytes(b"foreign modeled input")
@@ -191,6 +198,10 @@ class Kernel(ProtocolKernel):
         """Write actual input_event bytes from the independent stock/kernel model."""
         device.held = [code] if value else []
         data = EVENT.pack(0, 0, 1, code, value)
+        self._send_event(device, data)
+
+    @staticmethod
+    def _send_event(device: Device, data: bytes) -> None:
         for descriptor in device.writers:
             with suppress(BrokenPipeError):
                 os.write(descriptor, data)
@@ -198,15 +209,23 @@ class Kernel(ProtocolKernel):
     def edge(self, kind: int, code: int, value: int) -> None:
         """Model the fixed stock Guide+B binding, not a requested phase result."""
         self.trace.append([kind, code, value])
+        if self.pointer_pad is not None:
+            self.emit(self.pointer_pad, code, value)
         if value:
             self.pad_held.add(code)
         else:
             self.pad_held.discard(code)
         if code == 304 and 316 in self.pad_held and not self.source.removed:
             self.emit(self.source, 139, value)
-            self.emit(self.final, 57, value)
+            self.emit(self.final, 57 if self.pointer_pad is None else 272, value)
             if self.mode == "duplicate-normal" and value:
                 self.emit(self.final, 57, value)
+
+    def commit_pointer(self) -> None:
+        """Commit the modeled kernel's frames only on the original SYN request."""
+        if self.pointer_pad is not None:
+            for device in self.devices:
+                self._send_event(device, EVENT.pack(0, 10, 0, 0, 0))
 
     def stream(self, device: Device) -> int:
         """Create one real nonblocking event stream for the modeled device."""
@@ -345,8 +364,9 @@ class Kernel(ProtocolKernel):
             raise FileNotFoundError(name)
         return device.event.name, device.devt
 
-    def bits(self, descriptor: int, request: int, _size: int) -> list[int]:
+    def bits(self, descriptor: int, request: int, size: int) -> list[int]:
         """Return independent capability/held state for a real input stream."""
+        del size
         self.update()
         device = self.streams[self.physical_identity(self.real_fstat(descriptor))]
         if request == 0x80804521:
@@ -533,10 +553,27 @@ class Kernel(ProtocolKernel):
         kernel = self
 
         class Pad(KernelPad):
+            def __init__(self, *, gid: int, root: Path) -> None:
+                super().__init__(gid=gid, root=root)
+                self.source = None
+                if kernel.mode == "pointer-observation":
+                    device = Device(90, self.path, root / "kernel/input90")
+                    kernel.pointer_pad = device
+                    kernel.devices = (*kernel.devices, device)
+                    source = object.__new__(Source)
+                    source.node = kernel.node_type()(device.event, device.devt, gid)
+                    self.source = source
+                    self.identity = node_identity(os.fstat(self.descriptor))
+
             @override
             def write(self, etype: int, code: int, value: int, /) -> None:
                 super().write(etype, code, value)
                 kernel.edge(etype, code, value)
+
+            @override
+            def syn(self) -> None:
+                super().syn()
+                kernel.commit_pointer()
 
         return Pad
 
@@ -783,6 +820,9 @@ def display(
     executable = str(Path(sys.executable).resolve())
     confine_service(uid=1000, gid=1000, groups=[1000])
     children: list[subprocess.Popen[bytes]] = []
+    command = ["/usr/bin/python3", str(installed)]
+    if "LEGACY_FIXTURE_ROOT" not in os.environ:
+        command.extend(("peer", str(endpoint)))
     exit_status, exit_signal = 0, 0
     peer_failures: list[int | None] = []
     with socket.socket(fileno=channel_fd) as channel:
@@ -790,7 +830,7 @@ def display(
         try:
             children.extend(
                 subprocess.Popen(  # noqa: S603 - installed owned receiver bytes under the resolved fixture interpreter.
-                    ["/usr/bin/python3", str(installed), "peer", str(endpoint)],
+                    command,
                     executable=executable,
                     env=dict(
                         os.environ,
@@ -1115,7 +1155,8 @@ class LegacyKernel(Kernel):
         return super()._info(info)
 
     @override
-    def bits(self, descriptor: int, request: int, _size: int) -> list[int]:
+    def bits(self, descriptor: int, request: int, size: int) -> list[int]:
+        del size
         self.update()
         device = self.streams[self.physical_identity(self.real_fstat(descriptor))]
         if request in (0x80604521, 0x80804521):
@@ -1259,14 +1300,17 @@ class LegacyProcesses(Processes):
                     LEGACY_FIXTURE_HELPER_FD=str(creator),
                     LEGACY_FIXTURE_FINAL_PID=str(kernel.final.process.pid),
                     LEGACY_FIXTURE_HELPER_EXEC=(shutil.which("sleep") or "")
-                    if kernel.mode == "helper-exec"
+                    if kernel.mode.startswith("helper-exec")
                     else "",
                 ),
                 stdin=stdin,
                 stdout=stdout,
             )
             kernel.helper.process = process
-            kernel.helper.held = [139]
+            kernel.helper.held = {
+                "helper-exec-neutral": [],
+                "helper-exec-extra-key": [42, 139],
+            }.get(kernel.mode, [139])
             kernel.sysname(creator)
             kernel.record_delivery(1)
             return process
@@ -1295,11 +1339,7 @@ class LegacyRun:
         self.pidfile = fixture.root / "hotkeygen.pid"
         fixture.service.close()
         self.owner = supervisor.Broker(
-            command=[
-                str(fixture.root / "entrypoint.sh"),
-                "/usr/bin/python3",
-                str(fixture.installed),
-            ],
+            command=legacy_dispatch_command(fixture.root),
             identity=(1000, 1000),
             process_factory=broker_module.start_process,
             monotonic=time.monotonic,
@@ -1400,7 +1440,7 @@ class LegacyRun:
             message = "Wrong actual helper process"
             raise RuntimeError(message)
         if (
-            self.kernel.mode == "helper-exec"
+            self.kernel.mode.startswith("helper-exec")
             and "helper_exec" not in self.fixture.result
         ):
             before = keyboard.process_receipt(process)
@@ -1770,13 +1810,13 @@ class LifecycleFixture:
         patches.setattr(Path, "samefile", self.samefile)
         patches.setattr(
             keyboard,
-            "_native_init_identity",
+            "native_init_identity",
             fixture_init_identity,
         )
         patches.setattr(diagnostic, "HOME", self.root / "home")
         patches.setattr(diagnostic, "RUNTIME_ROOT", self.root)
         patches.setattr(diagnostic, "CONTEXT_PATH", self.root / "context")
-        patches.setattr(diagnostic, "_bits", self.kernel.bits)
+        patches.setattr(diagnostic, "read_ioctl_bits", self.kernel.bits)
         patches.setattr(diagnostic, "sysname", self.kernel.sysname)
         patches.setattr(
             diagnostic, "stock_details", lambda *_args, **_kwargs: self.kernel.details()
@@ -1787,8 +1827,8 @@ class LifecycleFixture:
         patches.setattr(shortcut, "EventNode", self.kernel.node_type())
         patches.setattr(shortcut, "UdevPublisher", self.kernel.publisher_type())
         patches.setattr(shortcut, "SessionGamepad", self.kernel.pad_type())
-        patches.setattr(shortcut, "_monitor", self.kernel.monitor)
-        patches.setattr(shortcut, "_bits", self.kernel.bits)
+        patches.setattr(shortcut, "open_udev_monitor", self.kernel.monitor)
+        patches.setattr(shortcut, "read_ioctl_bits", self.kernel.bits)
         patches.setattr(shortcut, "sysname", self.kernel.sysname)
         patches.setattr(shortcut, "device_identity", self.kernel.device_identity)
         patches.setattr(shortcut, "subprocess", self.processes)
@@ -1909,6 +1949,26 @@ class LifecycleFixture:
             finally:
                 os.close(copy)
 
+    def _pointer_case(self) -> None:
+        selected = "stock_context_pointer_button"
+        self.service.diagnostic_env["GOW_INPUT_TRIAL_CASE"] = selected
+        self.drive({"command": "suite-pad", "operation": "create"})
+        self.drive({"command": "start"})
+        edge = {"command": "suite-pad", "operation": "edge", "type": 1}
+        syn: dict[str, object] = {"command": "suite-pad", "operation": "syn"}
+        self.result["arm"] = self.drive(
+            {**edge, "code": 316, "value": 1, "observe_pointer": True}
+        )
+        self.drive({**edge, "code": 304, "value": 1})
+        self.drive(syn)
+        self.result["pre_release"] = self.drive({**edge, "code": 304, "value": 0})
+        self.drive({**edge, "code": 316, "value": 0})
+        self.drive(syn)
+        self.result["finish"] = self.drive(
+            {"command": "suite-pad", "operation": "pointer-finish"}
+        )
+        self.result["edges"] = self.kernel.trace.copy()
+
     def _cases(self, resources: ExitStack) -> bytes:
         self.drive({"command": "suite-pad", "operation": "create"})
         self.drive({"command": "start"})
@@ -1969,9 +2029,7 @@ class LifecycleFixture:
         original_start = self.compositor_pin.start
         self.compositor_pin.start += 1
         try:
-            labwc_session._owned_compositor_live(  # noqa: SLF001 - retain real kernel observation while supplying a stale recorded start.
-                self.compositor, self.compositor_pin
-            )
+            labwc_session.owned_compositor_live(self.compositor, self.compositor_pin)
         except RuntimeError as error:
             stale_refusal: str | None = str(error)
         else:
@@ -1987,9 +2045,7 @@ class LifecycleFixture:
         self.processes.children.append(replacement)
         resources.callback(cleanup_process, replacement)
         try:
-            labwc_session._owned_compositor_live(  # noqa: SLF001 - an actual different owned child cannot replace the pinned compositor.
-                replacement, self.compositor_pin
-            )
+            labwc_session.owned_compositor_live(replacement, self.compositor_pin)
         except RuntimeError as error:
             replacement_refusal: str | None = str(error)
         else:
@@ -2006,7 +2062,7 @@ class LifecycleFixture:
         )
         self.compositor.wait(timeout=3)
         try:
-            settled: bool | None = labwc_session._owned_compositor_live(  # noqa: SLF001 - run the actual exit guard, never an echoed phase result.
+            settled: bool | None = labwc_session.owned_compositor_live(
                 self.compositor, self.compositor_pin
             )
         except RuntimeError as error:
@@ -2021,7 +2077,9 @@ class LifecycleFixture:
                 self.log.open(encoding="utf-8") as stream,
                 redirect_stderr(wait_stderr),
             ):
-                wait_status = labwc_session._wait_compositor(self.compositor, stream)  # noqa: SLF001 - preserve the production status collector after the actual poll/exit race.
+                wait_status = labwc_session.wait_for_compositor_exit(
+                    self.compositor, stream
+                )
         self.service.tick()
         self.result["completed_exit"] = {
             "returncode": self.compositor.returncode,
@@ -2124,13 +2182,16 @@ class LifecycleFixture:
         primary: BaseException | None = None
         cleanup_errors: list[BaseException] = []
         try:
-            raw = self._cases(resources)
-            if self.mode in (
-                "completed-exit",
-                "completed-nonzero",
-                "completed-signal",
-            ):
-                self._completed_exit(resources, raw)
+            if self.mode == "pointer-observation":
+                self._pointer_case()
+            else:
+                raw = self._cases(resources)
+                if self.mode in (
+                    "completed-exit",
+                    "completed-nonzero",
+                    "completed-signal",
+                ):
+                    self._completed_exit(resources, raw)
         except BaseException as error:
             primary = error
             raise

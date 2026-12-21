@@ -3,24 +3,32 @@
 import base64
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from batocera_gow.host.parent_input_remote import collect_files
+from batocera_gow.host.native_remote import record
+from batocera_gow.host.native_request import Exchange, RequestError, exchange
+from batocera_gow.host.parent_input_remote import collect_files, failure_record, strings
 
 
 def main() -> int:
-    """Execute transferred tests, retaining independent image and cleanup inputs."""
-    request = json.load(sys.stdin)
+    """Run only selected real pytest leaves and retain independent inner settlement."""
+    request = record(json.load(sys.stdin))
+    selected = strings(request.get("selected_cases"))
     fault = sys.argv[1]
     with tempfile.TemporaryDirectory(prefix="parent-gate-transport-") as temporary:
         root = Path(temporary)
-        for name, encoded in request["files"].items():
+        for name, encoded in record(request["files"]).items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(base64.b64decode(encoded, validate=True))
+            path.write_bytes(base64.b64decode(str(encoded), validate=True))
+        fixture_data = root / "tests/integration/runtime/executable_fixtures"
+        if "fixture_manifest" in request:
+            (fixture_data / "integration-manifest.json").write_text(
+                json.dumps(request["fixture_manifest"]),
+                encoding="utf-8",
+            )
         image = "sha256:" + ("b" if fault == "wrong-image" else "a") * 64
         build = ("e" if fault == "wrong-build" else "f") * 32
         inspection = root / "inspection.json"
@@ -35,7 +43,7 @@ def main() -> int:
         )
         evidence = root / "evidence"
         evidence.mkdir()
-        driver_name = "gow-parent-pytest-" + request["owner"]
+        driver_name = "gow-parent-pytest-" + str(request["owner"])
         (evidence / "driver-resources.json").write_text(
             json.dumps(
                 {
@@ -76,49 +84,84 @@ def main() -> int:
         )
         resource = root / "owned-driver"
         resource.mkdir()
+        failure: RequestError | None = None
+        process: Exchange
         try:
-            process = subprocess.run(  # noqa: S603 - finite maintained external pytest fixture.
-                [
+            process = exchange(
+                command=[
                     sys.executable,
                     "-m",
                     "pytest",
                     "-c",
                     "/dev/null",
                     "-q",
+                    "--capture=no",
                     "--rootdir=" + str(root),
                     "--junitxml=" + str(evidence / "parent-input.xml"),
                     "--basetemp=" + str(evidence / "cases"),
-                    "tests/integration/runtime/test_parent_input.py",
+                    *(
+                        "tests/integration/runtime/test_parent_input.py::" + case
+                        for case in selected
+                    ),
                 ],
+                payload=b"",
                 cwd=root,
-                env=environment,
-                capture_output=True,
-                timeout=60,
-                check=False,
+                environment=environment,
+                timeout=min(60, float(str(request.get("scenario_seconds", 60)))),
+                max_response_bytes=1024**2,
             )
+        except RequestError as error:
+            failure = error
+            process = error.exchange
         finally:
             resource.rmdir()
+        settlement = {
+            **process.facts,
+            "source_role": "owned-parent-driver",
+            "payload_received": (evidence / "parent-input.xml").is_file(),
+            "selected_cases": selected,
+        }
+        (evidence / "pytest.stdout").write_bytes(process.stdout)
+        (evidence / "pytest.stderr").write_bytes(process.stderr)
+        (evidence / "parent-driver-settlement.json").write_text(
+            json.dumps(settlement, sort_keys=True),
+            encoding="utf-8",
+        )
         files = collect_files(evidence)
         if fault == "traversal":
             files["../foreign.json"] = base64.b64encode(b"{}").decode()
         if fault == "collision":
             files["parent-input-launch.json"] = base64.b64encode(b"{}").decode()
-        json.dump(
-            {
-                "exit_code": None if fault == "missing-exit" else process.returncode,
-                "files": files,
-                "cleanup_complete": not resource.exists()
-                and not list(evidence.rglob("owned-resource")),
-                "retained_remote_root": None,
-                "runner": {
-                    "name": driver_name,
-                    "image": image,
-                    "build_id": build,
-                    "absent": not resource.exists(),
-                },
+        result: dict[str, object] = {
+            "exit_code": None
+            if fault == "missing-exit"
+            else process.facts.get("returncode"),
+            "files": files,
+            "cleanup_complete": not resource.exists()
+            and not list(evidence.rglob("owned-resource")),
+            "retained_remote_root": None,
+            "runner": {
+                "name": driver_name,
+                "image": image,
+                "build_id": build,
+                "absent": not resource.exists(),
             },
-            sys.stdout,
-        )
+        }
+        sys.stderr.buffer.write(b"parent-transport-private\x00\xff\n")
+        if failure is not None:
+            json.dump(
+                {
+                    "ok": False,
+                    "private_failure": {
+                        **failure_record(failure, operation="fixture-parent-driver"),
+                        **result,
+                        "process_settlement": settlement,
+                    },
+                },
+                sys.stdout,
+            )
+            return 1
+        json.dump({"ok": True, "result": result}, sys.stdout)
     return 0
 
 

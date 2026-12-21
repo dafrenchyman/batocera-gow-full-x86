@@ -95,8 +95,10 @@ def nvidia_payload(appliance: RootedPaths) -> RootedPaths:
     return appliance
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_nvidia_selectors_separate_loaders_and_preserve_vendor_inputs(
     nvidia_payload: RootedPaths,
+    debug: str,
 ) -> None:
     """Publish private selectors and architecture links without rewriting drivers."""
     paths = nvidia_payload
@@ -106,6 +108,7 @@ def test_nvidia_selectors_separate_loaders_and_preserve_vendor_inputs(
         path: path.read_bytes() for path in paths("/usr/nvidia/share").rglob("*.json")
     }
     env = {
+        "GOW_DEBUG": debug,
         "LD_LIBRARY_PATH": "/stock/application",
         "LD_PRELOAD": "/stock/interposer.so",
         "GOW_BRIDGE_LIBRARY_PATH": "/bridge/lib",
@@ -128,6 +131,7 @@ def test_nvidia_selectors_separate_loaders_and_preserve_vendor_inputs(
         f"{directory}/injected-cuda/$LIB/libGLX_nvidia.so.0:/stock/interposer.so"
     )
     for environment in (bridge, application):
+        assert environment["GOW_DEBUG"] == debug
         assert environment["GOW_FIXTURE_LABEL"] == "fixture-session"
         assert environment["__GLX_VENDOR_LIBRARY_NAME"] == "nvidia"
         assert environment["VK_DRIVER_FILES"] == str(directory / "nvidia-vulkan.json")
@@ -152,8 +156,9 @@ def test_nvidia_selectors_separate_loaders_and_preserve_vendor_inputs(
     assert {path: path.read_bytes() for path in inputs} == inputs
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_native_gpu_environment_keeps_cuda_without_global_glx_interposition(
-    nvidia_payload: RootedPaths, monkeypatch: pytest.MonkeyPatch
+    nvidia_payload: RootedPaths, monkeypatch: pytest.MonkeyPatch, debug: str
 ) -> None:
     """Native GLES keeps real vendor selection without shadowing GLVND symbols."""
     paths = nvidia_payload
@@ -170,6 +175,7 @@ def test_native_gpu_environment_keeps_cuda_without_global_glx_interposition(
 
     monkeypatch.setattr(labwc_session, "select_gpu", gpu_pair)
     original = {
+        "GOW_DEBUG": debug,
         "LD_PRELOAD": "/operator/interposer.so",
         "LD_LIBRARY_PATH": "/stock/application",
         "WLR_RENDER_DRM_DEVICE": "/dev/dri/renderD128",
@@ -188,6 +194,7 @@ def test_native_gpu_environment_keeps_cuda_without_global_glx_interposition(
         f"{directory}/injected-cuda/$LIB/libcuda.so.1:/operator/interposer.so"
     )
     assert application["__GLX_VENDOR_LIBRARY_NAME"] == "nvidia"
+    assert application["GOW_DEBUG"] == debug
     assert application["LD_LIBRARY_PATH"].endswith(":/stock/application")
     assert application["WLR_RENDER_DRM_DEVICE"] == "/dev/dri/renderD128"
     assert original["LD_PRELOAD"] == "/operator/interposer.so"
@@ -685,7 +692,10 @@ def test_native_client_synchronizes_before_timing_and_stock_exec(
     selection = profile_selection("batocera-v44-v3")
     command = [sys.executable, str(EXECUTABLE_FIXTURES / "native_output_consumer.py")]
     # Exercise the native startup boundary without entering the privileged launcher.
-    assert runtime._native_client(command, native_client, selection) == 0  # noqa: SLF001
+    status = runtime.run_native_client(
+        command=command, env=native_client, selection=selection
+    )
+    assert status == 0
     observed = json.loads((tmp_path / "consumer.json").read_text(encoding="utf-8"))
     current = observed["outputs"][0]["modes"][0]
     assert (current["width"], current["height"], current["refresh"]) == (1920, 1080, 0)
@@ -828,7 +838,7 @@ def test_native_client_refuses_bad_output_before_timing_or_child(
         after[0]["position"]["x"] = 9
         next_path.write_text(json.dumps(after), encoding="utf-8")
     with pytest.raises(RuntimeError):
-        runtime._native_client(  # noqa: SLF001 - native startup refusal is the boundary under test.
+        runtime.run_native_client(
             command=[
                 sys.executable,
                 str(EXECUTABLE_FIXTURES / "native_output_consumer.py"),
@@ -895,7 +905,7 @@ def test_native_client_admission_failure_never_queries_or_launches(
     config = tmp_path / "home/userdata/system/batocera.conf"
     before = config.read_bytes()
     with pytest.raises((RuntimeError, ValueError)):
-        runtime._native_client(  # noqa: SLF001 - native admission is the boundary under test.
+        runtime.run_native_client(
             command=[
                 sys.executable,
                 str(EXECUTABLE_FIXTURES / "native_output_consumer.py"),

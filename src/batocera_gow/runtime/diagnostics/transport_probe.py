@@ -44,6 +44,7 @@ from typing import (
     runtime_checkable,
 )
 
+from batocera_gow.runtime.integration_cases import RECEIVER_CASES
 from batocera_gow.runtime.native_diagnostics import (
     Desktop,
     DiagnosticError,
@@ -56,7 +57,8 @@ from batocera_gow.runtime.native_gamepad import SessionPad
 from batocera_gow.runtime.resources import publish_json
 
 if TYPE_CHECKING:
-    from ctypes import _CDataType
+    # Match the inherited ctypes structure fields; no public alias exists.
+    from ctypes import _CDataType  # pyright: ignore[reportPrivateUsage]
     from types import ModuleType
 
     from batocera_gow.runtime.input_transport import OwnedProcess
@@ -67,13 +69,6 @@ CONTEXT = Path("/var/run/hotkeygen.context")
 EVMAPY = Path("/var/run/evmapy")
 HOLD = 0.25
 TIMEOUT = 12.0
-RECEIVER_CASES = (
-    "stock_combo_exit_held_and_pointer_reset",
-    "stock_context_pointer_button",
-    "context_switch_without_shortcut_leakage",
-    "held_graceful_source_removal_and_recreation",
-    "stock_command_once_per_stock_release",
-)
 KEY_PRESS = 2
 KEY_RELEASE = 3
 BUTTON_PRESS = 4
@@ -153,6 +148,7 @@ class ScenarioEvidence(CollectedEvents, total=False):
     command_count_after_release: int
     command_count_while_held_again: int
     command_count_after_source_removal: int
+    pointer_observation: dict[str, object]
 
 
 class CaseRow(ScenarioEvidence):
@@ -598,7 +594,7 @@ class Receiver:
             time.sleep(0.005)
 
     def reset_pointer(self) -> None:
-        """Warp inside the owned window and discard only the settling events."""
+        """Warp and drain before a legacy or combined receiver assertion."""
         self.x.XWarpPointer(self.display, 0, self.window, 0, 0, 0, 0, 200, 200)
         self.x.XSync(self.display, 0)
         self.collect(0.05)
@@ -1521,9 +1517,12 @@ class Probe:
                 "stock exit pointer reset did not precede chord",
             )
 
+    def _prepare_pointer_button(self) -> None:
+        self.active_receiver().reset_pointer()
+
     def pointer_button(self, row: CaseRow) -> None:
         """Require a single held BTN_LEFT click with no shortcut-key leakage."""
-        self.active_receiver().reset_pointer()
+        self._prepare_pointer_button()
         self.combo(self.code("BTN_SOUTH"), pressed=True)
         try:
             self.active_receiver().until(

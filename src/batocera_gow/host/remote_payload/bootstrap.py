@@ -8,8 +8,12 @@ from pathlib import Path
 
 
 def main() -> None:
-    """Materialize only checked source, never stdin requests, in temporary storage."""
-    archive = base64.b64decode(sys.argv[1], validate=True)
+    """Read bounded checked source first; leave the private JSON request on stdin."""
+    encoded = sys.stdin.buffer.readline(4 * 1024**2 + 1)
+    if not encoded.endswith(b"\n") or len(encoded) > 4 * 1024**2:
+        message = "Invalid checked source frame"
+        raise ValueError(message)
+    archive = base64.b64decode(encoded[:-1], validate=True)
     with tempfile.TemporaryDirectory(prefix="gow-remote-") as directory:
         path = Path(directory) / "source.zip"
         path.write_bytes(archive)

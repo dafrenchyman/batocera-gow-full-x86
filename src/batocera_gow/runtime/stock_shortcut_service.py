@@ -36,7 +36,12 @@ from .input_transport import (
 )
 from .native_diagnostics import stock_shortcut_inspection
 from .native_gamepad import SessionGamepad
-from .native_keyboard import UdevMonitor, _bits, _monitor, process_receipt
+from .native_keyboard import (
+    UdevMonitor,
+    open_udev_monitor,
+    process_receipt,
+    read_ioctl_bits,
+)
 from .native_ordinary import COMPLETION_TIMEOUT, ROUTE_NAME, load_route
 from .native_stock_lifecycle import StockGameLifecycle, command_line, stock_details
 from .native_transport_diagnostic import (
@@ -45,6 +50,7 @@ from .native_transport_diagnostic import (
     transport_binding,
 )
 from .resources import RUNTIME_ROOT
+from .transport_input_events import PointerButtonObservation
 from .udev_input import UdevPublisher
 
 ROOT = Path("/run/gow-full-x86-native")
@@ -57,6 +63,11 @@ PAIR_SIZE = 2
 CHORD_REQUEST_SECONDS = 5
 CHORD_HOLD_SECONDS = 0.25
 CHORD_OBSERVE_SECONDS = 1.0
+POINTER_CASE = "stock_context_pointer_button"
+POINTER_FINISH_SECONDS = 0.25
+_POINTER_SOUTH = 304
+_SUITE_EDGE_FIELDS = {"command", "operation", "type", "code", "value"}
+_POINTER_EDGE_FIELDS = _SUITE_EDGE_FIELDS | {"observe_pointer"}
 
 
 def _pairs(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -495,7 +506,7 @@ class StockShortcutGeneration:
     def start(self) -> dict[str, object]:
         """Confine first; publish during the real constructor, then authorize run."""
         self.guard()
-        self.monitor = _monitor()
+        self.monitor = open_udev_monitor()
         self.grant = PrivateGrant(self.root, self.uid, self.gid)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.channel = parent
@@ -629,8 +640,8 @@ class StockShortcutGeneration:
             message = "Stock UInput returned a foreign or missing shortcut target"
             raise RuntimeError(message)
         keys, relative = (
-            _bits(self.reader, 0x80804521, 128),
-            _bits(self.reader, 0x80804522, 128),
+            read_ioctl_bits(descriptor=self.reader, request=0x80804521, size=128),
+            read_ioctl_bits(descriptor=self.reader, request=0x80804522, size=128),
         )
         if keys != self.events["1"] or relative != self.events["2"]:
             message = (
@@ -685,8 +696,12 @@ class StockShortcutGeneration:
             msg = "Ordinary route is missing its actual source or final"
             raise RuntimeError(msg)
         final_events = {
-            "1": _bits(self.final.reader, 0x80804521, 128),
-            "2": _bits(self.final.reader, 0x80804522, 128),
+            "1": read_ioctl_bits(
+                descriptor=self.final.reader, request=0x80804521, size=128
+            ),
+            "2": read_ioctl_bits(
+                descriptor=self.final.reader, request=0x80804522, size=128
+            ),
         }
         if final_events["2"] != [0, 1, 8] or any(
             not set(codes) <= set(final_events[kind])
@@ -1096,7 +1111,9 @@ class StockShortcutGeneration:
                 raise RuntimeError(message)
             deadline = time.monotonic() + STOP_TIMEOUT
             while self.final.reader is not None:
-                final_keys = _bits(self.final.reader, 0x80804518, 128)
+                final_keys = read_ioctl_bits(
+                    descriptor=self.final.reader, request=0x80804518, size=128
+                )
                 if not final_keys:
                     return
                 if time.monotonic() >= deadline:
@@ -1189,6 +1206,7 @@ class StockShortcutService:
         )
         self.pad: SessionGamepad | None = None
         self.pad_owner: OwnedProcess | None = None
+        self.pointer_observation: PointerButtonObservation | None = None
         self.path = root / "shortcut-control"
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         lock = os.open(
@@ -1363,6 +1381,8 @@ class StockShortcutService:
             current, _start = process_stat(current)
 
     def _close_pad(self) -> None:
+        if self.pointer_observation is not None:
+            self.pointer_observation.close()
         try:
             if self.pad is not None:
                 pad, self.pad = self.pad, None
@@ -1371,6 +1391,76 @@ class StockShortcutService:
             if self.pad_owner is not None:
                 self.pad_owner.close()
                 self.pad_owner = None
+
+    def _arm_pointer(self, peer: OwnedProcess) -> None:
+        """Open the three case-owned inputs before the original Guide write."""
+        pad = self.pad
+        if not self._pointer_receiver(peer) or self.pad_owner is None or pad is None:
+            message = "Pointer observation requires the selected receiver and its pad"
+            raise PermissionError(message)
+        if self.pointer_observation is not None:
+            return
+        source, active = pad.source, self.active
+        self.pointer_observation = PointerButtonObservation(
+            {
+                "pad": source.node if source is not None else None,
+                "shortcut": active.node if active is not None else None,
+                "final": self.final.node,
+            }
+        )
+
+    def _pointer_receiver(self, peer: OwnedProcess) -> bool:
+        return (
+            self.diagnostic_env.get("GOW_INPUT_TRIAL_CASE") == POINTER_CASE
+            and self.receiver_owner is not None
+            and (peer.pid, peer.start)
+            == (self.receiver_owner.pid, self.receiver_owner.start)
+        )
+
+    def _finish_pointer(self) -> dict[str, object]:
+        trace = self.pointer_observation
+        if trace is None:
+            return {"status": "not-armed"}
+        try:
+            return {
+                "status": "collected",
+                "armed": trace.armed,
+                "after_action": trace.collect(),
+            }
+        finally:
+            trace.close()
+
+    def _suite_edge(
+        self, peer: OwnedProcess, pad: SessionGamepad, request: Mapping[str, object]
+    ) -> dict[str, object]:
+        observe = (
+            request.keys() == _POINTER_EDGE_FIELDS
+            and request.get("observe_pointer") is True
+        )
+        if request.keys() != _SUITE_EDGE_FIELDS and not observe:
+            msg = "Invalid fixed suite pad operation"
+            raise ValueError(msg)
+        kind, code, value = request["type"], request["code"], request["value"]
+        if type(kind) is not int or type(code) is not int or type(value) is not int:
+            msg = "Fixed suite pad edges require numeric values"
+            raise ValueError(msg)
+        if observe:
+            if (kind, code, value) != (1, pad.definition["guide_code"], 1):
+                msg = "Pointer observation must precede the original Guide edge"
+                raise ValueError(msg)
+            self._arm_pointer(peer)
+        trace = self.pointer_observation
+        before_release = (
+            trace.collect()
+            if trace is not None and (kind, code, value) == (1, _POINTER_SOUTH, 0)
+            else None
+        )
+        pad.edges.edge(kind=kind, code=code, value=value)
+        state = pad.state()
+        if trace is not None and before_release is not None:
+            state["pointer_before_release"] = before_release
+            state["pointer_armed"] = trace.armed
+        return state
 
     def _suite(  # noqa: C901, PLR0912 - enforce each fixed-pad operation's exact request and current owner.
         self, peer: OwnedProcess, request: Mapping[str, object]
@@ -1396,19 +1486,14 @@ class StockShortcutService:
         if self.pad is None:
             msg = "Fixed suite pad is absent"
             raise RuntimeError(msg)
-        if operation == "edge" and set(request) == {
-            "command",
-            "operation",
-            "type",
-            "code",
-            "value",
-        }:
-            kind, code, value = request["type"], request["code"], request["value"]
-            if type(kind) is not int or type(code) is not int or type(value) is not int:
-                msg = "Fixed suite pad edges require numeric values"
-                raise ValueError(msg)
-            self.pad.edges.edge(kind=kind, code=code, value=value)
-        elif set(request) == {"command", "operation"} and operation in (
+        if operation == "pointer-finish" and set(request) == {"command", "operation"}:
+            if not self._pointer_receiver(peer):
+                msg = "Pointer observation belongs to the selected receiver"
+                raise PermissionError(msg)
+            return self._finish_pointer()
+        if operation == "edge":
+            return self._suite_edge(peer, self.pad, request)
+        if set(request) == {"command", "operation"} and operation in (
             "syn",
             "neutral",
             "close",
@@ -1474,7 +1559,7 @@ class StockShortcutService:
         event = struct.Struct("llHHi")
         descriptor = self.final.node.open()
         try:
-            if _bits(descriptor, 0x80604518, 96):
+            if read_ioctl_bits(descriptor=descriptor, request=0x80604518, size=96):
                 msg = "Final keyboard is not neutral before ordinary chord"
                 raise RuntimeError(msg)
             guide = self.pad.definition["guide_code"]
@@ -1503,7 +1588,9 @@ class StockShortcutService:
                         if kind == 1:
                             events.append([kind, code, value])
                 self.check()
-            neutral = not _bits(descriptor, 0x80604518, 96)
+            neutral = not read_ioctl_bits(
+                descriptor=descriptor, request=0x80604518, size=96
+            )
             after, admission_after = self.stock.final_state()
             if (
                 events != expected
@@ -1784,7 +1871,10 @@ class StockShortcutService:
 
 
 def request(
-    value: Mapping[str, object], path: Path = ROOT / "shortcut-control"
+    value: Mapping[str, object],
+    path: Path = ROOT / "shortcut-control",
+    *,
+    timeout: float = CHORD_REQUEST_SECONDS,
 ) -> dict[str, object]:
     """Call the fixed session-owned pad/lifecycle protocol with root authentication.
 
@@ -1792,7 +1882,7 @@ def request(
     missing reply raises; stock ignoring script exit never implies acceptance.
     """
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
-        connection.settimeout(CHORD_REQUEST_SECONDS)
+        connection.settimeout(timeout)
         connection.connect(str(path))
         pid, uid, _gid = struct.unpack(
             "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)

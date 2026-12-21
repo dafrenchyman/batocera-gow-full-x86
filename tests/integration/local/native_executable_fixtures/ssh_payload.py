@@ -8,11 +8,12 @@ import sys
 
 def main() -> None:
     """Replace this adapter with the isolated, unchanged transport payload."""
-    payload = shlex.split(sys.argv[-1])[-1]
+    command = shlex.split(sys.argv[-1])
+    payload = command[command.index("-c") :]
     # SSH source delivery is the production boundary under test, not fixture code.
     # Exec the exact test interpreter with the shipped isolated SSH payload.
     os.execv(  # noqa: S606
-        sys.executable, [sys.executable, "-I", "-B", "-c", payload]
+        sys.executable, [sys.executable, "-I", "-B", *payload]
     )
 
 

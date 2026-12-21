@@ -1,3 +1,6 @@
+# pyright: reportImportCycles=false
+# The resolution collector re-enters runtime only through deferred ready-state
+# imports in native_diagnostics/native_frontend, after session APIs initialize.
 """Own stock LabWC with native parent input and one stock final evdev source."""
 
 import errno
@@ -21,9 +24,11 @@ from .input_transport import (
     Source,
     final_input_descriptors,
     live,
+    process_stat,
     sysname,
     write_status,
 )
+from .integration_cases import native_session_command
 from .native_diagnostics import (
     bus_connection_identity,
     native_keyboard_inspection,
@@ -31,6 +36,7 @@ from .native_diagnostics import (
 )
 from .native_keyboard import KeyboardDiagnostic, prepare_keyboard_inspection
 from .native_transport_diagnostic import TRANSPORT_MODE
+from .project_debug import debug_value
 from .resources import RUNTIME_ROOT
 from .selection import ImageSelection
 from .session_environment import (
@@ -55,6 +61,7 @@ def native_environment(env: Mapping[str, str], runtime: Path) -> dict[str, str]:
     WAYLAND_DISPLAY. The parent's socket must never reach a native client.
     """
     result = dict(env)
+    result["GOW_DEBUG"] = debug_value(env)
     for name in (
         "DISPLAY",
         "XAUTHORITY",
@@ -430,22 +437,30 @@ def prepare_config(  # noqa: PLR0913 - owned paths, app identity and diagnostic 
     return config
 
 
-def _wait_compositor(compositor: subprocess.Popen[bytes], log: TextIO) -> int:
-    """Preserve exit status and emit the final16KiB of its pinned log on failure."""
+def wait_for_compositor_exit(
+    compositor: subprocess.Popen[bytes],
+    log: TextIO,
+    *,
+    observe_clean_exit: bool = False,
+) -> int:
+    """Report bounded owned output without changing the original status."""
     status = compositor.wait()
     if type(status) is not int:
         message = "Owned compositor exit status is not an actual integer"
         raise RuntimeError(message)
-    if not status:
+    if not status and not observe_clean_exit:
         return status
+    # Parent fixtures drain stderr after exit. Keep the extra clean-exit
+    # sample small; ordinary nonzero failure reporting keeps its old bound.
+    limit = 4096 if not status else 16384
     try:
         tail = os.pread(
-            log.fileno(), 16384, max(0, os.fstat(log.fileno()).st_size - 16384)
+            log.fileno(), limit, max(0, os.fstat(log.fileno()).st_size - limit)
         )
     except OSError as error:
         sys.stderr.write(f"Cannot read owned LabWC failure log: {error}\n")
     else:
-        if tail:
+        if tail or observe_clean_exit:
             sys.stderr.write(
                 f"LabWC exited with status {status}; owned log tail:\n"
                 + tail.decode("utf-8", errors="replace")
@@ -576,11 +591,15 @@ def _pin_primary(
     return None
 
 
-def _owned_compositor_live(
+def owned_compositor_live(
     compositor: subprocess.Popen[bytes],
     pin: OwnedProcess,
 ) -> bool:
-    """Settle owned completed exits for status collection, never identity loss."""
+    """Check the pinned compositor and distinguish completed exit from identity loss.
+
+    Return false only when the original child supplies an exit status. Raise
+    RuntimeError if the pin no longer matches and the child has not exited.
+    """
     if compositor.pid != pin.pid:
         message = "Owned compositor identity changed"
         raise RuntimeError(message)
@@ -603,7 +622,7 @@ def _settle_compositor(
         return compositor.wait(timeout=DISPLAY_SHUTDOWN_GRACE)
     except subprocess.TimeoutExpired:
         # A timeout boundary is not an atomic scheduling cutoff.
-        if not _owned_compositor_live(compositor, pin):
+        if not owned_compositor_live(compositor, pin):
             return compositor.poll()
         return None
 
@@ -899,7 +918,7 @@ class NativeSession(ProcessSupervisor):
                 and transport.status in ("running", "passed")
             )
             self.check([udev, bus] if terminal else [udev, bus, daemon])
-            if not _owned_compositor_live(compositor, compositor_pin):
+            if not owned_compositor_live(compositor, compositor_pin):
                 break
             if primary is None:
                 primary = _pin_primary(compositor_pin, command=command, uid=uid)
@@ -947,7 +966,7 @@ class NativeSession(ProcessSupervisor):
                         status != 0 or (primary is not None and not live(primary.fd))
                     ):
                         break
-                elif not _owned_compositor_live(compositor, compositor_pin):
+                elif not owned_compositor_live(compositor, compositor_pin):
                     break
                 message = "LabWC final keyboard admission is absent"
                 raise RuntimeError(message)
@@ -958,6 +977,7 @@ class NativeSession(ProcessSupervisor):
                         "worker_connected": False,
                         "display_backend": "stock-labwc",
                         "pid": os.getpid(),
+                        "start": process_stat(os.getpid())[1],
                         "app_uid": uid,
                         "app_gid": gid,
                         "sources": [source.summary()],
@@ -998,7 +1018,15 @@ class NativeSession(ProcessSupervisor):
             if admitted:
                 self._shortcut.tick()
             self._sleep(0.05)
-        return _wait_compositor(compositor, log)
+        case_id_index = 3
+        parent_diagnostic = (
+            len(command) > case_id_index
+            and command[case_id_index].startswith("parent-input/")
+            and list(command) == native_session_command(command[case_id_index])
+        )
+        return wait_for_compositor_exit(
+            compositor=compositor, log=log, observe_clean_exit=parent_diagnostic
+        )
 
     def start_private_udev(
         self,

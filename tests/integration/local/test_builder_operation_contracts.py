@@ -25,6 +25,7 @@ from typing import BinaryIO, TypedDict, Unpack
 import pytest
 
 from batocera_gow.builder import assemble, inventory
+from batocera_gow.host.native_remote import NativeError, storage_observation
 from batocera_gow.runtime.selection import profile_selection
 from tests.integration.local.build_executable_fixtures import FIXTURES
 
@@ -147,14 +148,19 @@ class PackageCase:
 
     def package(self) -> dict[str, object]:
         """Invoke the installed packaging operation with all explicit inputs."""
-        return assemble.package_root(
-            self.stock,
-            self.reference,
-            self.bridge,
-            self.runtime,
-            self.seed,
-            self.output,
+        return assemble.package_additions(
+            runtime=self.runtime,
+            bridge=self.bridge,
+            base_share_layer=self.project / "base-share.tar",
+            output=self.output,
         )
+
+    def restore(self, destination: Path) -> None:
+        """Consume retained stock followed by the actual ordered additions."""
+        assemble.extract_archive(self.stock, destination)
+        assemble.extract_archive(self.project / "base-share.tar", destination)
+        for name in ("dependency.tar", "compiled.tar", "project.tar"):
+            assemble.extract_archive(self.output / name, destination)
 
 
 @pytest.fixture
@@ -195,6 +201,12 @@ def package_case(project: Path) -> PackageCase:
     (runtime / "launcher-link").symlink_to("launcher")
     seed = project / "seed.tar"
     write_members(seed, [("system/settings", b"stock SHARE seed\n")])
+    base = project / "base-layers"
+    base.mkdir()
+    layers = assemble.stock_base_layers(
+        stock_root=stock, seed=seed, output=base, limit=1_000_000
+    )
+    layers[-1].rename(project / "base-share.tar")
     output = project / "package"
     output.mkdir()
     return PackageCase(project, source, stock, reference, bridge, runtime, seed, output)
@@ -202,45 +214,14 @@ def package_case(project: Path) -> PackageCase:
 
 def test_package_preserves_stock_and_embeds_only_isolated_additions(
     package_case: PackageCase,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A real final archive retains stock bytes, timestamps, modes and link groups."""
+    """Ordered real archives retain stock and add normalized runtime content."""
     case = package_case
     before = inventory.Inventory(case.source).capture()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "assemble",
-            "--project-root",
-            str(case.project),
-            "--docker",
-            "synthetic-docker",
-            "package",
-            "--inside",
-            "--stock-root",
-            str(case.stock),
-            "--reference",
-            str(case.reference),
-            "--bridge",
-            str(case.bridge),
-            "--runtime",
-            str(case.runtime),
-            "--seed",
-            str(case.seed),
-            "--output",
-            str(case.output),
-        ],
-    )
-    assemble.main()
-    result = inventory.read_object(case.output / "package-manifest.json")
-    assert json.loads(capsys.readouterr().out) == result
-    assert result["verified_stock_paths"] == 8
-    assert inventory.integer(result["added_paths"]) > 0
+    result = case.package()
     restored = case.project / "restored"
     restored.mkdir()
-    assemble.extract_archive(case.output / "final-root.tar", restored)
+    case.restore(restored)
     captured = inventory.Inventory(restored).capture()
     for name, entry in before["entries"].items():
         assert captured["entries"][name] == entry
@@ -253,13 +234,12 @@ def test_package_preserves_stock_and_embeds_only_isolated_additions(
     assert (
         restored / "opt/gow-full-x86/stock-share.tar"
     ).read_bytes() == case.seed.read_bytes()
-    assert (
-        restored / "opt/gow-full-x86/stock-share.tar"
-    ).stat().st_mode & 0o777 == 0o644
     assert inventory.Inventory(case.source).capture() == before
     assert sorted(path.name for path in case.output.iterdir()) == [
-        "final-root.tar",
+        "compiled.tar",
+        "dependency.tar",
         "package-manifest.json",
+        "project.tar",
     ]
     assert inventory.read_object(case.output / "package-manifest.json") == result
 
@@ -281,7 +261,7 @@ def test_public_runtime_permissions_survive_restrictive_staging(
     case.package()
     restored = case.project / "restored"
     restored.mkdir()
-    assemble.extract_archive(case.output / "final-root.tar", restored)
+    case.restore(restored)
     installed = restored / "opt/gow-full-x86"
     assert installed.stat().st_mode & 0o777 == 0o755
     assert (installed / "batocera_gow").stat().st_mode & 0o777 == 0o755
@@ -291,7 +271,7 @@ def test_public_runtime_permissions_survive_restrictive_staging(
 
 
 @pytest.mark.parametrize(
-    "name", ["usr", "opt/gow-full-x86/injected", "./nix/store/tool"]
+    "name", ["usr", "opt/gow-full-x86/injected", "./nix//store/tool"]
 )
 def test_package_refuses_closure_outside_exact_store_namespace(
     package_case: PackageCase,
@@ -308,17 +288,15 @@ def test_package_refuses_closure_outside_exact_store_namespace(
     assert not (case.output / "root/opt/gow-full-x86").exists()
 
 
-def test_package_refuses_corrupt_stock_before_installing_runtime(
+def test_package_refuses_missing_retained_parent_metadata(
     package_case: PackageCase,
 ) -> None:
-    """A valid archive with wrong stock bytes still cannot become a success record."""
+    """No synthetic parent metadata can replace a missing retained base header."""
     case = package_case
-    write_members(case.stock, [("usr/lib/core.so", b"altered core")])
-    with pytest.raises(ValueError, match=r"changed stock path|removed stock path"):
+    write_members(case.project / "base-share.tar", [("seed", b"not parents")])
+    with pytest.raises(ValueError, match="required stock parent metadata"):
         case.package()
-    assert not (case.output / "root/nix").exists()
     assert not (case.output / "package-manifest.json").exists()
-    assert not (case.output / "final-root.tar").exists()
 
 
 def test_package_refuses_nonfresh_output_without_touching_operator_content(
@@ -347,15 +325,15 @@ def test_later_runtime_edit_does_not_rewrite_packaged_payload(
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         result = original(command, stdin_text=stdin_text, env=env)
-        if package_case.output / "final-root.tar" in command:
+        if package_case.output / "project.payload.tar" in command:
             (package_case.runtime / "launcher").write_bytes(b"changed during packaging")
         return result
 
     monkeypatch.setattr(assemble, "run", mutate_after_tar)
     result = package_case.package()
-    assert result["verified_stock_paths"] == 8
-    with tarfile.open(package_case.output / "final-root.tar") as archive:
-        launcher = archive.extractfile("./opt/gow-full-x86/launcher")
+    assert result["project_layer"] == "project.tar"
+    with tarfile.open(package_case.output / "project.tar") as archive:
+        launcher = archive.extractfile("opt/gow-full-x86/launcher")
         assert launcher is not None
         with launcher:
             assert launcher.read() == b"runtime entrypoint\n"
@@ -428,6 +406,11 @@ class DiskTools:
             )
         if command[0] == "/usr/bin/guestfish":
             return self.filesystem + "\n"
+        if command[0] == "/usr/bin/mdir":
+            return "".join(
+                "::/" + path.relative_to(self.boot).as_posix() + "\n"
+                for path in self.boot.rglob("*")
+            )
         raise AssertionError(command)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -526,8 +509,13 @@ def disk_case(project: Path) -> tuple[assemble.Assembler, DiskTools]:
     (main / "absolute-link").symlink_to("/usr/bin/frontend")
     (share / "system/settings").write_bytes(b"stock SHARE configuration")
     image = project / "release.img.gz"
+    disk = bytearray(b"synthetic disk".ljust(8192, b"\x00"))
+    # The declared SHARE partition starts at3072; ext4 superblock at+1024.
+    struct.pack_into("<I", disk, 4096, 32)
+    struct.pack_into("<I", disk, 4112, 16)
+    struct.pack_into("<H", disk, 4152, 0xEF53)
     with gzip.open(image, "wb") as stream:
-        stream.write(b"synthetic disk".ljust(8192, b"\x00"))
+        stream.write(disk)
     output = project / "assembly"
     output.mkdir()
     return assemble.Assembler(image, output, 13, project_root=project), DiskTools(
@@ -843,6 +831,80 @@ def test_assembly_storage_refusal_preserves_compressed_input(
         builder.unpack_disk(8192)
     assert builder.image.read_bytes() == compressed
     assert list(builder.output.iterdir()) == []
+
+
+@pytest.mark.parametrize("fault", ["quota", "inodes"])
+def test_assembly_inode_or_quota_refusal_precedes_disk_allocation(
+    disk_case: tuple[assemble.Assembler, DiskTools],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    """Large byte allowance cannot hide an unknown quota or exhausted inode pool."""
+    builder, _tools = disk_case
+    compressed = builder.image.read_bytes()
+    observed = storage_observation(builder.output)
+    observed["quota" if fault == "quota" else "available_inodes"] = (
+        "unknown" if fault == "quota" else 0
+    )
+    monkeypatch.setattr(assemble, "storage_observation", lambda _path: observed)
+    with pytest.raises(NativeError, match="allowance is unknown"):
+        builder.unpack_disk(8192)
+    assert builder.image.read_bytes() == compressed
+    assert list(builder.output.iterdir()) == []
+
+
+def test_expanded_inode_admission_includes_both_roots_boot_and_share(
+    disk_case: tuple[assemble.Assembler, DiskTools],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse the measured expanded coexistence before extracting either root."""
+    builder, tools = disk_case
+    tools.install(monkeypatch)
+    builder.unpack_disk(8192)
+    builder.extract_boot()
+    observed = storage_observation(builder.output)
+    # The declared counts need10078 inodes plus the shared4096 reserve.
+    observed["available_inodes"] = 14173
+    monkeypatch.setattr(assemble, "storage_observation", lambda _path: observed)
+    with pytest.raises(NativeError, match="Insufficient"):
+        builder.layer_requirements()
+    assert not builder.root.exists()
+    assert not (builder.output / "stock-share.tar").exists()
+    assert not (builder.output / "batocera").exists()
+
+
+def test_unknown_share_inode_metadata_refuses_before_root_extraction(
+    disk_case: tuple[assemble.Assembler, DiskTools],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filesystem type claim cannot replace actual allocated SHARE inodes."""
+    builder, tools = disk_case
+    tools.install(monkeypatch)
+    builder.unpack_disk(8192)
+    builder.extract_boot()
+    with builder.disk.open("r+b") as stream:
+        stream.seek(4152)
+        stream.write(b"\0\0")
+    with pytest.raises(ValueError, match="ext4 superblock"):
+        builder.layer_requirements()
+    assert not builder.root.exists()
+    assert not (builder.output / "stock-share.tar").exists()
+
+
+def test_unknown_fat_inode_inventory_refuses_before_boot_copy(
+    disk_case: tuple[assemble.Assembler, DiskTools],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpected listing output cannot authorize an unmeasured FAT expansion."""
+    builder, tools = disk_case
+    tools.install(monkeypatch)
+    builder.unpack_disk(8192)
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *_args, **_kwargs: "unavailable\n"
+    )
+    with pytest.raises(ValueError, match="FAT inode inventory"):
+        builder.extract_boot()
+    assert not builder.boot.exists()
 
 
 def test_saved_layer_storage_refusal_cannot_leave_a_partial_copy(

@@ -18,8 +18,31 @@ def branch() -> None:
         child.communicate(input=b"x", timeout=5)
 
 
+def suite_session(mode: str, probe: str) -> None:
+    """Launch the fixture probe directly, or behind an unrelated helper."""
+    command = ["/usr/bin/python3", probe]
+    if mode == "wrong-command":
+        command.append("unexpected")
+    elif mode == "nested":
+        command = [sys.executable, __file__, "suite-session", "direct", probe]
+    with subprocess.Popen(  # noqa: S603 - fixed interpreter and staged fixture.
+        command, executable=sys.executable, stdin=subprocess.PIPE
+    ) as child:
+        sys.stdin.buffer.read(1)
+        child.communicate(input=b"x", timeout=5)
+
+
 def main() -> None:
     """Forward branch readiness and release its owned process subtree in order."""
+    if Path(__file__).name == "emulator_probe.py":
+        with Path(os.devnull).open("rb") as creator:
+            sys.stdout.write(f"{os.getpid()} {creator.fileno()}\n")
+            sys.stdout.flush()
+            sys.stdin.buffer.read(1)
+        return
+    if len(sys.argv) == 4 and sys.argv[1] == "suite-session":
+        suite_session(sys.argv[2], sys.argv[3])
+        return
     if sys.argv[1:] == ["branch"]:
         branch()
         return

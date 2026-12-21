@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from .input_transport import UID_LIMIT
+from .project_debug import ProjectEvents, debug_value
 from .resources import RUNTIME_ROOT
 from .selection import ImageSelection
 
@@ -23,8 +24,8 @@ def launch(
     return os.execve(command[0], command, dict(os.environ))  # noqa: S606
 
 
-def main() -> int:
-    """Retain packaged isolation/identity guards before either integration starts."""
+def _admit_startup() -> tuple[list[str], tuple[int, int]]:
+    """Validate container identity and unchanged entrypoint before selection."""
     if os.geteuid() != 0 or os.getpid() != 1:
         message = "runtime startup must be root PID 1 in a private container"
         raise RuntimeError(message)
@@ -43,8 +44,41 @@ def main() -> int:
         message = "usage: startup.py -- unchanged-entrypoint [command ...]"
         raise RuntimeError(message)
     uid, gid = map(int, values)
-    selection = ImageSelection.load(RUNTIME_ROOT / "image-selection.json")
-    return launch(command, (uid, gid), selection)
+    return command, (uid, gid)
+
+
+def main() -> int:
+    """Retain packaged isolation/identity guards before either integration starts."""
+    os.environ["GOW_DEBUG"] = debug_value(os.environ)
+    events = ProjectEvents(
+        component="startup", environment=os.environ, stream=sys.stderr
+    )
+    events.emit("policy", "selected")
+    operation = "identity"
+    try:
+        events.emit(operation, "entered")
+        command, identity = _admit_startup()
+        operation = "selection"
+        events.emit(operation, "entered")
+        selection = ImageSelection.load(RUNTIME_ROOT / "image-selection.json")
+        events.emit(
+            operation=operation,
+            outcome="selected",
+            facts={"backend": selection.display_backend},
+        )
+        operation = "launch"
+        events.emit(operation, "entered")
+        return launch(command, identity, selection)
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as error:
+        events.refused(operation, error)
+        raise
 
 
 if __name__ == "__main__":

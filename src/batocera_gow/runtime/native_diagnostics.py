@@ -1,3 +1,6 @@
+# pyright: reportImportCycles=false
+# The frontend imports resolution_contract only after readiness; that collector
+# borrows this module's Desktop after initialization, not during module loading.
 """Authenticated owned-display capture and packaged native inspection.
 
 The inspect command reads identities only. The frontend observer is launched as
@@ -36,6 +39,7 @@ from .input_transport import (
     sysname,
 )
 from .input_worker import open_authority
+from .integration_cases import native_session_command
 from .native_ordinary import ROOT as ORDINARY_ROOT
 from .native_ordinary import ROUTE_NAME, load_route
 from .resolution_adapter import ProducerMode
@@ -52,6 +56,8 @@ if TYPE_CHECKING:
 
 
 _MAX_LEASE_BYTES = 4096
+_INPUT_PERMISSION_UNAVAILABLE = "Native input permission unavailable"
+_INPUT_PERMISSION_EXPIRED = "Native input permission expired or was revoked"
 _MAX_DISPLAY_DIMENSION = 8192
 _NATIVE_PEER_CREDENTIAL_BYTES = struct.calcsize("iII")
 _MAX_STRIDE_PADDING = 4096
@@ -90,6 +96,9 @@ _RGB_MASKS = (0xFF0000, 0xFF00, 0xFF)
 _CAPTURE_ARGUMENT_COUNT = 2
 _FAILURE_CAPTURE_ARGUMENT_COUNT = 5
 _BOOTSTRAP_CAPTURE_ARGUMENT_COUNT = 7
+_X11_SETUP = struct.Struct("<BxHHH")
+_X11_POINTER_REPLY = struct.Struct("<BBHIII16x")
+_X11_QUERY_POINTER = 38
 # Stock ES publishes this fixed flag inside the disposable session's private /tmp.
 # frontend_ready_flag requires an app-owned regular file before accepting it.
 _NATIVE_INIT_KEYS = (
@@ -100,6 +109,13 @@ _NATIVE_INIT_KEYS = (
     "executable_inode",
 )
 _NATIVE_INIT_ARGUMENTS = [b"/opt/gow-full-x86/runtime.py", b"entrypoint"]
+_LEGACY_TRANSPORT_INIT_ARGUMENTS = [
+    b"/opt/gow-full-x86/startup.py",
+    b"--",
+    b"/opt/gow-full-x86/entrypoint.sh",
+    *(os.fsencode(value) for value in native_session_command("transport/lifecycle")),
+    b"",
+]
 _MAX_INIT_COMMAND_BYTES = 4096
 _FRONTEND_READY_NAME = "/tmp/emulationstation.ready"  # noqa: S108
 _KEYBOARD_RECEIPT = "/run/gow-full-x86-native/keyboard.json"
@@ -165,7 +181,34 @@ def object_value(value: object) -> dict[str, object]:
     return {str(key): item for key, item in entries.items()}
 
 
-def _require_lease(path: Path) -> None:
+def read_root_control_file(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
+    """Read a bounded root-owned control file and return its opened identity.
+
+    The final component must be a regular file with a single link and no
+    group/other write permission. The caller validates the parent directory.
+    """
+    descriptor = os.open(
+        path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    )
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
+            or info.st_nlink != 1
+            or info.st_mode & 0o022
+            or info.st_size > limit
+        ):
+            message = "Unsafe root keyboard control file"
+            raise DiagnosticError(message)
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            message = "Oversized keyboard control file"
+            raise DiagnosticError(message)
+        return data, info
+
+
+def require_input_lease(path: Path) -> None:
     """Validate one bounded root-controlled lease without following a symlink."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
@@ -184,10 +227,11 @@ def _require_lease(path: Path) -> None:
         isinstance(expiry, bool)
         or not isinstance(expiry, (int, float))
         or not math.isfinite(expiry)
-        or time.monotonic() >= expiry
     ):
-        message = "Native input permission expired or was revoked"
-        raise InterruptedError(message)
+        message = "Invalid native lease expiry"
+        raise DiagnosticError(message)
+    if time.monotonic() >= expiry:
+        raise InterruptedError(_INPUT_PERMISSION_EXPIRED)
 
 
 def input_permitted() -> None:
@@ -200,10 +244,62 @@ def input_permitted() -> None:
     if name is None:
         return
     try:
-        _require_lease(Path(name))
-    except (OSError, ValueError, DiagnosticError) as error:
-        message = "Native input permission unavailable"
-        raise InterruptedError(message) from error
+        require_input_lease(Path(name))
+    except (OSError, ValueError, DiagnosticError, OverflowError) as error:
+        raise InterruptedError(_INPUT_PERMISSION_UNAVAILABLE) from error
+
+
+def input_lease_refusal_causes(error: BaseException) -> list[dict[str, object]]:
+    """Describe the lease guard's explicit cause without copying paths or data.
+
+    At most one caller wrapper and one lease cause are retained. Only this
+    module's fixed guard messages identify a lease refusal; arbitrary exception
+    messages, filenames, notes and implicit context are not evidence here.
+    """
+    gate: BaseException | None = error
+    if not (
+        isinstance(gate, InterruptedError)
+        and gate.args == (_INPUT_PERMISSION_UNAVAILABLE,)
+    ):
+        gate = error.__cause__
+        if not (
+            isinstance(gate, InterruptedError)
+            and gate.args == (_INPUT_PERMISSION_UNAVAILABLE,)
+        ):
+            return []
+    cause = gate.__cause__
+    if cause is None:
+        return []
+    if isinstance(cause, InterruptedError) and cause.args == (
+        _INPUT_PERMISSION_EXPIRED,
+    ):
+        code, message = "expired", _INPUT_PERMISSION_EXPIRED
+    elif isinstance(cause, FileNotFoundError):
+        code, message = "missing", "Native lease file missing"
+    elif isinstance(cause, (DiagnosticError, ValueError, OverflowError)):
+        code, message = "invalid", "Invalid native lease file"
+    elif isinstance(cause, OSError):
+        code, message = "unavailable", "Native lease file could not be read"
+    else:
+        return []
+    chain: list[dict[str, object]] = []
+    if gate is not error:
+        chain.append(
+            {
+                "class": "InterruptedError",
+                "message": _INPUT_PERMISSION_UNAVAILABLE,
+                "errno": None,
+            }
+        )
+    chain.append(
+        {
+            "code": code,
+            "class": type(cause).__name__[:128],
+            "message": message,
+            "errno": cause.errno if isinstance(cause, OSError) else None,
+        }
+    )
+    return chain
 
 
 def publish_selected_log(directory: Path, lines: list[str]) -> None:
@@ -365,6 +461,27 @@ def _property_error(display: int, event: "_Pointer[XErrorEvent]") -> int:
 _X11_PROPERTY_ERROR = _X_ERROR_HANDLER(_property_error)
 
 
+def _x11_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or remaining <= 0:
+        message = "Native X11 pointer query exceeded the pointer preparation deadline"
+        raise TimeoutError(message)
+    return remaining
+
+
+def _x11_read(*, wire: socket.socket, size: int, deadline: float) -> bytearray:
+    data = bytearray(size)
+    remaining = memoryview(data)
+    while remaining:
+        wire.settimeout(_x11_remaining(deadline))
+        count = wire.recv_into(remaining)
+        if count == 0:
+            message = "Native X11 pointer query connection closed"
+            raise DiagnosticError(message)
+        remaining = remaining[count:]
+    return data
+
+
 class Desktop:
     """Open only the authenticated display inherited from the owned app."""
 
@@ -522,6 +639,66 @@ class Desktop:
             "executable": "/usr/bin/labwc",
             "authentication": "SO_PEERCRED-owned-compositor-listener",
         }
+
+    def native_pointer_child(self, *, deadline: float) -> int:
+        """Read the core pointer's root child on the same owned native listener.
+
+        Returns zero for the root itself or another screen. This does not sample
+        the compositor seat, inject motion, or consume the receiver's event queue.
+        The native listener must allow local setup without a cookie. Each socket
+        operation shares the caller's existing absolute preparation deadline.
+        """
+        compositor = self.native_compositor
+        if compositor is None or self.display is None:
+            message = "Native X11 pointer query requires an owned compositor"
+            raise DiagnosticError(message)
+        self._native_listener()
+        descriptor = int(self.x.XConnectionNumber(self.display))
+        with socket.fromfd(descriptor, socket.AF_UNIX, socket.SOCK_STREAM) as original:
+            endpoint = original.getpeername()
+            peer = original.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _NATIVE_PEER_CREDENTIAL_BYTES
+            )
+        if not isinstance(endpoint, (str, bytes)) or not endpoint:
+            message = "Owned native X11 listener has no reconnectable local address"
+            raise DiagnosticError(message)
+        # Xlib's synchronous QueryPointer has no deadline. Use an independent
+        # local socket for only X11 setup and one read-only core request.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wire:
+            wire.settimeout(_x11_remaining(deadline))
+            wire.connect(endpoint)
+            observed_peer = wire.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _NATIVE_PEER_CREDENTIAL_BYTES
+            )
+            if observed_peer != peer or not compositor.valid():
+                message = "Native X11 pointer query peer differs from owned listener"
+                raise DiagnosticError(message)
+            wire.settimeout(_x11_remaining(deadline))
+            wire.sendall(struct.pack("<Bx5H", ord("l"), 11, 0, 0, 0, 0))
+            status, major, _, words = _X11_SETUP.unpack(
+                _x11_read(wire=wire, size=_X11_SETUP.size, deadline=deadline)
+            )
+            if (status, major) != (1, 11):
+                message = "Owned native X11 listener refused local pointer query setup"
+                raise DiagnosticError(message)
+            _x11_read(wire=wire, size=words * 4, deadline=deadline)
+            wire.settimeout(_x11_remaining(deadline))
+            wire.sendall(struct.pack("<BxHI", _X11_QUERY_POINTER, 2, self.root))
+            response = _x11_read(
+                wire=wire, size=_X11_POINTER_REPLY.size, deadline=deadline
+            )
+        reply, same_screen, sequence, words, root, child = _X11_POINTER_REPLY.unpack(
+            response
+        )
+        if (
+            (reply, sequence, words) != (1, 1, 0)
+            or (same_screen, root == self.root) not in ((1, True), (0, False))
+            or not compositor.valid()
+        ):
+            message = "Native X11 pointer reply did not match the owned query"
+            raise DiagnosticError(message)
+        _x11_remaining(deadline)
+        return child if same_screen else 0
 
     def menu_window(self, process: OwnedProcess) -> dict[str, object] | None:
         """Join a focused real X11 window to one pinned consumer lifetime.
@@ -937,10 +1114,19 @@ def _capture_failure_drawable(
             result["x_errors"] = errors
 
 
-def _capture_failure_pair(
+def capture_failure_pair(
     desktop: Desktop, path: Path, selected: tuple[int, int, int]
 ) -> dict[str, object]:
-    """Keep partial diagnostic pixels in the existing isolated capture child."""
+    """Capture the root and selected window, retaining partial failure evidence.
+
+    Args:
+        desktop: The capture child's isolated X11 connection.
+        path: Destination for the root image.
+        selected: The original process PID, start time in ticks, and X11 window ID.
+
+    Returns:
+        Capture status, observed identity guards, and metadata for available images.
+    """
     pid, start, window = selected
     result: dict[str, object] = {
         "status": "invalid",
@@ -1110,6 +1296,8 @@ def transport_ready(path: Path) -> dict[str, object] | None:
         "worker_connected": True,
         "final": finals[0],
         "app_uid": status.get("app_uid"),
+        "pid": status.get("pid"),
+        "start": status.get("start"),
         "approved_process_ids": approved,
     }
 
@@ -1560,7 +1748,7 @@ def _native_roots(
     return (daemon, compositor), final
 
 
-def _native_init_identity() -> dict[str, int]:
+def native_init_identity() -> dict[str, int]:
     """Authenticate the immutable root session init, never its PID/name alone."""
     parent, start = process_identity(1)
     fields = _proc_fields(Path("/proc/1/status"))
@@ -1569,15 +1757,7 @@ def _native_init_identity() -> dict[str, int]:
     selection = ImageSelection.load(RUNTIME_ROOT / "image-selection.json")
     arguments = command.split(b"\0")
     valid_command = (
-        arguments[1:]
-        == [
-            b"/opt/gow-full-x86/startup.py",
-            b"--",
-            b"/opt/gow-full-x86/entrypoint.sh",
-            b"/usr/bin/python3",
-            b"/opt/gow-full-x86/transport_probe.py",
-            b"",
-        ]
+        arguments[1:] == _LEGACY_TRANSPORT_INIT_ARGUMENTS
         if selection.display_backend == "xwayland-openbox"
         else arguments[1:3] == _NATIVE_INIT_ARGUMENTS
     )
@@ -1604,7 +1784,7 @@ def _native_init_identity() -> dict[str, int]:
 
 def _check_native_init(expected: dict[str, int], descriptor: int) -> None:
     """Retain the separate init's exact identity and lifetime through inspection."""
-    if select.select([descriptor], [], [], 0)[0] or _native_init_identity() != expected:
+    if select.select([descriptor], [], [], 0)[0] or native_init_identity() != expected:
         message = "Native owned init identity changed during inspection"
         raise DiagnosticError(message)
 
@@ -3454,6 +3634,18 @@ def _wait_frontend(
             continue
         observation = _frontend_observation(desktop, directory, handles)
         if observation is not None:
+            if os.environ.get("GOW_INTEGRATION_CASE", "").startswith("frontend/"):
+                # The collector imports this module's authenticated Desktop.
+                # Resolve only after initialization, at genuine ready state.
+                from .resolution_contract import collect_resolution_contract  # noqa: PLC0415 - the collector borrows this module's Desktop after initialization.
+
+                observation["resolution_contract"] = collect_resolution_contract(
+                    selection=ImageSelection.load(
+                        RUNTIME_ROOT / "image-selection.json"
+                    ),
+                    directory=directory,
+                    deadline=deadline,
+                )
             return observation
         time.sleep(0.05)
     message = "Normal frontend/ready worker/final source deadline expired"
@@ -3564,8 +3756,10 @@ def _failure_checkpoint(arguments: list[str]) -> dict[str, object]:
     try:
         desktop = Desktop()
         if selected[0]:
-            result = _capture_failure_pair(
-                desktop, Path(arguments[1]), (selected[0], selected[1], selected[2])
+            result = capture_failure_pair(
+                desktop=desktop,
+                path=Path(arguments[1]),
+                selected=(selected[0], selected[1], selected[2]),
             )
         else:
             result["captures"] = {"root": desktop.screenshot(Path(arguments[1]))}

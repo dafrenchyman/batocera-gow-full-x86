@@ -23,7 +23,7 @@ from typing import Protocol, cast, runtime_checkable
 
 from .input_transport import LIBC, device_identity, sysname
 from .native_ordinary import COMPLETION_TIMEOUT, SYN_CONFIG
-from .stock_hotkeys import confine_service
+from .stock_hotkeys import attest_service_confinement, confine_service
 
 CONFIGURATION = Path("/var/run/evmapy")
 MAX_PACKET = 65536
@@ -196,46 +196,6 @@ def _stable_file(info: os.stat_result) -> tuple[object, ...]:
     )
 
 
-def _credentials(*, uid: int, gid: int, groups: list[int]) -> dict[str, object]:
-    fields = dict(
-        line.split(":", 1)
-        for line in Path("/proc/self/status").read_text().splitlines()
-        if ":" in line
-    )
-    if (
-        os.getresuid() != (uid,) * 3
-        or os.getresgid() != (gid,) * 3
-        or sorted(os.getgroups()) != sorted(groups)
-    ):
-        message = "Shortcut child identity changed"
-        raise RuntimeError(message)
-    if (
-        fields["Uid"].split() != [str(uid)] * 4
-        or fields["Gid"].split() != [str(gid)] * 4
-    ):
-        message = "Shortcut child identity changed"
-        raise RuntimeError(message)
-    if any(
-        int(fields[key].strip(), 16)
-        for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
-    ):
-        message = "Shortcut child retained capabilities"
-        raise RuntimeError(message)
-    if fields["NoNewPrivs"].strip() != "1" or LIBC.prctl(3, 0, 0, 0, 0) != 0:
-        message = "Shortcut child confinement changed"
-        raise RuntimeError(message)
-    return {
-        "uid": uid,
-        "gid": gid,
-        "groups": sorted(groups),
-        "capabilities": 0,
-        "bounding": 0,
-        "ambient": 0,
-        "no_new_privs": 1,
-        "dumpable": 0,
-    }
-
-
 def _record(directory: int, name: str) -> dict[str, object]:
     descriptor = os.open(
         name,
@@ -283,7 +243,12 @@ def _record(directory: int, name: str) -> dict[str, object]:
         os.close(descriptor)
 
 
-def _configuration() -> list[dict[str, object]]:
+def snapshot_prepared() -> list[dict[str, object]]:
+    """Return bounded receipts for the current app-owned prepared mapping files.
+
+    The worker verifies this snapshot again after construction. Its receipts
+    authorize clear_prepared to remove matching files after the worker stops.
+    """
     directory = os.open(
         CONFIGURATION, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     )
@@ -355,8 +320,12 @@ def clear_prepared(records: list[object]) -> None:
         os.close(directory)
 
 
-def _seal_grant(directory: int, identity: tuple[int, int, int]) -> None:
-    """Unlink the exact grant and close every retained copy of its directory."""
+def seal_creation_grant(directory: int, identity: tuple[int, int, int]) -> None:
+    """Revoke the exact UInput alias and close every copy of its directory FD.
+
+    Mark other non-stdio descriptors noninheritable so later stock commands
+    cannot inherit the retained creator or readers. Refuse a replaced alias.
+    """
     directory_identity = _identity(os.fstat(directory))
     try:
         current = os.stat("uinput", dir_fd=directory, follow_symlinks=False)
@@ -695,7 +664,7 @@ def run_child(  # noqa: C901, PLR0912, PLR0915 - one ordered confinement/constru
         _arm_parent(parent)
         confine_service(uid=uid, gid=gid, groups=groups)
         _arm_parent(parent)  # setuid clears the kernel's parent-death signal.
-        _credentials(uid=uid, gid=gid, groups=groups)
+        attest_service_confinement(uid=uid, gid=gid, groups=groups)
         grant_info = os.stat("uinput", dir_fd=directory, follow_symlinks=False)
         grant = _identity(grant_info)
         if (
@@ -710,7 +679,7 @@ def run_child(  # noqa: C901, PLR0912, PLR0915 - one ordered confinement/constru
         if socket_path.exists() or socket_path.is_symlink():
             message = "Refusing preexisting stock shortcut control socket"
             raise RuntimeError(message)
-        configuration = _configuration()
+        configuration = snapshot_prepared()
         _send(channel, {"phase": "constructing"})
         # Stock imports must not precede permanent confinement.
         evdev = importlib.import_module("evdev")
@@ -719,15 +688,15 @@ def run_child(  # noqa: C901, PLR0912, PLR0915 - one ordered confinement/constru
             channel=channel, directory=directory, evdev=evdev, stock=stock
         )
         lifecycle.construct()
-        _seal_grant(directory, grant)
+        seal_creation_grant(directory, grant)
         directory = -1
         receipt = lifecycle.receipt(grant)
-        if _configuration() != configuration:
+        if snapshot_prepared() != configuration:
             message = "Stock prepared configuration mutated during construction"
             raise RuntimeError(message)
         receipt.update(
             phase="constructed",
-            credentials=_credentials(uid=uid, gid=gid, groups=groups),
+            credentials=attest_service_confinement(uid=uid, gid=gid, groups=groups),
             grant_absent=True,
             all_cloexec=True,
             configuration=configuration,
@@ -788,7 +757,7 @@ def run_child(  # noqa: C901, PLR0912, PLR0915 - one ordered confinement/constru
         try:
             try:
                 if directory >= 0 and grant is not None:
-                    _seal_grant(directory, grant)
+                    seal_creation_grant(directory, grant)
             finally:
                 if lifecycle is not None:
                     token = completion_token
@@ -836,7 +805,7 @@ def main() -> None:
                 message = "Clear requires a non-root application identity"
                 raise ValueError(message)
             confine_service(uid=uid, gid=gid, groups=groups)
-            _credentials(uid=uid, gid=gid, groups=groups)
+            attest_service_confinement(uid=uid, gid=gid, groups=groups)
             request = _receive(channel)
             records = request.get("configuration")
             if (

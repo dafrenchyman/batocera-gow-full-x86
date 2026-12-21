@@ -4,10 +4,15 @@ import json
 import re
 import tomllib
 from collections.abc import Sequence
+from copy import deepcopy
 
 import tomlkit
 from tomlkit.items import AoT, Table
 
+from batocera_gow.host.remote_payload.beta_template import (
+    beta_copy_plan,
+    validate_beta_copy,
+)
 from batocera_gow.host.remote_payload.contracts import (
     PROFILE,
     REPOSITORY,
@@ -173,4 +178,82 @@ def transform_config(
     if without_experiment(original) != without_experiment(tomllib.loads(result)):
         message = "transformation changed preexisting configuration"
         raise RegistrationError(message)
+    return result
+
+
+def copy_template_config(  # noqa: PLR0913  # Source, image and explicit template/new identities plus source comparison.
+    text: str,
+    image: str,
+    *,
+    template_runner: str,
+    runner_name: str,
+    title: str,
+    expected_config: str | None = None,
+) -> str:
+    """Append a copy of the unique current beta template without other changes.
+
+    Args:
+        text: Original TOML, whose existing formatting and comments are retained.
+        image: Exact local sha256 image ID, never a mutable or registry reference.
+        template_runner: Globally unique runner belonging to the sole beta profile.
+        runner_name: Distinct WolfBatocera-prefixed ASCII identity, at most 128 chars.
+        title: New nonblank application title, at most 128 characters.
+        expected_config: Optional exact source bytes checked before transformation.
+
+    Returns:
+        TOML with only one new app, changing the template's title, runner name
+        and image. No persistent home or media files are created or copied.
+
+    Raises:
+        RegistrationError: If the source, identities or template are unsafe.
+        ValueError: If the input TOML is malformed.
+    """
+    if expected_config is not None and text != expected_config:
+        message = "source config changed; refusing overwrite"
+        raise RegistrationError(message)
+    original = record(tomllib.loads(text))
+    try:
+        index, _ = beta_copy_plan(
+            config=original,
+            image=image,
+            template_runner=template_runner,
+            runner_name=runner_name,
+            title=title,
+        )
+    except (TypeError, ValueError) as error:
+        message = "unsafe beta template copy"
+        raise RegistrationError(message) from error
+    document = tomlkit.parse(text)
+    profiles = document.get("profiles")
+    if not isinstance(profiles, AoT):
+        message = "expected profile tables"
+        raise RegistrationError(message)
+    apps = _application_tables(profiles[index])
+    template = next(
+        app
+        for app in apps
+        if record(app.get("runner", {})).get("name") == template_runner
+    )
+    copied = deepcopy(template)
+    runner = copied.get("runner")
+    if not isinstance(runner, Table):
+        message = "expected template runner table"
+        raise RegistrationError(message)
+    copied["title"] = title
+    runner["name"] = runner_name
+    runner["image"] = image
+    apps.append(copied)
+    result = tomlkit.dumps(document)
+    try:
+        validate_beta_copy(
+            before=text,
+            after=result,
+            image=image,
+            template_runner=template_runner,
+            runner_name=runner_name,
+            title=title,
+        )
+    except (TypeError, ValueError) as error:
+        message = "beta copy changed preexisting configuration"
+        raise RegistrationError(message) from error
     return result

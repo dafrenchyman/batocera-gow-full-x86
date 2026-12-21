@@ -246,8 +246,8 @@ def run(  # noqa: PLR0915 - one real socket transaction keeps modeled kernel bou
         )
         patches.setattr(
             shortcut,
-            "_bits",
-            lambda *_args: [42] if mode == "not-neutral" and writer.released else [],
+            "read_ioctl_bits",
+            lambda **_kwargs: [42] if mode == "not-neutral" and writer.released else [],
         )
         real_samefile = Path.samefile
 

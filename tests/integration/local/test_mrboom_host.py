@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from typing import override
+from uuid import uuid4
 
 import pytest
 
@@ -14,6 +15,7 @@ from batocera_gow.host.media_qualification import load_cases
 from batocera_gow.host.native_artifacts import Artifacts
 from batocera_gow.host.native_integration import (
     Coordinator,
+    NativeCase,
     NativeConfig,
     consume_native_review,
     main,
@@ -22,7 +24,6 @@ from batocera_gow.host.native_integration import (
 )
 from batocera_gow.host.native_matrix import (
     MRBOOM_CAPTURES,
-    RECEIVER_CASES,
     aggregate_regression,
     case_identity,
     review_mrboom_report,
@@ -30,6 +31,7 @@ from batocera_gow.host.native_matrix import (
     validate_native_final_route,
 )
 from batocera_gow.host.native_remote import NativeError, record, sequence
+from batocera_gow.runtime.integration_cases import RECEIVER_CASES, get_case
 from batocera_gow.runtime.media_catalog import (
     emulator_case,
     emulator_cases,
@@ -294,26 +296,25 @@ def test_mrboom_plan_and_runner_do_not_require_or_mount_private_media(
     assert (
         main(
             [
-                "plan",
-                "--tier",
-                "mrboom-smoke",
+                "list",
+                "mrboom/" + display,
                 "--image-profile",
                 "batocera-v44-v3",
-                "--mrboom-display",
-                display,
             ]
         )
         == 0
     )
     planned = record(json.loads(capsys.readouterr().out))
-    assert planned["requested_cases"] == ["mrboom-mrboom"]
+    assert [record(row)["id"] for row in sequence(planned["cases"])] == [
+        "mrboom/" + display
+    ]
     assert planned["native_effects"] is False
-    assert planned["mrboom_display"] == display
+    assert record(sequence(planned["cases"])[0])["display"] == display
     declaration = emulator_case("mrboom-mrboom")
     native_config = dataclasses.replace(
         config(),
         roots=None,
-        tier="mrboom-smoke",
+        selectors=("mrboom/" + display,),
         image_selection=V44,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=V44
@@ -331,6 +332,7 @@ def test_mrboom_plan_and_runner_do_not_require_or_mount_private_media(
             artifacts=artifacts,
             run_id="1" * 32,
         )
+        coordinator.active_definition = get_case("mrboom/" + display)
         case = coordinator.make_case("mrboom-mrboom")
         runner = record(case.payload["runner"])
         assert runner["mounts"] == []
@@ -367,7 +369,7 @@ def test_shipped_only_run_reaches_protected_preflight_without_private_roots(
     settings = dataclasses.replace(
         config(),
         roots=None,
-        tier="mrboom-smoke",
+        selectors=("mrboom/" + display,),
         image_selection=V44,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=V44
@@ -383,8 +385,16 @@ def test_shipped_only_run_reaches_protected_preflight_without_private_roots(
         report = coordinator.run()
         assert world.protected == [str(Path(settings.host_root) / "profile-data")]
         assert report["status"] == "failed"
-        assert "Deliberate preflight refusal" in str(report["errors"])
-        assert coordinator.cases == []
+        assert report["errors"] == []
+        rows = sequence(report["cases"])
+        assert len(rows) == len(coordinator.cases) == 1
+        failure = record(record(rows[0])["original_failure"])
+        assert failure["class"] == "NativeError"
+        assert failure["message"] == "Deliberate preflight refusal"
+        assert record(record(rows[0])["cleanup"]) == {
+            "status": "passed",
+            "allocation": "not-started",
+        }
     finally:
         artifacts.close()
 
@@ -438,7 +448,7 @@ def test_review_requires_all_four_independent_judgments_and_present_files() -> N
 def published_mrboom_files(
     tmp_path: Path, *, image: str = "sha256:" + "d" * 64
 ) -> tuple[Path, Path, Path, bytes]:
-    """Publish genuine local review files over modeled external native observations."""
+    """Publish historical schema1 review component inputs, not native acceptance."""
     root = tmp_path / "native"
     root.mkdir(mode=0o700)
     probe, receipt = mrboom_probe()
@@ -459,10 +469,11 @@ def published_mrboom_files(
         encoding="utf-8",
     )
     report: dict[str, object] = {
+        "schema": 1,
         "status": "passed",
         "evidence_complete": True,
         "cleanup_complete": True,
-        "tier": "mrboom-smoke",
+        "selectors": ["mrboom/wayland"],
         "image": image,
         "source": "e" * 40,
         "build_id": "f" * 32,
@@ -712,6 +723,193 @@ def test_mrboom_requires_fresh_producer_and_actual_selected_timing(
         )
 
 
+@pytest.mark.parametrize(
+    "damage", ["none", "private-path", "duplicate", "different-schema"]
+)
+def test_collected_mrboom_timing_survives_private_reduction(
+    tmp_path: Path, damage: str
+) -> None:
+    """Only the selected disposable timing stack reaches the saved reducer."""
+    probe, receipt = mrboom_probe()
+    path = "/userdata/system/configs/retroarch/retroarchcustom.cfg"
+    private = "/userdata/system/configs/retroarch/operator-private.cfg"
+    inspection = mutable_receipt(mutable_receipt(probe["session_timing"])["inspection"])
+    inspection["config_files"] = (
+        [path, private]
+        if damage == "private-path"
+        else [path, path]
+        if damage == "duplicate"
+        else [path]
+    )
+    if damage == "different-schema":
+        probe["system"] = "nes"
+    probe["backend_identity"] = {
+        "core": "mrboom",
+        "config_files": [path],
+        "config_paths": [private],
+        "environment": {"FIXTURE": "not retained"},
+    }
+    inspection["config_payload"] = {"fixture": "not retained"}
+
+    class TimingWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            assert "emulator-probe.json" in sequence(request["files"])
+            return {
+                "files": {
+                    "emulator-probe.json": base64.b64encode(
+                        json.dumps(probe).encode()
+                    ).decode(),
+                },
+                "stock_game_stop_receipt": receipt,
+            }
+
+    clock = FakeClock()
+    run_id = "2" * 32
+    artifacts = Artifacts(tmp_path / "evidence", run_id)
+    try:
+        coordinator = Coordinator(
+            config=dataclasses.replace(
+                config(),
+                selectors=("mrboom/wayland",),
+                image_selection=V44,
+                catalog=load_catalog(
+                    Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=V44
+                ),
+            ),
+            transport=TimingWorld(clock),
+            clock=clock,
+            artifacts=artifacts,
+            run_id=run_id,
+        )
+        case = NativeCase(
+            name="mrboom-mrboom",
+            case_id=run_id + "-mrboom-mrboom",
+            token=uuid4().hex,
+            payload={},
+            runner={},
+            canonical_id="mrboom/wayland",
+        )
+        assert not coordinator.collect(case, 10)
+        retained_path = artifacts.path / "mrboom-mrboom-emulator-probe.json"
+        retained_bytes = retained_path.read_bytes()
+        assert private.encode() not in retained_bytes
+        assert b"not retained" not in retained_bytes
+        retained = record(json.loads(retained_bytes))
+        assert retained["backend_identity"] == {"core": "mrboom"}
+        timing = record(record(retained["session_timing"])["inspection"])
+        if damage == "none":
+            assert timing["config_files"] == [path]
+            assert (
+                len(
+                    validate_mrboom_evidence(
+                        probe=retained,
+                        receipt=receipt,
+                        stock_inventory={STOCK_CONTENT: {"path": STOCK_CONTENT}},
+                        geometry=(1, 1),
+                        refresh=60,
+                        display="wayland",
+                    )
+                )
+                == 4
+            )
+        else:
+            assert "config_files" not in timing
+    finally:
+        artifacts.close()
+
+
+@pytest.mark.parametrize(
+    "failure", ["none", "missing-log", "missing-refusal", "malformed-receipt"]
+)
+def test_collection_preserves_required_pre_chord_refusal_evidence(
+    tmp_path: Path, failure: str
+) -> None:
+    """Not owing a gameStop receipt does not waive the declared refusal proof."""
+    case_id = "duckstation/opengl/refusal/pre-chord-death"
+    fault = {"control": "pre-chord-death", "boundary": "before-chord", "applied": True}
+    condition = "Pinned emulator changed or died before chord"
+    probe: dict[str, object] = {
+        "case": "psx-duckstation",
+        "backend": "duckstation",
+        "status": "failed",
+        "negative_control": "pre-chord-death",
+        "intentional_fault": fault,
+        "original_failure": {"class": "TransitionError", "message": condition},
+        "cleanup": {"status": "passed"},
+        "stock_integrity": {"unchanged": True},
+    }
+    if failure != "missing-refusal":
+        probe["expected_refusal"] = {
+            "control": "pre-chord-death",
+            "boundary": "before-chord",
+            "status": "observed",
+            "condition": condition,
+        }
+    encoded_probe = base64.b64encode(json.dumps(probe).encode()).decode()
+    files = {"emulator-probe.json": encoded_probe}
+    if failure != "missing-log":
+        files["selected.log"] = base64.b64encode(b"Original launcher output\n").decode()
+    response: dict[str, object] = {"files": files}
+    if failure == "malformed-receipt":
+        response["stock_game_stop_receipt_failure"] = {
+            "operation": "read-stock-game-stop-receipt",
+            "class": "JSONDecodeError",
+            "message": "Malformed independent root receipt",
+            "errno": None,
+        }
+
+    class RefusalWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            assert request["canonical_id"] == case_id
+            return response
+
+    clock = FakeClock()
+    run_id = "2" * 32
+    artifacts = Artifacts(tmp_path / "evidence", run_id)
+    try:
+        coordinator = Coordinator(
+            config=dataclasses.replace(
+                config(),
+                selectors=(case_id,),
+                image_selection=V44,
+                catalog=load_catalog(
+                    Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=V44
+                ),
+                negative_control="pre-chord-death",
+            ),
+            transport=RefusalWorld(clock),
+            clock=clock,
+            artifacts=artifacts,
+            run_id=run_id,
+        )
+        case = NativeCase(
+            name="psx-duckstation",
+            case_id=run_id + "-psx-duckstation",
+            token=uuid4().hex,
+            payload={},
+            runner={},
+            canonical_id=case_id,
+        )
+        if failure == "malformed-receipt":
+            with pytest.raises(NativeError, match="Independent stock gameStop receipt"):
+                coordinator.collect(case, 10)
+            receipt_failure = response["stock_game_stop_receipt_failure"]
+            assert case.diagnostic_failures == [receipt_failure]
+        else:
+            assert not coordinator.collect(case, 10)
+        assert case.stock_game_stop_receipt is None
+        assert (artifacts.path / "psx-duckstation-emulator-probe.json").is_file()
+        if failure == "none":
+            coordinator.validate_report(case)
+        elif failure in ("missing-log", "missing-refusal"):
+            with pytest.raises(NativeError, match="refusal boundary"):
+                coordinator.validate_report(case)
+    finally:
+        artifacts.close()
+
+
 def observe_x11_backend(probe: dict[str, object]) -> None:
     """Supply independently modeled original window/listener observations."""
     consumption = record(probe["native_device_consumption"])
@@ -805,7 +1003,7 @@ def test_collection_cannot_reuse_a_stale_independent_hook_pass(
     native_config = dataclasses.replace(
         config(),
         roots=None,
-        tier="mrboom-smoke",
+        selectors=("mrboom/wayland",),
         image_selection=V44,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"),
@@ -823,6 +1021,7 @@ def test_collection_cannot_reuse_a_stale_independent_hook_pass(
             artifacts=artifacts,
             run_id="2" * 32,
         )
+        coordinator.active_definition = get_case("mrboom/wayland")
         case = coordinator.make_case("mrboom-mrboom")
         _, case.stock_game_stop_receipt = mrboom_probe()
         with pytest.raises(
@@ -979,7 +1178,7 @@ def test_full_request_pending_review_can_only_change_visual_acceptance(
     reviewed_mrboom_files: tuple[Path, Path, Path, bytes],
     tmp_path: Path,
 ) -> None:
-    """A failed full request resumes only when its sole missing gate is visual."""
+    """Specialized component review cannot promote missing current native proof."""
     raw_path, _, _, _ = reviewed_mrboom_files
     report = record(json.loads(raw_path.read_bytes()))
     mrboom = record(sequence(report["cases"])[0])
@@ -1023,7 +1222,9 @@ def test_full_request_pending_review_can_only_change_visual_acceptance(
         NativeTransportWorld("none"),
         native_config=settings,
     )
-    assert transport_report["status"] == "passed"
+    assert transport_report["status"] == "failed"
+    assert transport_report["acceptance_complete"] is False
+    assert transport_report["full_regression_gate"] is False
     rows[:2] = [record(value) for value in sequence(transport_report["cases"])]
     receivers: list[dict[str, object]] = [
         {"name": name, "status": "passed"} for name in RECEIVER_CASES
@@ -1034,7 +1235,7 @@ def test_full_request_pending_review_can_only_change_visual_acceptance(
         build_id=str(report["build_id"]),
     )
     report.update(
-        tier="regression",
+        selectors=["all"],
         cases=rows,
         receiver_checks=receivers,
         parent_input=parent,
@@ -1051,14 +1252,13 @@ def test_full_request_pending_review_can_only_change_visual_acceptance(
     )
     assert report["status"] == "failed"
     captures = {name: str(path) for name, path in record(mrboom["captures"]).items()}
-    reviewed = review_mrboom_report(
-        report=report,
-        reviewer="operator",
-        accepted=MRBOOM_CAPTURES,
-        artifacts=captures,
-    )
-    assert reviewed["status"] == "passed"
-    assert reviewed["full_regression_gate"] is True
+    with pytest.raises(NativeError):
+        review_mrboom_report(
+            report=report,
+            reviewer="operator",
+            accepted=MRBOOM_CAPTURES,
+            artifacts=captures,
+        )
     assert report["status"] == "failed"
     rows[0]["status"] = "failed"
     with pytest.raises(NativeError):
@@ -1112,10 +1312,10 @@ def test_duckstation_completion_compares_original_independent_receipts(
     """Private actor argv must match before publication sanitizes either receipt."""
     clock = FakeClock()
     world = DuckstationWorld(clock)
-    probe = world._passing_report(  # noqa: SLF001 - build the existing independent producer fixture, not a production API.
+    probe = world.passing_report(
         [{"path": "emulator-before-exit.png", "mechanism": "stock grim/wlr-screencopy"}]
     )
-    world._configure_duckstation(probe)  # noqa: SLF001 - fixture-only native wire evidence is then damaged at the public reducer boundary.
+    world.configure_duckstation(probe)
     fixture, receipt = mrboom_probe()
     receipt["arguments"] = [
         "gameStop",
@@ -1206,6 +1406,7 @@ def test_duckstation_completion_compares_original_independent_receipts(
             artifacts=artifacts,
             run_id=identifier,
         )
+        coordinator.active_definition = get_case("duckstation/opengl")
         case = coordinator.make_case(world.case_name)
         case.report = probe
         case.stock_game_stop_receipt = None if fault == "missing-receipt" else receipt
@@ -1219,7 +1420,9 @@ def test_duckstation_completion_compares_original_independent_receipts(
         for name in ("selected.log", "emulator-before-exit.png"):
             case.captures[case.name + "-" + name] = case.name + "-" + name
         if fault == "none":
-            coordinator.validate_report(case)
+            with pytest.raises(NativeError, match="Required DuckStation provider"):
+                coordinator.validate_report(case)
+            assert case.behavior_passed is True
         else:
             with pytest.raises(NativeError, match="independent stock completion"):
                 coordinator.validate_report(case)
@@ -1233,11 +1436,10 @@ def native_xemu_fixture(
     """Build independent stock44 native xemu observations for consumer tests."""
     clock = FakeClock()
     world = XemuWorld(clock)
-    probe = world._passing_report(  # noqa: SLF001 - existing independent wire fixture.
+    probe = world.passing_report(
         [{"path": "emulator-before-exit.png", "mechanism": "stock grim/wlr-screencopy"}]
     )
-    world._configure_xemu_inputs(probe)  # noqa: SLF001 - fixture construction.
-    world._configure_xemu_transition(probe)  # noqa: SLF001 - fixture construction.
+    world.configure_xemu(probe)
     fixture, receipt = mrboom_probe()
     probe.update(
         case="xbox-xemu",
@@ -1404,6 +1606,7 @@ def test_native_xemu_requires_honest_surface_actor_and_independent_completion(
             artifacts=artifacts,
             run_id="a4" * 16,
         )
+        coordinator.active_definition = get_case("xemu/stock")
         case = coordinator.make_case("xbox-xemu")
         case.report = probe
         case.stock_game_stop_receipt = None if fault == "missing-receipt" else receipt
@@ -1423,20 +1626,119 @@ def test_native_xemu_requires_honest_surface_actor_and_independent_completion(
         artifacts.close()
 
 
+@pytest.mark.parametrize(
+    ("changed_field", "replacement"),
+    [
+        (None, None),
+        ("config", "/userdata/system/configs/xemu/operator-private.toml"),
+        ("config_path", "/userdata/system/configs/xemu/operator-private.toml"),
+        ("config", {"fixture": "unretained xemu TOML contents"}),
+        ("config_path", 42),
+    ],
+)
+def test_collected_xemu_config_paths_survive_private_reduction(
+    tmp_path: Path, changed_field: str | None, replacement: object
+) -> None:
+    """Reopen required paths from private collection without leaking other values."""
+    clock, world, probe, receipt, configuration = native_xemu_fixture()
+    definition = get_case("xemu/stock")
+    expected = "/userdata/system/configs/xemu/xemu.toml"
+    fields = (
+        ("disposable_state", "config"),
+        ("native_device_consumption", "config_path"),
+    )
+    for section, field in fields:
+        if changed_field == field:
+            mutable_receipt(probe[section])[field] = replacement
+    backend = mutable_receipt(probe["backend_identity"])
+    backend["config"] = expected
+    backend["config_contents"] = {"fixture": "unretained xemu TOML contents"}
+
+    class XemuEvidenceWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            assert request["canonical_id"] == definition.id
+            return {
+                "files": {
+                    "emulator-probe.json": base64.b64encode(
+                        json.dumps(probe).encode()
+                    ).decode(),
+                    "selection.json": base64.b64encode(
+                        json.dumps({"entry": world.selection_entry}).encode()
+                    ).decode(),
+                    "selected.log": base64.b64encode(b"Modeled xemu output").decode(),
+                    "emulator-before-exit.png": base64.b64encode(
+                        fixture_png(width=definition.width, height=definition.height)
+                    ).decode(),
+                },
+                "stock_game_stop_receipt": receipt,
+            }
+
+    run_id = "a4" * 16
+    with Artifacts(tmp_path, run_id) as artifacts:
+        coordinator = Coordinator(
+            config=configuration,
+            transport=XemuEvidenceWorld(clock),
+            clock=clock,
+            artifacts=artifacts,
+            run_id=run_id,
+        )
+        coordinator.active_definition = definition
+        case = coordinator.make_case(definition.legacy_name)
+        assert not coordinator.collect(case, 10)
+        retained_bytes = (artifacts.path / "xbox-xemu-emulator-probe.json").read_bytes()
+        assert b"operator-private.toml" not in retained_bytes
+        assert b"unretained xemu TOML contents" not in retained_bytes
+        retained = record(json.loads(retained_bytes))
+        backend = record(retained["backend_identity"])
+        assert not {"config", "config_contents"} & backend.keys()
+        for section, field in fields:
+            observed = record(retained[section])
+            if changed_field == field:
+                assert field not in observed
+            else:
+                assert observed[field] == expected
+        reopened = dataclasses.replace(case, report=retained)
+        if changed_field is None:
+            coordinator.validate_report(reopened)
+            assert reopened.behavior_passed
+        else:
+            message = (
+                "Qualified stock HDD/disposable Xbox state missing"
+                if changed_field == "config"
+                else "xemu stock TOML/disc/SDL3 consumer evidence incomplete"
+            )
+            with pytest.raises(NativeError, match=message):
+                coordinator.validate_report(reopened)
+
+
 def test_native_xemu_machine_pass_cannot_qualify_bios_only_pixels(
     tmp_path: Path,
 ) -> None:
     """Native output/exit success remains unreviewed selected-guest evidence."""
+
+    class ReportCoordinator(Coordinator):
+        """Reduce the already supplied machine observations without a live run."""
+
+        def completed_report(self, case: NativeCase) -> tuple[dict[str, object], bool]:
+            """Assemble the completed report and report whether any case qualifies."""
+            self.cases = [case]
+            report = self._assemble_report(
+                names=[case.name], errors=[], selected_case=emulator_case(case.name)
+            )
+            return report, bool(self._qualifications(report))
+
     clock, world, probe, receipt, configuration = native_xemu_fixture()
     artifacts = Artifacts(tmp_path, "a5" * 16)
     try:
-        coordinator = Coordinator(
+        coordinator = ReportCoordinator(
             config=configuration,
             transport=world,
             clock=clock,
             artifacts=artifacts,
             run_id="a5" * 16,
         )
+        coordinator.active_definition = get_case("xemu/stock")
         case = coordinator.make_case("xbox-xemu")
         case.report = probe
         case.stock_game_stop_receipt = receipt
@@ -1446,14 +1748,11 @@ def test_native_xemu_machine_pass_cannot_qualify_bios_only_pixels(
             "container_absent": True,
             "state_removed": True,
         }
-        coordinator.cases = [case]
-        report = coordinator._assemble_report(  # noqa: SLF001 - final consumer result.
-            [case.name], [], emulator_case(case.name)
-        )
+        report, eligible = coordinator.completed_report(case)
         assert report["status"] == "passed"
         assert report["acceptance_complete"] is False
         assert record(sequence(report["cases"])[0])["visual_acceptance"] == "unreviewed"
-        assert coordinator._qualifications(report) == {}  # noqa: SLF001 - no BIOS qualification.
+        assert not eligible
     finally:
         artifacts.close()
 
@@ -1700,31 +1999,35 @@ def test_mrboom_cli_display_defaults_follow_selected_image(
     display: str | None,
     expected: str,
 ) -> None:
-    """Plan the retained X11 route without removing either explicit44 route."""
-    arguments = ["plan", "--tier", "mrboom-smoke", "--image-profile", profile]
-    if display is not None:
-        arguments.extend(["--mrboom-display", display])
-    assert main(arguments) == 0
-    assert record(json.loads(capsys.readouterr().out))["mrboom_display"] == expected
+    """List explicit routes or the whole applicable group without hidden defaults."""
+    selector = "mrboom/" + display if display is not None else "mrboom"
+    assert main(["list", selector, "--image-profile", profile]) == 0
+    declarations = sequence(record(json.loads(capsys.readouterr().out))["cases"])
+    routes = {
+        record(row)["display"]
+        for row in declarations
+        if record(row)["applicable"] is True
+    }
+    assert routes == (
+        {"wayland", "x11"}
+        if display is None and profile == "batocera-v44-v3"
+        else {expected}
+    )
 
 
-def test_legacy_mrboom_explicit_wayland_refuses_before_effects() -> None:
-    """Neither configuration nor a public plan may promise legacy Wayland."""
+def test_legacy_mrboom_explicit_wayland_refuses_before_effects(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """List an inapplicable route, but refuse execution before permissions/effects."""
     with pytest.raises(NativeError, match="Legacy MrBoom"):
         dataclasses.replace(config(), mrboom_display="wayland")
-    with pytest.raises(SystemExit) as refused:
-        main(
-            [
-                "plan",
-                "--tier",
-                "mrboom-smoke",
-                "--image-profile",
-                "batocera-v43.1-generic",
-                "--mrboom-display",
-                "wayland",
-            ]
-        )
-    assert refused.value.code == 2
+    arguments = ["mrboom/wayland", "--image-profile", "batocera-v43.1-generic"]
+    assert main(["list", *arguments]) == 0
+    declaration = record(
+        sequence(record(json.loads(capsys.readouterr().out))["cases"])[0]
+    )
+    assert declaration["applicable"] is False
+    assert main(["run", *arguments]) == 2
 
 
 @pytest.mark.parametrize(

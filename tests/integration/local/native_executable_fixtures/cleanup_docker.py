@@ -13,7 +13,7 @@ def main() -> int:  # noqa: C901, PLR0912, PLR0915
     path = Path(os.environ["CLEANUP_DOCKER_STATE"])
     model = json.loads(path.read_text(encoding="utf-8"))
     containers = model["containers"]
-    expected = "e" * 64
+    expected = model["container_id"]
     action, *args = sys.argv[1:]
     output, error, status = "", "", 0
     if action == "ps":
@@ -141,17 +141,22 @@ def main() -> int:  # noqa: C901, PLR0912, PLR0915
             observed = {**containers, model["wolf"]["Id"]: model["wolf"]}
             output = json.dumps([observed[identifier] for identifier in args])
     elif action == "exec":
+        kind = args[-1]
+        tail = ["info"] if kind == "info" else ["list", kind]
+        pulse = model["pulse"]
+        owned = containers.get(expected)
+        if owned is not None and owned["State"].get("Running") is True:
+            pulse = model["pulse_live"]
         if args == [
             model["wolf"]["Id"],
             "timeout",
             "5",
             "pactl",
-            "--server=unix:/tmp/sockets/pulse-socket",
-            "list",
-            "short",
-            args[-1],
-        ] and args[-1] in ("sinks", "sources"):
-            output = "1\towned-fixture-audio\n"
+            "--server=" + pulse["server"],
+            "--format=json",
+            *tail,
+        ] and kind in ("info", "sinks", "sources", "modules"):
+            output = json.dumps(pulse[kind])
         else:
             status = 2
     elif action in ("stop", "rm"):

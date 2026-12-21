@@ -32,15 +32,14 @@ from .input_transport import (
     sysname,
     verify_application,
 )
-from .native_diagnostics import _require_lease
+from .native_diagnostics import read_root_control_file, require_input_lease
 from .native_gamepad import SessionGamepad
 from .native_keyboard import (
     HOME,
-    _bits,
-    _root_file,
     filesystem_identity,
     load_native_request,
     process_receipt,
+    read_ioctl_bits,
 )
 from .native_stock_lifecycle import (
     StockGameLifecycle,
@@ -267,7 +266,7 @@ def transport_binding(
     binding = load_native_request(
         env, prefix="GOW_NATIVE_TRANSPORT", filename="transport-request.json", home=home
     )
-    _require_lease(home / ".native-control/lease")
+    require_input_lease(home / ".native-control/lease")
     return binding
 
 
@@ -399,8 +398,8 @@ class LegacyGeneration:
             message = "Legacy shortcut reader is absent"
             raise RuntimeError(message)
         self.events = {
-            "1": _bits(source.reader, 0x80604521, 96),
-            "2": _bits(source.reader, 0x80084522, 8),
+            "1": read_ioctl_bits(descriptor=source.reader, request=0x80604521, size=96),
+            "2": read_ioctl_bits(descriptor=source.reader, request=0x80084522, size=8),
         }
 
     def state(self) -> dict[str, object]:
@@ -506,8 +505,9 @@ class LegacyDiagnosticOwner:
         fcntl.ioctl(reader, 0x80084502, identity, MUTATE_IOCTL_BUFFER)
         if (
             list(struct.unpack("4H", identity))[1:3] != [0x1209, 0x4301]
-            or _bits(reader, 0x80604521, 96) != [304, 305, 307, 315, 316]
-            or _bits(reader, 0x80604518, 96)
+            or read_ioctl_bits(descriptor=reader, request=0x80604521, size=96)
+            != [304, 305, 307, 315, 316]
+            or read_ioctl_bits(descriptor=reader, request=0x80604518, size=96)
         ):
             message = "Legacy diagnostic pad identity/capabilities differ"
             raise PermissionError(message)
@@ -778,9 +778,9 @@ class TransportDiagnostic:
         self.shortcut = service.active.state()
         self.shortcut_reader = service.active.node.open()
         self.final_reader = service.final.node.open()
-        if _bits(self.shortcut_reader, 0x80604518, 96) or _bits(
-            self.final_reader, 0x80604518, 96
-        ):
+        if read_ioctl_bits(
+            descriptor=self.shortcut_reader, request=0x80604518, size=96
+        ) or read_ioctl_bits(descriptor=self.final_reader, request=0x80604518, size=96):
             message = "Transport prepare requires neutral shortcut and SAME final"
             raise RuntimeError(message)
         for descriptor in (self.shortcut_reader, self.final_reader):
@@ -894,7 +894,7 @@ class TransportDiagnostic:
                 ):
                     message = "Transport result already belongs to another run"
                     raise PermissionError(message)
-                old, info = _root_file(path, MAX_RECEIPT)
+                old, info = read_root_control_file(path, MAX_RECEIPT)
                 if (
                     old != self.durable_payload
                     or stat.S_IMODE(info.st_mode) != PRIVATE_FILE_MODE
@@ -1411,7 +1411,7 @@ class TransportDiagnostic:
         self.guard()
         active_keys = {
             name: (
-                _bits(descriptor, 0x80604518, 96)
+                read_ioctl_bits(descriptor=descriptor, request=0x80604518, size=96)
                 if descriptor is not None and not removed[name]
                 else []
             )
@@ -1434,8 +1434,14 @@ class TransportDiagnostic:
                 or helper.reader is None
                 or helper.name != "virtual keyboard"
                 or not helper.valid()
-                or _bits(helper.reader, 0x80604521, 96) != [KEY_MENU]
-                or _bits(helper.reader, 0x80604518, 96) != [KEY_MENU]
+                or read_ioctl_bits(
+                    descriptor=helper.reader, request=0x80604521, size=96
+                )
+                != [KEY_MENU]
+                or read_ioctl_bits(
+                    descriptor=helper.reader, request=0x80604518, size=96
+                )
+                != [KEY_MENU]
                 or not isinstance(api, dict)
             ):
                 message = "Legacy send helper source/held state differs"

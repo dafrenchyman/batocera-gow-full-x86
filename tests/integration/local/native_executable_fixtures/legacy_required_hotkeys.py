@@ -16,9 +16,8 @@ from typing import TYPE_CHECKING, Self, override
 import pytest
 
 from batocera_gow.host import native_remote
-from batocera_gow.host.native_remote import OwnedState
+from batocera_gow.host.native_remote import OwnedState, record
 from tests.integration.local.native_executable_fixtures.legacy_init_seed import (
-    COMMAND,
     ObservedOperations,
     modeled_init_files,
 )
@@ -30,6 +29,15 @@ FIXTURE_MODULE = (
     "tests.integration.local.native_executable_fixtures.legacy_required_hotkeys"
 )
 TOP_LINE_LIMIT = 65
+CASE_ID = "transport/lifecycle"
+COMMAND = [
+    "/usr/bin/python3",
+    "/opt/gow-full-x86/integration.py",
+    "run",
+    CASE_ID,
+    "--manifest-version",
+    "1",
+]
 
 
 class OwnedPeer:
@@ -310,7 +318,10 @@ def capture(
             path = super().__truediv__(value)
             return type(self)(mapping.get(str(path), path))
 
-    with pytest.MonkeyPatch.context() as patch:
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        io.TextIOWrapper(io.BufferedReader(io.BytesIO(b'{"timeout":10}'))) as request,
+    ):
         patch.setattr(native_remote, "Path", ObservedPath)
 
         def inspect() -> dict[str, object]:
@@ -319,7 +330,7 @@ def capture(
         output = io.StringIO()
         patch.setattr(operation, "dispatch", inspect)
         patch.setattr(native_remote, "Operations", lambda _request: operation)
-        patch.setattr(sys, "stdin", io.StringIO('{"timeout":10}'))
+        patch.setattr(sys, "stdin", request)
         patch.setattr(sys, "stdout", output)
         status = native_remote.main()
         response = json.loads(output.getvalue())
@@ -344,9 +355,17 @@ def exercise(root: Path, fault: str) -> dict[str, object]:
             (root / "shell-session").touch()
         owned = OwnedTree(root, resources)
         state = OwnedState(root, "a" * 32 + "-receivers", "owner", 1000, 1000)
-        _, _, _, mapping = modeled_init_files(root, owned.init)
+        case_id = "frontend/full" if fault == "wrong-init-role" else CASE_ID
+        command = [*COMMAND[:3], case_id, *COMMAND[4:]]
+        _, _, _, mapping = modeled_init_files(
+            root=root, child=owned.init, command=command
+        )
         start = role_files(root=root, owned=owned, mapping=mapping)
         operation = RoleOperations(state, owned.init)
+        operation.request["canonical_id"] = case_id
+        config = record(operation.container["Config"])
+        config["Cmd"] = command
+        operation.container["Config"] = config
         operation.top_visible = fault != "top-unavailable"
         operation.container["Id"] = "b" * 64
         operation.candidates = [

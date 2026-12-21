@@ -8,7 +8,9 @@ import signal
 import subprocess
 import sys
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -17,25 +19,28 @@ from batocera_gow.host.native_remote import record, sequence
 from batocera_gow.runtime import native_diagnostics
 from batocera_gow.runtime.diagnostics import xenia_bootstrap
 from batocera_gow.runtime.input_transport import process_stat
+from tests.integration.local.emulator_probe_helpers.setup_leaf_smoke import (
+    watch_command_reads,
+)
 
 _HELPER = Path(__file__).with_name("emulator_probe_helpers") / "bootstrap_process.py"
+_CACHE = Path("system/.cache/winetricks/vcrun2022")
+_LOG = Path("system/wine-bottles/xbox360/xenia-canary/xenia.log")
 
 
 @pytest.fixture
 def bootstrap_tree(
     request: pytest.FixtureRequest,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     """Own and reap both launcher and descendant using explicit readiness."""
     mode = str(getattr(request, "param", "normal"))
-    log = tmp_path / "fixed-canary-prefix" / "xenia.log"
-    log.parent.mkdir(mode=0o700)
+    log = tmp_path / _LOG
+    log.parent.mkdir(mode=0o700, parents=True)
     log.write_bytes(b"i> 00000001 fixture producer initialized\n")
-    monkeypatch.setattr(xenia_bootstrap, "_XENIA_LOG", log, raising=False)
-    stdin_path = tmp_path / "fixed-cache" / "vc_redist.x86.exe"
+    stdin_path = tmp_path / _CACHE / "vc_redist.x86.exe"
     if mode == "cache-stdin":
-        stdin_path.parent.mkdir(mode=0o700)
+        stdin_path.parent.mkdir(mode=0o700, parents=True)
         stdin_path.write_bytes(b"private fixed installer input")
     launcher = subprocess.Popen(  # noqa: S603 - Maintained inert process/stdio fixture.
         [
@@ -71,22 +76,21 @@ def bootstrap_tree(
 def test_bootstrap_reads_original_tree_and_fixed_cache_without_pipe_consumption(
     bootstrap_tree: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     *,
     missing_cache: bool,
 ) -> None:
     """Installer tokens, kernel waits and pipe joins survive without argv/paths."""
     launcher, child = bootstrap_tree
-    cache = tmp_path / "fixed-cache"
-    cache.mkdir()
+    cache = tmp_path / _CACHE
+    cache.mkdir(parents=True)
     (cache / "vc_redist.x86.exe").write_bytes(b"not an installer")
     if not missing_cache:
         (cache / "vc_redist.x64.exe").write_bytes(b"another fixture")
-    monkeypatch.setattr(xenia_bootstrap, "_CACHE", cache)
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     assert result["status"] == ("partial" if missing_cache else "complete")
     assert result["tree_status"] == "complete"
@@ -123,9 +127,10 @@ def test_bootstrap_retains_only_unique_setup_leaf_operands_privately(
     """Ordered kernel argv and executable bytes belong only to the admitted leaf."""
     launcher, child = bootstrap_tree
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     leaf = record(result["setup_leaf"])
     assert leaf["status"] == "observed"
@@ -176,9 +181,10 @@ def test_bootstrap_refuses_nonunique_or_unreadable_setup_leaf(
     """No fallback finder or truncated raw operands may escape a partial tree."""
     launcher, _child = bootstrap_tree
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     assert result["status"] == "partial"
     assert result["tree_status"] == expected_tree
@@ -194,16 +200,14 @@ def test_bootstrap_refuses_nonunique_or_unreadable_setup_leaf(
 def test_bootstrap_joins_regular_leaf_stdin_to_fixed_cache_without_reading_it(
     bootstrap_tree: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An exact inode join names only the already-admitted fixed cache operand."""
     launcher, _child = bootstrap_tree
-    cache = tmp_path / "fixed-cache"
-    monkeypatch.setattr(xenia_bootstrap, "_CACHE", cache)
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     leaf = record(result["setup_leaf"])
     assert leaf["status"] == "observed"
@@ -217,30 +221,28 @@ def test_bootstrap_joins_regular_leaf_stdin_to_fixed_cache_without_reading_it(
 def test_bootstrap_refuses_leaf_exit_during_private_operand_read(
     bootstrap_tree: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real descendant death invalidates the private bracket, not the saved log."""
     launcher, child = bootstrap_tree
-    original = xenia_bootstrap._read  # noqa: SLF001 - Real process death at the external proc-read boundary.
+    command_path = Path(f"/proc/{child}/cmdline")
     count = 0
     descriptor = os.pidfd_open(child)
 
-    def disappear(path: Path) -> bytes:
+    def disappear() -> None:
         nonlocal count
-        if path == Path(f"/proc/{child}/cmdline"):
-            count += 1
-            if count == 2:
-                os.kill(child, signal.SIGTERM)
-                assert select.select([descriptor], [], [], 2)[0]
-        return original(path)
+        count += 1
+        if count == 2:
+            os.kill(child, signal.SIGTERM)
+            assert select.select([descriptor], [], [], 2)[0]
 
-    monkeypatch.setattr(xenia_bootstrap, "_read", disappear)
     try:
-        result = xenia_bootstrap.snapshot(
-            (launcher.pid, process_stat(launcher.pid)[1]),
-            owner_pid=os.getpid(),
-            directory=tmp_path,
-        )
+        with watch_command_reads(command_path, before=disappear):
+            result = xenia_bootstrap.snapshot(
+                launcher=(launcher.pid, process_stat(launcher.pid)[1]),
+                owner_pid=os.getpid(),
+                directory=tmp_path,
+                userdata=tmp_path,
+            )
         assert count == 2
         assert record(result["setup_leaf"])["status"] == "unknown"
         assert result["raw_argv_retained"] is False
@@ -255,34 +257,31 @@ def test_bootstrap_refuses_leaf_exit_during_private_operand_read(
 def test_bootstrap_refuses_same_pin_exec_changing_private_leaf_argv(
     bootstrap_tree: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A real same-executable exec cannot lend its old argv to a valid new pin."""
     launcher, child = bootstrap_tree
-    original = xenia_bootstrap._read  # noqa: SLF001 - Trigger a real exec at the proc-read boundary.
+    command_path = Path(f"/proc/{child}/cmdline")
     count = 0
 
-    def replace(path: Path) -> bytes:
+    def replace() -> None:
         nonlocal count
-        data = original(path)
-        if path == Path(f"/proc/{child}/cmdline"):
-            count += 1
-            if count == 2:
-                assert launcher.stdin is not None
-                assert launcher.stdout is not None
-                launcher.stdin.write(b"x")
-                launcher.stdin.flush()
-                assert launcher.stdout.readline() == b"changed\n"
-        return data
+        count += 1
+        if count == 2:
+            assert launcher.stdin is not None
+            assert launcher.stdout is not None
+            launcher.stdin.write(b"x")
+            launcher.stdin.flush()
+            assert launcher.stdout.readline() == b"changed\n"
 
-    monkeypatch.setattr(xenia_bootstrap, "_read", replace)
-    result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
-        owner_pid=os.getpid(),
-        directory=tmp_path,
-    )
+    with watch_command_reads(command_path, after=replace):
+        result = xenia_bootstrap.snapshot(
+            launcher=(launcher.pid, process_stat(launcher.pid)[1]),
+            owner_pid=os.getpid(),
+            directory=tmp_path,
+            userdata=tmp_path,
+        )
     assert count == 3
-    assert b"private-replaced-argv\0" in original(Path(f"/proc/{child}/cmdline"))
+    assert b"private-replaced-argv\0" in command_path.read_bytes()
     assert record(result["setup_leaf"])["status"] == "unknown"
     assert result["tree_status"] == "partial"
     assert result["raw_argv_retained"] is False
@@ -307,9 +306,10 @@ def test_bootstrap_does_not_replace_existing_private_leaf_evidence(
     else:
         artifact.write_bytes(b"preserve prior evidence")
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     assert record(result["setup_leaf"])["status"] == "unknown"
     assert result["raw_argv_retained"] is False
@@ -322,7 +322,6 @@ def test_bootstrap_does_not_replace_existing_private_leaf_evidence(
 def test_bootstrap_does_not_follow_cache_parent_directory_symlinks(
     bootstrap_tree: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     component: str,
 ) -> None:
     """Real symlinked parents cannot export metadata from another directory."""
@@ -332,20 +331,19 @@ def test_bootstrap_does_not_follow_cache_parent_directory_symlinks(
     target.mkdir(parents=True)
     for name in ("vc_redist.x86.exe", "vc_redist.x64.exe"):
         (target / name).write_bytes(b"private-outside-installer")
-    owned = tmp_path / "owned"
-    owned.mkdir()
-    parent = owned / "winetricks"
-    cache = parent / "vcrun2022"
+    cache = tmp_path / _CACHE
+    parent = cache.parent
+    parent.parent.mkdir(parents=True)
     if component == "parent":
         parent.symlink_to(outside, target_is_directory=True)
     else:
         parent.mkdir()
         cache.symlink_to(target, target_is_directory=True)
-    monkeypatch.setattr(xenia_bootstrap, "_CACHE", cache)
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     assert result["status"] == "partial"
     assert result["tree_status"] == "complete"
@@ -365,9 +363,10 @@ def test_bootstrap_preserves_real_overflow_and_permission_as_partial_unknown(
     """A bounded command or unreadable executable cannot acquire invented facts."""
     launcher, _child = bootstrap_tree
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     assert result["status"] == "partial"
     assert result["errors"]
@@ -391,9 +390,10 @@ def test_bootstrap_refuses_changed_or_missing_original_pin(
         launcher.stdin = None
         assert launcher.wait(timeout=5) == 0
     result = xenia_bootstrap.snapshot(
-        (pid, start + (1 if fault == "start" else 0)),
+        launcher=(pid, start + (1 if fault == "start" else 0)),
         owner_pid=os.getpid() + (1 if fault == "owner" else 0),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     assert result["status"] == "partial"
     assert result["actors"] == []
@@ -440,22 +440,24 @@ def test_bootstrap_keeps_disappearing_descendant_partial_instead_of_a_wait_guess
     """An actual exit during the read invalidates its bracket and preserves errors."""
     launcher, child = bootstrap_tree
     payload = b"private actual Canary failure during child churn\n"
-    xenia_bootstrap._XENIA_LOG.write_bytes(payload)  # noqa: SLF001 - Fixed external-file boundary.
-    original = xenia_bootstrap._stdio  # noqa: SLF001 - Control an OS exit at the real read boundary.
+    (tmp_path / _LOG).write_bytes(payload)
+    original = Path.readlink
+    child_stdin = Path(f"/proc/{child}/fd/0")
     descriptor = os.pidfd_open(child)
 
-    def disappear(root: Path) -> list[dict[str, object]]:
-        if root.name == str(child):
+    def disappear(path: Path) -> Path:
+        if path == child_stdin:
             os.kill(child, signal.SIGTERM)
             assert select.select([descriptor], [], [], 2)[0]
-        return original(root)
+        return original(path)
 
-    monkeypatch.setattr(xenia_bootstrap, "_stdio", disappear)
+    monkeypatch.setattr(Path, "readlink", disappear)
     try:
         result = xenia_bootstrap.snapshot(
-            (launcher.pid, process_stat(launcher.pid)[1]),
+            launcher=(launcher.pid, process_stat(launcher.pid)[1]),
             owner_pid=os.getpid(),
             directory=tmp_path,
+            userdata=tmp_path,
         )
         assert result["status"] == "partial"
         assert result["errors"]
@@ -486,7 +488,7 @@ def test_same_capture_keeps_private_bounded_head_tail_not_public_log_content(
 ) -> None:
     """Actual private bytes survive, with no token-parser or public content."""
     launcher, _child = bootstrap_tree
-    path = xenia_bootstrap._XENIA_LOG  # noqa: SLF001 - Fixed external-file boundary.
+    path = tmp_path / _LOG
     payload = {
         "whole": b"private-title.iso\n!> unknown actual private failure",
         "large": b"PRIVATE-HEAD\n" + b"private-gap" * 10000 + b"\nPRIVATE-TAIL",
@@ -495,9 +497,10 @@ def test_same_capture_keeps_private_bounded_head_tail_not_public_log_content(
     }[shape]
     path.write_bytes(payload)
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     log = record(result["xenia_log"])
     clipped = len(payload) > 65536
@@ -548,7 +551,7 @@ def test_fixed_log_refuses_unowned_path_shapes_without_outside_metadata(
 ) -> None:
     """Missing and unreadable fixed operands remain partial, never a clean log."""
     launcher, _child = bootstrap_tree
-    path = xenia_bootstrap._XENIA_LOG  # noqa: SLF001 - Fixed external-file boundary.
+    path = tmp_path / _LOG
     path.unlink()
     outside = tmp_path / "private-outside"
     outside.mkdir()
@@ -570,9 +573,10 @@ def test_fixed_log_refuses_unowned_path_shapes_without_outside_metadata(
         path.chmod(0o666)
     try:
         result = xenia_bootstrap.snapshot(
-            (launcher.pid, process_stat(launcher.pid)[1]),
+            launcher=(launcher.pid, process_stat(launcher.pid)[1]),
             owner_pid=os.getpid(),
             directory=tmp_path,
+            userdata=tmp_path,
         )
     finally:
         if shape == "permission":
@@ -595,7 +599,7 @@ def test_fixed_log_keeps_actual_bytes_but_marks_concurrent_mutation_partial(
 ) -> None:
     """Real changes after pread cannot masquerade as stable log provenance."""
     launcher, _child = bootstrap_tree
-    path = xenia_bootstrap._XENIA_LOG  # noqa: SLF001 - Fixed external-file boundary.
+    path = tmp_path / _LOG
     payload = b"!> private original failure\n"
     path.write_bytes(payload)
     original = os.pread
@@ -615,9 +619,10 @@ def test_fixed_log_keeps_actual_bytes_but_marks_concurrent_mutation_partial(
 
     monkeypatch.setattr(os, "pread", changing)
     result = xenia_bootstrap.snapshot(
-        (launcher.pid, process_stat(launcher.pid)[1]),
+        launcher=(launcher.pid, process_stat(launcher.pid)[1]),
         owner_pid=os.getpid(),
         directory=tmp_path,
+        userdata=tmp_path,
     )
     log = record(result["xenia_log"])
     assert log["status"] == "changed"
@@ -639,28 +644,26 @@ def test_real_failure_capture_child_separates_private_log_from_public_response(
 ) -> None:
     """The production capture consumer retains bytes even with no live display."""
     launcher, _child = bootstrap_tree
-    source = Path(__file__).resolve().parents[3] / "src"
-    log = xenia_bootstrap._XENIA_LOG  # noqa: SLF001 - Controlled fixed external operand.
+    root = Path(__file__).resolve().parents[3]
+    log = tmp_path / _LOG
     payload = b"private-title.iso\n!> unknown private GPU failure\n"
     log.write_bytes(payload)
     completed = subprocess.run(  # noqa: S603 - Owned interpreter and fixed fixture source.
         [
             sys.executable,
-            "-c",
-            (
-                "import json,sys; from pathlib import Path; "
-                "from batocera_gow.runtime import native_diagnostics as d; "
-                "from batocera_gow.runtime.diagnostics import xenia_bootstrap as b; "
-                "b._XENIA_LOG=Path(sys.argv[1]); "
-                "print(json.dumps(d._failure_checkpoint("
-                "['capture-failure',sys.argv[2],'0','0','0',sys.argv[3],sys.argv[4]])))"
-            ),
-            str(log),
+            "-m",
+            "tests.integration.local.test_xenia_bootstrap",
+            str(tmp_path),
+            "capture-failure",
             str(tmp_path / "emulator-failure.png"),
+            "0",
+            "0",
+            "0",
             str(launcher.pid),
             str(process_stat(launcher.pid)[1]),
         ],
-        env=os.environ | {"DISPLAY": ":65530", "PYTHONPATH": str(source)},
+        cwd=root,
+        env=os.environ | {"DISPLAY": ":65530", "PYTHONPATH": str(root / "src")},
         capture_output=True,
         text=True,
         check=True,
@@ -676,3 +679,14 @@ def test_real_failure_capture_child_separates_private_log_from_public_response(
     segment = record(sequence(retained["segments"])[0])
     assert base64.b64decode(str(segment["content_base64"])) == payload
     assert artifact.stat().st_mode & 0o777 == 0o600
+
+
+if __name__ == "__main__":
+    # Run the actual capture command with a fixture-owned userdata root.
+    userdata = Path(sys.argv.pop(1))
+    with patch.object(
+        xenia_bootstrap,
+        "snapshot",
+        partial(xenia_bootstrap.snapshot, userdata=userdata),
+    ):
+        raise SystemExit(native_diagnostics.main())

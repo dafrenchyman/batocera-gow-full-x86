@@ -27,7 +27,7 @@ from batocera_gow.runtime.input_transport import (
     node_identity,
 )
 from batocera_gow.runtime.native_diagnostics import stock_shortcut_inspection
-from batocera_gow.runtime.stock_hotkeys import _clear_capabilities, confine_service
+from batocera_gow.runtime.stock_hotkeys import clear_capability_sets, confine_service
 from tests.integration.local import shortcut_stock_fixture as stock_model
 
 MODULE = "tests.integration.local.native_executable_fixtures.shortcut_control"
@@ -152,7 +152,7 @@ def child_request(path: Path, payload: bytes, mode: str) -> None:
         os.setgroups([1000])
         os.setgid(1000)
         os.setuid(1000)
-        _clear_capabilities()
+        clear_capability_sets()
         no_new_privileges()
     elif mode == "unconfined":
         os.setgroups([1000])
@@ -626,7 +626,8 @@ def protocol_service(  # noqa: C901, PLR0915 - keep the owned service, consumer 
     def duplicate(actor: OwnedProcess, number: int) -> int:
         return os.open(f"/proc/{actor.pid}/fd/{number}", os.O_RDONLY | os.O_CLOEXEC)
 
-    def bits(descriptor: int, request: int, _size: int) -> list[int]:
+    def bits(descriptor: int, request: int, size: int) -> list[int]:
+        del size
         if descriptor == final.reader:
             if request == 0x80804521:
                 return [57]
@@ -685,7 +686,7 @@ def protocol_service(  # noqa: C901, PLR0915 - keep the owned service, consumer 
         patch.setattr(shortcut, "UdevPublisher", kernel.publisher_type())
         patch.setattr(
             shortcut,
-            "_monitor",
+            "open_udev_monitor",
             lambda: SimpleNamespace(
                 poll=lambda **_: SimpleNamespace(
                     action=kernel.notifications[-1], device_node="/dev/input/event91"
@@ -697,7 +698,7 @@ def protocol_service(  # noqa: C901, PLR0915 - keep the owned service, consumer 
             shortcut, "device_identity", lambda _: ("event91", os.makedev(13, 91))
         )
         patch.setattr(shortcut, "final_input_descriptors", lambda *_: [1])
-        patch.setattr(shortcut, "_bits", bits)
+        patch.setattr(shortcut, "read_ioctl_bits", bits)
         patch.setattr(shortcut, "subprocess", processes)
         patch.setattr(OwnedProcess, "duplicate", duplicate)
         patch.setattr(shortcut.StockShortcutGeneration, "_stock_details", details)

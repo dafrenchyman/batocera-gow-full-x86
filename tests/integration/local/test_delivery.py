@@ -192,7 +192,35 @@ def write_build(
         "io.gow.full-x86.experimental": "true",
     }
     (output / "build-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (output / "stock-manifest.json").write_text("{}", encoding="utf-8")
+    (root / "SOURCE.md").write_text(
+        "Recipient source and build directions.\n", encoding="utf-8"
+    )
+    sources: dict[str, Json] = {
+        "schema": 1,
+        "selections": {
+            profile: {
+                "input_sha256": "4" * 64,
+                "recipient_directions": "SOURCE.md",
+                "source_tree": "https://example.invalid/source",
+                "build_directions": "https://example.invalid/build",
+                "exact_binary_revision_known": False,
+                "preserved_notices": ["/NOTICE"],
+                "dependency_directions": "SOURCE.md",
+            }
+        },
+    }
+    (root / "build-assets/publication-sources.json").write_text(
+        json.dumps(sources), encoding="utf-8"
+    )
+    (output / "stock-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "entries": {"/NOTICE": {"type": 32768, "size": 12}},
+            }
+        ),
+        encoding="utf-8",
+    )
     return manifest
 
 
@@ -1041,6 +1069,7 @@ def test_real_historical_seed_uses_exact_policy_attestation_not_invented_labels(
     labels: dict[str, Json] = {
         "org.opencontainers.image.version": "43.1",
         "io.gow.full-x86.input.sha256": (
+            # pragma: allowlist nextline secret -- public Batocera 43.1 input SHA-256.
             "7ac08d5fcf6f9c00e85e71b6d0c68ddffe710f1e0667aab2931c5bf1509018b8"
         ),
     }
@@ -1376,3 +1405,56 @@ def test_installed_publisher_cli_runs_through_owned_registry_processes(
             assert receipt["failed_stage"] == REPOSITORY + ":batocera-v44"
     if retained:
         assert (output / "publication-manifest.json").read_bytes() == previous
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "source_tree",
+        "recipient_directions",
+        "preserved_notices",
+        "dependency_directions",
+    ],
+)
+def test_selected_source_omissions_refuse_read_only_before_auth_or_registry(
+    publication: tuple[publish.Publisher, RegistryFixture, Path],
+    field: str,
+) -> None:
+    """Missing selected legal directions cannot reach an expensive registry stage."""
+    publisher, registry, output = publication
+    source_path = publisher.paths.root / "build-assets/publication-sources.json"
+    policy = publish.read_json(source_path)
+    selections = record(policy["selections"])
+    selected = record(selections["batocera-v43.1-generic"])
+    selected.pop(field)
+    selections["batocera-v43.1-generic"] = selected
+    policy["selections"] = selections
+    source_path.write_text(json.dumps(policy), encoding="utf-8")
+    receipt = output / "publication-manifest.json"
+    receipt.write_bytes(b"preserved previous receipt")
+    with pytest.raises((ValueError, TypeError, OSError)):
+        publisher.preflight()
+    assert receipt.read_bytes() == b"preserved previous receipt"
+    assert all(call[:3] == ("docker", "image", "inspect") for call in registry.calls)
+
+
+def test_application_cannot_select_stock_only_source_admission(
+    publication: tuple[publish.Publisher, RegistryFixture, Path],
+) -> None:
+    """A stock-only role cannot let an application omit dependency directions."""
+    publisher, registry, output = publication
+    path = output / "build-manifest.json"
+    manifest = publish.read_json(path)
+    manifest["role"] = "stock-base"
+    manifest["selection"] = record(profile_selection("batocera-v43.1-generic").record())
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    source_path = publisher.paths.root / "build-assets/publication-sources.json"
+    sources = publish.read_json(source_path)
+    entry = record(record(sources["selections"])["batocera-v43.1-generic"])
+    del entry["dependency_directions"]
+    sources["selections"] = {"batocera-v43.1-generic": entry}
+    source_path.write_text(json.dumps(sources), encoding="utf-8")
+    with pytest.raises(publish.DeliveryError, match="application role"):
+        publisher.preflight()
+    assert registry.calls == []
+    assert not (output / "publication-manifest.json").exists()

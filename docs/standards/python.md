@@ -22,6 +22,14 @@ Root [project configuration](../../pyproject.toml) declares the installed `src/b
 - Avoid mutable default arguments and hidden shared state. Make mutation visible in the API, especially when a caller supplies a collection.
 - Prefer cohesive classes for stateful domain concepts and orchestration. Use functions for pure stateless helpers.
 
+### Private names
+
+Use the owning module's public API. Do not import or access another module's private names, including functions, classes, exceptions and constants prefixed with `_`. Use a class's public methods and attributes from outside that class. Subclasses may use protected members intended for them. Tests follow the same boundaries and exercise observable behavior through public APIs.
+
+If another module needs the behavior, expose the smallest typed public operation at the owner or move genuinely shared behavior to a focused module. Keep implementation details private. Do not rename every imported helper or re-export a private name just to silence a diagnostic.
+
+Basedpyright's [`reportPrivateUsage`](https://docs.basedpyright.com/v1.40.2/configuration/config-files/#type-check-rule-overrides) reports these accesses. See [current tooling](../current/tooling.md#basedpyright-cli-and-zed) for how the commit hook handles diagnostic severity.
+
 ### Keyword arguments at call sites
 
 When a function, method or constructor call supplies more than two arguments, pass every argument by keyword, including the first two. Count positional and keyword arguments together; exclude the implicit `self` or `cls` receiver. Use the declared parameter names, not the names of the variables holding the values.
@@ -85,11 +93,13 @@ Keep namespaces at the CLI boundary and pass typed values into application APIs.
 ## Modules and packages
 
 - Give each module a cohesive responsibility. Separate CLI parsing and dependency assembly from transport, filesystem operations, validation and application orchestration when those concerns have independently meaningful contracts.
-- Organize related modules into named packages when a feature spans multiple responsibilities. Follow [repository layout](repo-layout.md) for placement and preserve host, builder, runtime and remote-execution dependency boundaries.
-- Keep entry points thin. They parse arguments, resolve configuration, construct collaborators and invoke application behavior. Reusable behavior belongs in importable modules.
+- Follow [repository layout](repo-layout.md#installed-application) for feature packages and execution boundaries.
+- Keep entry points thin. Parse arguments, resolve configuration, construct collaborators and call the application. Transport and evidence modules must not import the CLI or coordinator. Put contracts they share in modules that neither depend on the CLI nor coordinate execution.
 - Keep coordinators focused on sequencing, state transitions and resource lifetime. Delegate transport, artifact handling and scenario-specific validation to cohesive collaborators or functions. Keep tightly coupled lifecycle and cleanup invariants together.
 - Before extending a module, check whether the new behavior belongs to its existing responsibility. Extract an independently meaningful responsibility rather than continuing to append unrelated behavior.
-- Treat module length as a review signal, not a quota. A split must improve ownership, dependency direction or independent testing. Avoid catch-all `utils.py`, numbered file fragments, and mixins that merely distribute one large class across files.
+- Aim for modules under 500 lines. At 500 lines, review whether the module has responsibilities that can be split. Above 1,000 lines, record in the review which responsibilities must stay together and why.
+- An oversized module can take a targeted fix without a full split, but it must not absorb another independent responsibility. Split by ownership, dependency direction or behavior that can be tested independently. Keep related lifecycle and cleanup code together rather than spreading it across numbered files or mixins to meet a line count.
+- Apply these thresholds in review, not as a pre-commit check.
 
 ## Google-style docstrings
 
@@ -156,7 +166,7 @@ import vendor_parser  # type: ignore[import-untyped]  # Vendor ships no typing m
 
 Use the actual diagnostic code and real reason, not this example verbatim. Keep untyped results behind a small typed boundary. Do not set global `ignore_missing_imports`, disable strict mode, or suppress unrelated errors. Remove an exception when typing support becomes available.
 
-## Tests and independent line coverage
+## Behavioral tests and optional coverage
 
 Use pytest for behavior, boundaries, exceptions, state transitions and regressions. Assert meaningful results and observable side effects, using `pytest.raises` for failure contracts. Fixtures expose required setup and avoid shared mutable state. Parametrize shared contracts without obscuring why each case exists. Historical unittest and container/native results retain their original scope; they are not passing evidence for the moved pytest suite.
 
@@ -168,12 +178,10 @@ Keep test-only executable Python in maintained `.py` files under `tests/`, withi
 
 Do not embed test programs in strings passed to Python `-c`, `exec` or `eval`, or generate them by concatenating Python source. If a transport or wrapper needs source bytes, read or copy a maintained `.py` fixture without templating its code. Strings remain appropriate for data under test, such as logs, configuration, tracebacks and Python text supplied to a parser.
 
-Preserve interpreter flags, readiness and stdio protocols, descriptor lifetimes and cleanup when extracting helpers. Keep application subprocesses covered; stdlib-only synthetic children may retain their explicitly justified `-S` isolation. See the checked fixtures beside the [local integration tests](../../tests/integration/local/).
+Preserve interpreter flags, readiness and stdio protocols, descriptor lifetimes and cleanup when extracting helpers. When explicitly measuring coverage, include application subprocesses; stdlib-only synthetic children may retain their explicitly justified `-S` isolation. See the checked fixtures beside the [local integration tests](../../tests/integration/local/).
 
-### Application coverage
+### Optional application coverage
 
-Require at least 80% application line coverage, independently measured from branch results or tooling-only tests. Include all applicable application source under `src/batocera_gow/`, including unexecuted builder, runtime, remote and native coordinator modules. Historical Wolf-integration coverage and inherited-file exceptions do not apply to modernization.
+Judge tests by observable behavior, consumer-visible failures and regression risk, not executed-line totals. Coverage reporting is an explicitly requested diagnostic, with no numerical floor, compulsory instrumentation, report-completeness check or measurement receipt in behavioral acceptance or qualification.
 
-Keep branch reporting enabled and inspect untested decisions, without a separate numerical branch floor. Do not exclude meaningful code to reach the line floor. Explain justified exclusions and preserve execution-environment boundaries when combining measurements.
-
-The independent gate must consume a fresh report from the same test run and enforce lines independently. Coverage.py's branch-enabled combined percentage alone is insufficient. Missing reports, invalid measurements/counts or nonfinite thresholds must fail rather than count as coverage success. Root configuration enables branch reporting over `batocera_gow`; the permanent independent coverage gate belongs to modernization ticket 02. This documentation update establishes no current application percentage or passing gate.
+Use pytest-cov options when a report helps inspect untested decisions. Root reporting configuration includes the complete application source and branches without excluding executable lines. Keep measurement scope and environment limits explicit; a report does not prove stock/native behavior. Missing or failed optional reporting cannot override successful behavioral results, and a report cannot repair a failed behavioral check. Historical measurements and completed contracts retain their original meaning.

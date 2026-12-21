@@ -1,9 +1,11 @@
 """Own runtime process groups independently of either display integration."""
 
+import math
 import os
 import signal
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from types import FrameType
 from typing import Protocol, TextIO
 
@@ -45,6 +47,32 @@ def launch_process(  # noqa: PLR0913 - explicit Popen command, environment and b
     )
 
 
+def unreaped_child_identity(process: subprocess.Popen[bytes]) -> tuple[int, int]:
+    """Read this owned child's identity before its sole wait can release the PID.
+
+    An exited, unreaped child still has immutable procfs start ticks. Unlike
+    live actor admission, this receipt must accept that child's zombie state.
+    The caller must own this Popen child and must not have polled or waited it.
+    """
+    value = Path(f"/proc/{process.pid}/stat").read_text(encoding="utf-8")
+    try:
+        leader, separator, tail = value.rpartition(") ")
+        fields = tail.split()
+        parent, start = int(fields[1]), int(fields[19])
+    except (IndexError, ValueError) as error:
+        message = "Cannot establish owned child identity"
+        raise ProcessLookupError(message) from error
+    if (
+        not separator
+        or not leader.startswith(f"{process.pid} (")
+        or parent != os.getpid()
+        or start <= 0
+    ):
+        message = "Owned child identity changed"
+        raise ProcessLookupError(message)
+    return parent, start
+
+
 class ProcessSupervisor:
     """Own only processes it starts and borrow its factory, clock and sleeper."""
 
@@ -68,8 +96,9 @@ class ProcessSupervisor:
     def signal(self, number: int, frame: FrameType | None) -> None:
         """Record a termination request for the normal owned-child cleanup."""
         del frame
+        if not self.stopping:
+            self.signal_number = number
         self.stopping = True
-        self.signal_number = number
 
     def install_signals(self) -> None:
         """Temporarily handle TERM/INT, retaining the caller's handlers."""
@@ -88,6 +117,7 @@ class ProcessSupervisor:
         pass_fds: Sequence[int] = (),
     ) -> subprocess.Popen[bytes]:
         """Start and own one process group; supplied file objects stay borrowed."""
+        self.check(())
         child = self._process_factory(
             command,
             env=env,
@@ -164,13 +194,40 @@ class ProcessSupervisor:
             except ChildProcessError:
                 break
 
+    def wait_child(
+        self, child: subprocess.Popen[bytes], *, timeout: float | None = None
+    ) -> int:
+        """Wait for an owned child with cancellation and one original deadline.
+
+        Args:
+            child: A child returned by this supervisor's spawn.
+            timeout: Optional seconds from entry, never reset while polling.
+
+        Raises:
+            InterruptedError: If TERM/INT was requested, even at child completion.
+            subprocess.TimeoutExpired: If the original wait deadline expires.
+            ValueError: If this supervisor does not own the child.
+        """
+        if child not in self.children:
+            message = "Cannot wait for an unowned child"
+            raise ValueError(message)
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            message = "Owned child timeout must be finite and nonnegative"
+            raise ValueError(message)
+        deadline = None if timeout is None else self._monotonic() + timeout
+        while True:
+            self.check(())
+            status = child.poll()
+            if status is not None:
+                self.check(())
+                return status
+            remaining = None if deadline is None else deadline - self._monotonic()
+            if timeout is not None and remaining is not None and remaining <= 0:
+                raise subprocess.TimeoutExpired(child.args, timeout)
+            self._sleep(0.05 if remaining is None else min(0.05, remaining))
+
     def run_child(
         self, command: Sequence[str], env: Mapping[str, str] | None = None
     ) -> int:
         """Wait for one owned child while honoring termination requests."""
-        child = self.spawn(command, env)
-        while child.poll() is None:
-            if self.stopping:
-                raise InterruptedError(128 + (self.signal_number or signal.SIGTERM))
-            self._sleep(0.05)
-        return child.wait()
+        return self.wait_child(self.spawn(command, env))

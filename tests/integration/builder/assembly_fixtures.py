@@ -2,25 +2,34 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 import pytest
 
-from batocera_gow.builder.assemble import Assembler, extract_archive, package_root, run
+from batocera_gow.builder import assemble as assembly
+from batocera_gow.builder.assemble import (
+    Assembler,
+    extract_archive,
+    package_additions,
+    run,
+)
 from batocera_gow.builder.inventory import (
     Entry,
     Inventory,
-    compare_file,
+    checked_local,
+    read_object,
     read_snapshot,
-    saved_image_layer,
-    verify_image,
+    string,
+    verify_derived_archive,
 )
 from batocera_gow.host.common import (
     ProjectPaths,
@@ -28,6 +37,7 @@ from batocera_gow.host.common import (
     isolated_environment,
 )
 from batocera_gow.host.image import ImagePackager
+from batocera_gow.host.native_remote import NativeError, storage_observation
 from batocera_gow.provenance import project_mounts
 from batocera_gow.runtime.selection import profile_selection
 
@@ -97,6 +107,8 @@ def make_disk(
     fat = directory / "fat-tree"
     (fat / "boot").mkdir(parents=True)
     (fat / "EFI/BOOT").mkdir(parents=True)
+    (fat / "empty/nested").mkdir(parents=True)
+    (fat / ".hidden-seed").write_bytes(b"hidden FAT seed")
     for name in ("batocera", "rufomaculata"):
         if name != "rufomaculata" or not missing_secondary:
             shutil.copyfile(directory / name, fat / "boot" / name)
@@ -147,6 +159,52 @@ def make_disk(
     ):
         shutil.copyfileobj(source, destination)
     return compressed, expected
+
+
+def test_actual_filesystem_admission_precedes_disk_and_expanded_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use real GPT/FAT/ext4/SquashFS readers without a complete image build."""
+    image, _expected = make_disk(tmp_path / "input")
+    output = tmp_path / "output"
+    output.mkdir()
+    builder = Assembler(image, output, project_root=tmp_path)
+    original = image.read_bytes()
+    observed = storage_observation(output)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            assembly,
+            "storage_observation",
+            lambda _path: {
+                **observed,
+                "quota": "unknown",
+            },
+        )
+        with pytest.raises(NativeError, match="allowance is unknown"):
+            builder.unpack_disk(builder.decompressed_size())
+    assert image.read_bytes() == original
+    assert not builder.disk.exists()
+    builder.unpack_disk(builder.decompressed_size())
+    builder.extract_boot()
+    assert builder.boot_paths == len(list(builder.boot.rglob("*"))) + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            assembly,
+            "storage_observation",
+            lambda _path: {
+                **storage_observation(output),
+                "available_inodes": 4096,
+            },
+        )
+        with pytest.raises(NativeError, match="Insufficient"):
+            builder.layer_requirements()
+    assert not builder.root.exists()
+    assert not (output / "stock-share.tar").exists()
+    layers, remaining = builder.layer_requirements()
+    assert all(layer["inode_count"] > 0 for layer in layers.values())
+    assert remaining > 32 * 1024 * 1024 * 3
+    assert len(builder.storage_admissions) == 3
 
 
 def exercise(directory: Path, project_root: Path) -> None:
@@ -256,17 +314,42 @@ def _verify_package(directory: Path, output: Path) -> None:
         run(["setfacl", "-m", "u:1000:rwx", path])
     package = directory / "package"
     package.mkdir()
-    package_root(
-        output / "stock-root.tar",
-        output / "stock-manifest.json",
-        directory / "bridge.tar",
-        runtime,
-        output / "stock-share.tar",
-        package,
+    (directory / "base-layers").mkdir()
+    layers = assembly.stock_base_layers(
+        stock_root=output / "stock-root.tar",
+        seed=output / "stock-share.tar",
+        output=directory / "base-layers",
+    )
+    package_additions(
+        runtime=runtime,
+        bridge=directory / "bridge.tar",
+        base_share_layer=layers[-1],
+        output=package,
     )
     packaged = directory / "packaged-root"
     packaged.mkdir()
-    extract_archive(package / "final-root.tar", packaged)
+    for layer in [
+        *layers,
+        package / "dependency.tar",
+        package / "compiled.tar",
+        package / "project.tar",
+    ]:
+        extract_archive(layer, packaged)
+    (directory / "composition.json").write_text(
+        json.dumps(
+            {
+                "base_layers": [
+                    layer.relative_to(directory).as_posix() for layer in layers
+                ],
+                "added_layers": [
+                    "package/dependency.tar",
+                    "package/compiled.tar",
+                    "package/project.tar",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     Inventory.compare(reference, Inventory(packaged).capture())
     assert (packaged / "opt/gow-full-x86/stock-share.tar").read_bytes() == (
         output / "stock-share.tar"
@@ -308,22 +391,156 @@ def _verify_refusals(directory: Path, project_root: Path) -> None:
         assert not (failed_output / "assembly-manifest.json").exists()
 
 
+def exercise_current_source_dispatch(
+    *, project_root: Path, builder: str, docker: list[str]
+) -> dict[str, object]:
+    """Reach current storage admission through the real host assembly dispatcher.
+
+    Only the synthetic official input and its read-only release descriptor are
+    substituted. Source mounts and the actual already-provisioned builder stay
+    real. No copied checkout, new image or production selection is involved.
+    """
+    original_checked = checked_local
+    original_read = read_object
+    original_mounts = project_mounts
+    fixture = project_root / "tests/integration/builder/assembly_fixtures.py"
+    with tempfile.TemporaryDirectory(prefix="gow-admit-") as temporary:
+        base = Path(temporary)
+        work = base / "tmp"
+        work.mkdir()
+        (work / "tmp").mkdir()
+        common = [
+            *docker,
+            "run",
+            "--rm",
+            "--network=none",
+            *project_mounts(project_root),
+            "--env",
+            "PYTHONPATH=/project/src",
+        ]
+        try:
+            run(
+                [
+                    *common,
+                    "--mount",
+                    f"type=bind,src={work},dst=/work",
+                    "--mount",
+                    f"type=bind,src={fixture},dst=/fixture.py,readonly",
+                    "--entrypoint",
+                    "/opt/batocera-gow-tests/bin/python",
+                    builder,
+                    "/fixture.py",
+                    "--inside",
+                    "--prepare-dispatch",
+                ]
+            )
+            image = work / "input/tiny.img.gz"
+            release_path = project_root / "build-assets/release.json"
+            release = original_read(release_path)
+            payload = image.read_bytes()
+            release.update(
+                compressed_md5=hashlib.md5(payload, usedforsecurity=False).hexdigest(),
+                compressed_sha256=hashlib.sha256(payload).hexdigest(),
+            )
+            descriptor = work / "release.json"
+            descriptor.write_text(json.dumps(release), encoding="utf-8")
+
+            def checked_fixture(path: Path, root: Path) -> Path:
+                resolved = path.resolve()
+                if resolved.is_relative_to(work):
+                    return resolved
+                return original_checked(path, root)
+
+            def read_fixture(path: Path) -> dict[str, object]:
+                return release if path == release_path else original_read(path)
+
+            def fixture_mounts(root: Path) -> list[str]:
+                return [
+                    *original_mounts(root),
+                    "--mount",
+                    f"type=bind,src={descriptor},dst=/project/build-assets/release.json,readonly",
+                ]
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(assembly, "checked_local", checked_fixture)
+                patch.setattr(assembly, "read_object", read_fixture)
+                patch.setattr(assembly, "project_mounts", fixture_mounts)
+                result = assembly.assemble_in_builder(
+                    image=image,
+                    output=work / "assembly",
+                    builder=builder,
+                    closure_bytes=0,
+                    project_root=project_root,
+                    docker=docker,
+                )
+            admissions = result["storage_admissions"]
+            assert isinstance(admissions, list)
+            assert len(admissions) == 3
+            assert result["input_sha256"] == release["compressed_sha256"]
+            return {
+                "current_source_admissions": len(admissions),
+                "official_base_proof": False,
+                "source": "real assemble_in_builder and mounted current assembler",
+            }
+        finally:
+            run(
+                [
+                    *common,
+                    "--mount",
+                    f"type=bind,src={base},dst=/work",
+                    "--entrypoint",
+                    "/opt/batocera-gow/bin/python",
+                    builder,
+                    "-m",
+                    "batocera_gow.builder.assemble",
+                    "retire",
+                    "--output",
+                    "/work",
+                    "--name",
+                    "tmp",
+                    "--inside",
+                ]
+            )
+
+
+class AssemblyFixtureArguments(argparse.Namespace):
+    """Explicit fixture routes and builder selection without import-time cwd."""
+
+    project_root: Path | None = None
+    inside: bool = False
+    dispatch_admission: bool = False
+    prepare_dispatch: bool = False
+    builder: str | None = None
+
+
 def main() -> None:
     """Run real disposable builder assembly and exact Docker-load preservation."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, default=Path.cwd())
+    parser.add_argument("--project-root", type=Path)
     parser.add_argument("--inside", action="store_true")
-    parser.add_argument(
-        "--builder",
-        default=os.environ.get(
-            "GOW_FULL_X86_BUILDER", "batocera-gow-full-experiment-builder:trixie"
-        ),
+    parser.add_argument("--dispatch-admission", action="store_true")
+    parser.add_argument("--prepare-dispatch", action="store_true")
+    parser.add_argument("--builder")
+    args = AssemblyFixtureArguments()
+    parser.parse_args(namespace=args)
+    project_root = (args.project_root or Path.cwd()).resolve()
+    builder = args.builder or os.environ.get(
+        "GOW_FULL_X86_BUILDER", "batocera-gow-full-experiment-builder:trixie"
     )
-    args = parser.parse_args()
     if args.inside:
-        exercise(Path("/work"), args.project_root.resolve())
+        if args.prepare_dispatch:
+            make_disk(Path("/work/input"))
+            return
+        exercise(Path("/work"), project_root)
         return
-    project_root = args.project_root.resolve()
+    if args.dispatch_admission:
+        result = exercise_current_source_dispatch(
+            project_root=project_root,
+            builder=builder,
+            docker=docker_command(),
+        )
+        sys.stdout.write(json.dumps(result) + "\n")
+        return
     fixture = project_root / "tests/integration/builder/assembly_fixtures.py"
     output = project_root / "output/gow-full-x86/fixtures" / uuid.uuid4().hex
     output.mkdir(parents=True)
@@ -343,42 +560,53 @@ def main() -> None:
             f"type=bind,src={fixture},dst=/fixtures/assembly_fixtures.py,readonly",
             "--mount",
             f"type=bind,src={output},dst=/work",
+            "--env",
+            "PYTHONPATH=/project/src",
             "--entrypoint",
             "/opt/batocera-gow-tests/bin/python",
-            args.builder,
+            builder,
             "/fixtures/assembly_fixtures.py",
             "--project-root",
             "/project",
             "--inside",
         ]
     )
+    composition = read_object(output / "composition.json")
+    base_names = composition["base_layers"]
+    added_names = composition["added_layers"]
+    assert isinstance(base_names, list)
+    assert isinstance(added_names, list)
+    base_layers = [output / string(name) for name in base_names]
+    added_layers = [output / string(name) for name in added_names]
     image = "batocera-gow-full-experiment-fixture:metadata-" + uuid.uuid4().hex
     try:
-        ImagePackager(
-            docker, project_root, isolated_environment(ProjectPaths(project_root))
-        ).load(
-            output / "package/final-root.tar",
-            image,
-            {"io.gow.full-x86.fixture": "true"},
+        packager = ImagePackager(
+            docker=docker,
+            root=project_root,
+            env=isolated_environment(ProjectPaths(project_root)),
         )
-        # Compare the actual Docker-save layer bytes as well as every stock path.
+        labels = {"io.gow.full-x86.fixture": "true"}
+        loaded = packager.load_layers(
+            layers=[*base_layers, *added_layers],
+            tag=image,
+            labels=labels,
+        )
+        packager.verify_loaded(loaded, labels)
         saved = output / "exact-image-save.tar"
         with saved.open("xb") as stream:
-            # Configured Docker argv saves only this uniquely owned fixture image.
-            subprocess.run(  # noqa: S603
+            subprocess.run(  # noqa: S603 - Exact owned fixture image and frozen Docker argv.
                 [*docker, "image", "save", image], stdout=stream, check=True
             )
-        exact_layer = saved_image_layer(saved, output)
-        compare_file(exact_layer, output / "package/final-root.tar")
-        verify_image(
-            output / "assembled/stock-manifest.json",
-            image,
-            args.builder,
-            output / "verification",
-            project_root=project_root,
-            docker=docker,
-            stock_root=output / "assembled/stock-root.tar",
-            stock_share=output / "assembled/stock-share.tar",
+        verification = output / "verification"
+        verification.mkdir()
+        verify_derived_archive(
+            archive=saved,
+            output=verification,
+            expected_image=loaded.image_id,
+            expected_layers=loaded.layers,
+            base_layers=loaded.layers[: len(base_layers)],
+            stock=output / "assembled/stock-manifest.json",
+            base_share_layer=base_layers[-1],
         )
     finally:
         run([*docker, "image", "rm", image])

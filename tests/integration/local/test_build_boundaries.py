@@ -31,12 +31,18 @@ from batocera_gow.host.output_retention import (
 )
 from batocera_gow.host.qualification import preservation_evidence
 from batocera_gow.host.settings import HostSettings
+from batocera_gow.host.windows_support import WINDOWS_SUPPORT_INPUTS
+from batocera_gow.runtime.integration_cases import resolve_selectors
 from batocera_gow.runtime.selection import profile_selection
 from tests.integration.local.build_executable_fixtures import (
     FIXTURES,
     install_executable,
 )
 from tests.integration.local.build_lifecycle_fixtures import TinyBuild
+from tests.integration.local.test_windows_support import (
+    pe_fixture,
+    source_archive_fixture,
+)
 
 
 @pytest.fixture
@@ -217,6 +223,34 @@ def test_runtime_stages_native_library_source_only_for_stock_labwc(
         assert not (staged / "parent-pointer.so").exists()
 
 
+def _package_windows_support(build: Build) -> Path:
+    """Create the declared support export consumed by the packaging child."""
+    support = build.root / "windows-support-export"
+    support.mkdir(mode=0o700)
+    for name, destination in WINDOWS_SUPPORT_INPUTS:
+        path = build.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("declared input\n", encoding="utf-8")
+        shutil.copyfile(path, support / destination)
+    for name in ("xenia-first-use.exe", "windows-sdl-probe.exe"):
+        (support / name).write_bytes(pe_fixture())
+    # Public pinned SDL source revision, not a credential.
+    # pragma: allowlist nextline secret
+    revision = "e11183ea6caa3ae4895f4bc54cad2bbb0e365417"
+    (support / "BUILD-INFO.txt").write_text(
+        f"SDL source: {revision}\n"
+        "SDL linkage: static\nSDL version: 2.32.2\n"
+        "x86_64-w64-mingw32-gcc fixture compiler\n",
+        encoding="utf-8",
+    )
+    (support / "SDL-LICENSE.txt").write_bytes(b"fixture SDL legal notice\n")
+    source_archive_fixture(support)
+    for path in support.iterdir():
+        path.chmod(0o600)
+    return support
+
+
 @pytest.mark.parametrize("selection", ["configured", "direct"])
 @pytest.mark.parametrize("exit_code", [0, 9])
 def test_packaging_consumes_frozen_docker_argv(
@@ -262,18 +296,33 @@ def test_packaging_consumes_frozen_docker_argv(
     runtime = root / "runtime"
     runtime.mkdir()
     output = build.output / ("packaging-" + source.tag)
+    build.save("builder-manifest.json", {"base": "fixture-builder"})
+    build.windows_support = _package_windows_support(build)
     if exit_code:
         with pytest.raises(subprocess.CalledProcessError) as failure:
-            build.package(assembly, runtime, "fixture-builder", source)
+            build.package(
+                base_share_layer=assembly / "stock-share.tar",
+                runtime=runtime,
+                builder="fixture-builder",
+                source=source,
+            )
         assert failure.value.returncode == 1
         assert not (output / "package-manifest.json").exists()
     else:
-        assert build.package(assembly, runtime, "fixture-builder", source) == output
+        assert (
+            build.package(
+                base_share_layer=assembly / "stock-share.tar",
+                runtime=runtime,
+                builder="fixture-builder",
+                source=source,
+            )
+            == output
+        )
         manifest = json.loads(
             (output / "package-manifest.json").read_text(encoding="utf-8")
         )
         assert manifest == {"verified_stock_paths": 1}
-    assert (output / "consumed-stock").read_bytes() == b"complete fixture stock"
+    assert (output / "consumed-base-share").read_bytes() == b"fixture share"
     assert not (root / "injected").exists()
 
 
@@ -403,7 +452,7 @@ def test_builder_records_immutable_base_and_selected_interpreter(
     build_project.docker = [sys.executable, str(model)]
     evidence = build_project.output / "builder-manifest.json"
     if not valid_provenance:
-        with pytest.raises(ValueError, match="lacks immutable provenance"):
+        with pytest.raises(BuildError, match="lacks immutable provenance"):
             build_project.builder()
         assert not evidence.exists()
         assert not (build_project.root / "selected-base").exists()
@@ -470,6 +519,7 @@ def tiny_build(
                 "compressed_md5": hashlib.md5(
                     image.read_bytes(), usedforsecurity=False
                 ).hexdigest(),
+                "compressed_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
             }
         ),
         encoding="utf-8",
@@ -481,6 +531,15 @@ def tiny_build(
     (build_project.assets / "release-v44-v3.json").write_text(
         json.dumps(release), encoding="utf-8"
     )
+    runtime_source = Path(__file__).resolve().parents[3] / "src/batocera_gow"
+    fixture_source = build_project.root / "src/batocera_gow"
+    for name in (
+        "__init__.py",
+        "runtime/__init__.py",
+        "runtime/integration_cases.py",
+        "runtime/selection.py",
+    ):
+        shutil.copyfile(runtime_source / name, fixture_source / name)
     environment = dict(build_project.env)
     environment["BUILD_FIXTURE_STORE"] = str(build_project.root / "docker-store")
     monkeypatch.setenv("BUILD_FIXTURE_STORE", environment["BUILD_FIXTURE_STORE"])
@@ -500,6 +559,56 @@ def selected_payload(build: Build) -> tuple[dict[str, object], Path]:
     return manifest, build.root / str(artifact["path"])
 
 
+def _assert_image_preservation(build: Build, manifest: dict[str, object]) -> Path:
+    """Check selected image/configuration preservation and return its evidence."""
+    preservation = manifest["preservation"]
+    assert isinstance(preservation, dict)
+    result = preservation["result"]
+    assert isinstance(result, dict)
+    assert result["share_verified"] is True
+    directory = evidence_directory(build.root, build.output / "build-manifest.json")
+    report = directory / str(preservation["report"])
+    encoded_config = report.with_name("image-config.json").read_bytes()
+    assert (
+        "sha256:" + hashlib.sha256(encoded_config).hexdigest() == manifest["image_id"]
+    )
+    metadata = result["archive_metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["image"] == manifest["image_id"]
+    assert metadata["build_id"] == manifest["build_id"]
+    assert metadata["diff_ids"] == json.loads(encoded_config)["rootfs"]["diff_ids"][-3:]
+    assert read_record(report)["archive_metadata"] == metadata
+    return directory
+
+
+@pytest.mark.parametrize(
+    ("profile", "native"),
+    [("batocera-v43.1-generic", False), ("batocera-v44-v3", True)],
+)
+def test_normal_image_carries_compact_applicable_contract_revisions(
+    tiny_build: TinyBuild, profile: str, *, native: bool
+) -> None:
+    """The loaded ordinary config tells a runner which case revisions it can use."""
+    tiny_build.selection = profile_selection(profile)
+    tiny_build.execute()
+    manifest, _ = selected_payload(tiny_build)
+    inspected = DockerImages(tiny_build.docker).inspect(str(manifest["image_id"]))
+    config = inspected["Config"]
+    assert isinstance(config, dict)
+    encoded = config["Labels"]["io.gow.full-x86.integration-manifest"]
+    assert isinstance(encoded, str)
+    assert len(encoded) < 8192
+    declared = json.loads(encoded)
+    assert declared["version"] == 1
+    expected = {
+        case.id: case.contract_version
+        for case in resolve_selectors(("all",))
+        if case.applicable(tiny_build.selection)
+    }
+    assert declared["cases"] == expected
+    assert ("frontend/display" in declared["cases"]) is native
+
+
 def test_normal_build_promotes_global_current_and_retains_exact_image_evidence(
     tiny_build: TinyBuild,
     monkeypatch: pytest.MonkeyPatch,
@@ -510,14 +619,7 @@ def test_normal_build_promotes_global_current_and_retains_exact_image_evidence(
     first, first_tar = selected_payload(tiny_build)
     assert first["schema"] == 2
     assert first["adapter_revision"] == "worktree"
-    preservation = first["preservation"]
-    assert isinstance(preservation, dict)
-    result = preservation["result"]
-    assert isinstance(result, dict)
-    assert result["share_verified"] is True
-    first_evidence = evidence_directory(
-        tiny_build.root, tiny_build.output / "build-manifest.json"
-    )
+    first_evidence = _assert_image_preservation(tiny_build, first)
     snapshot = BuildSnapshot.verify(
         tiny_build.root,
         tiny_build.output / "build-manifest.json",
@@ -542,6 +644,9 @@ def test_normal_build_promotes_global_current_and_retains_exact_image_evidence(
     )
     sentinel = tiny_build.output / "operator-save.tar"
     sentinel.write_bytes(b"do not prune")
+    operator_support = first_evidence / "parent-support-operator"
+    operator_support.mkdir()
+    (operator_support / "userdata.txt").write_bytes(b"operator support")
     unverified = tiny_build.output / "packaging-newest-invalid"
     unverified.mkdir()
     (unverified / "final-root.tar").write_bytes(b"unverified operator candidate")
@@ -569,13 +674,14 @@ def test_normal_build_promotes_global_current_and_retains_exact_image_evidence(
     availability = read_record(first_tar.parent / "artifact-availability.json")
     assert '"available": false' in json.dumps(availability)
     assert sentinel.read_bytes() == b"do not prune"
+    assert (operator_support / "userdata.txt").read_bytes() == b"operator support"
     assert (
         unverified / "final-root.tar"
     ).read_bytes() == b"unverified operator candidate"
     assert not (unverified / "artifact-availability.json").exists()
-    report = read_record(tiny_build.output / "retention-report.json")
-    assert report["one_current_output"] is False
-    assert report["status"] == "deferred"
+    retention = read_record(tiny_build.output / "retention-report.json")
+    assert retention["one_current_output"] is False
+    assert retention["status"] == "deferred"
 
 
 def test_rebuild_from_previous_source_keeps_all_immutable_tags(
@@ -643,7 +749,8 @@ def test_tag_visibility_failure_preserves_selected_image(
 
 
 @pytest.mark.parametrize(
-    "metadata", ["retention-report.json", "artifact-availability.json"]
+    "metadata",
+    ["retention-report.json", "artifact-availability.json", "selection-role"],
 )
 def test_postpromotion_write_failure_reports_usable_selection(
     tiny_build: TinyBuild,
@@ -657,9 +764,14 @@ def test_postpromotion_write_failure_reports_usable_selection(
     (tiny_build.assets / "runtime/variant.env").write_text("B", encoding="utf-8")
     original = output_retention.atomic_record
     failed: Path | None = None
+    role = tiny_build.output / "selections/batocera-v43.1-generic.json"
 
     def blocked_write(path: Path, value: object) -> None:
         nonlocal failed
+        if path == role and metadata == "selection-role" and failed is None:
+            failed = path
+            message = "fixture per-profile role publication failed"
+            raise OSError(errno.EIO, message)
         if path.name == metadata and failed is None:
             failed = path
             path.unlink(missing_ok=True)
@@ -674,8 +786,12 @@ def test_postpromotion_write_failure_reports_usable_selection(
         working_tree: bool = False,
         profile: str = "batocera-v43.1-generic",
         input_image: Path | None = None,
+        windows_support: Path | None = None,
+        parent_support: Path | None = None,
+        provisioned_builder: str | None = None,
     ) -> TinyBuild:
         del paths, docker, environment, working_tree, profile, input_image
+        del windows_support, parent_support, provisioned_builder
         return tiny_build
 
     monkeypatch.setattr(output_retention, "atomic_record", blocked_write)
@@ -692,7 +808,11 @@ def test_postpromotion_write_failure_reports_usable_selection(
     assert "Built " not in result.out
     selected, artifact = selected_payload(tiny_build)
     assert failed is not None
-    assert failed.is_dir()
+    if metadata == "selection-role":
+        assert failed == role
+        assert read_record(role) == first
+    else:
+        assert failed.is_dir()
     assert selected["status"] == "success"
     assert selected["image_id"] != first["image_id"]
     report = tiny_build.output / "retention-report.json"
@@ -721,6 +841,25 @@ def test_postpromotion_write_failure_reports_usable_selection(
     )
 
 
+def _assert_interrupted_replacement(
+    build: Build, artifact: Path, candidate_directory: Path, previous_image: object
+) -> None:
+    """Protect both durable origins until a later promotion reconciles the result."""
+    owner = OutputRetention(build.root, build.docker, build.env)
+    candidate = read_record(candidate_directory / "build-manifest.json")
+    assert candidate["status"] == "not-promoted"
+    assert {record["image_id"] for record in owner.retained_selections()} == {
+        previous_image,
+        candidate["image_id"],
+    }
+    candidate_artifact = candidate["artifact"]
+    assert isinstance(candidate_artifact, dict)
+    assert set(build.output.glob("attempt-*/packaging-*/project.tar")) == {
+        artifact,
+        build.root / str(candidate_artifact["path"]),
+    }
+
+
 @pytest.mark.parametrize(
     "stage",
     [
@@ -728,6 +867,8 @@ def test_postpromotion_write_failure_reports_usable_selection(
         "assembly",
         "packaging",
         "image-load",
+        "loaded-order",
+        "loaded-startup",
         "verification",
         "stock-content",
         "stock-share",
@@ -788,12 +929,27 @@ def test_failed_normal_replacement_preserves_matching_last_good(
         DockerImages(tiny_build.docker).inspect(str(first["image_id"]))["Id"]
         == first["image_id"]
     )
-    assert list(tiny_build.output.glob("attempt-*/packaging-*/final-root.tar")) == [
-        artifact
-    ]
     failures = list(tiny_build.output.glob("attempt-*/failure.json"))
     assert len(failures) == 1
-    assert read_record(failures[0])["status"] == "failed"
+    failure_record = read_record(failures[0])
+    assert failure_record["status"] == "failed"
+    if stage in ("durable-selection", "durable-replaced"):
+        _assert_interrupted_replacement(
+            build=tiny_build,
+            artifact=artifact,
+            candidate_directory=failures[0].parent,
+            previous_image=first["image_id"],
+        )
+        assert failure_record["stage"] == "promotion"
+        assert failure_record["message"] == "fixture durable selection failed"
+    else:
+        assert set(tiny_build.output.glob("attempt-*/packaging-*/project.tar")) == {
+            artifact
+        }
+    if stage == "stock-content":
+        assert failure_record["stage"] == "layer-admission"
+        assert "/stock-program" in str(failure_record["message"])
+        assert failure_record["message_truncated"] is False
 
 
 def test_failed_verification_cli_ignores_unrelated_host_visibility(
@@ -827,8 +983,12 @@ def test_failed_verification_cli_ignores_unrelated_host_visibility(
         working_tree: bool = False,
         profile: str = "batocera-v43.1-generic",
         input_image: Path | None = None,
+        windows_support: Path | None = None,
+        parent_support: Path | None = None,
+        provisioned_builder: str | None = None,
     ) -> TinyBuild:
         del paths, docker, environment, working_tree, profile, input_image
+        del windows_support, parent_support, provisioned_builder
         return tiny_build
 
     tiny_build.env["PATH"] = str(tiny_build.root / "no-sudo")
@@ -850,7 +1010,7 @@ def test_failed_verification_cli_ignores_unrelated_host_visibility(
         DockerImages(tiny_build.docker).inspect(str(first["image_id"]))["Id"]
         == first["image_id"]
     )
-    assert list(tiny_build.output.glob("attempt-*/packaging-*/final-root.tar")) == [
+    assert list(tiny_build.output.glob("attempt-*/packaging-*/project.tar")) == [
         artifact
     ]
     failures = list(tiny_build.output.glob("attempt-*/failure.json"))
@@ -859,6 +1019,7 @@ def test_failed_verification_cli_ignores_unrelated_host_visibility(
         "status": "failed",
         "stage": "verification",
         "error": "CalledProcessError",
+        "returncode": 11,
     }
     snapshot = BuildSnapshot.verify(
         root=tiny_build.root,
@@ -913,14 +1074,17 @@ def test_failed_verification_preserves_protected_candidate_until_release(
     with ExitStack() as readers:
 
         def protected_package(
-            assembly: Path, runtime: Path, builder: str, source: BuildSource
+            base_share_layer: Path, runtime: Path, builder: str, source: BuildSource
         ) -> Path:
             packaging = package(
-                assembly=assembly, runtime=runtime, builder=builder, source=source
+                base_share_layer=base_share_layer,
+                runtime=runtime,
+                builder=builder,
+                source=source,
             )
             (packaging / "operator.tar").write_bytes(b"preserve unknown operator bytes")
             if protection == "open-reader":
-                readers.enter_context((packaging / "final-root.tar").open("rb"))
+                readers.enter_context((packaging / "project.tar").open("rb"))
             return packaging
 
         tiny_build.failure = "verification"
@@ -938,7 +1102,7 @@ def test_failed_verification_preserves_protected_candidate_until_release(
             failures = list(tiny_build.output.glob("attempt-*/failure.json"))
             assert len(failures) == 1
             attempt = failures[0].parent
-            candidates = list(attempt.glob("packaging-*/final-root.tar"))
+            candidates = list(attempt.glob("packaging-*/project.tar"))
             assert len(candidates) == 1
             candidate = candidates[0]
             report = read_record(tiny_build.output / "retention-report.json")
@@ -970,18 +1134,27 @@ def test_failed_verification_preserves_protected_candidate_until_release(
     assert_retained_selection(retained_selection)
 
 
-def test_repeated_normal_build_reconstructs_retired_inputs(
+def test_repeated_normal_build_reuses_verified_stock_and_stable_layers(
     tiny_build: TinyBuild,
 ) -> None:
-    """Same-identity replacement uses fresh verified input, not retired TAR caches."""
+    """A new project attempt reuses exact protected and stable producer layers."""
     tiny_build.execute()
     first, old_tar = selected_payload(tiny_build)
+    first_composition = first["composition"]
+    assert isinstance(first_composition, dict)
     old_evidence = evidence_directory(
         tiny_build.root, tiny_build.output / "build-manifest.json"
     )
     assert not list(old_evidence.glob("assembly-*/stock-root.tar"))
     tiny_build.execute()
     second, current_tar = selected_payload(tiny_build)
+    second_composition = second["composition"]
+    assert isinstance(second_composition, dict)
+    assert (
+        second_composition["dependency_layer"] == first_composition["dependency_layer"]
+    )
+    assert second_composition["compiled_layer"] == first_composition["compiled_layer"]
+    assert second["base"] == first["base"]
     assert current_tar != old_tar
     assert first["image_id"] != second["image_id"]
     assert not old_tar.exists()
@@ -1209,23 +1382,18 @@ def test_same_source_different_attempt_preserves_previous_immutable_image(
     package = tiny_build.package
 
     def changed_layer(
-        assembly: Path,
+        base_share_layer: Path,
         runtime: Path,
         builder: str,
         source: BuildSource,
     ) -> Path:
-        directory = package(assembly, runtime, builder, source)
-        layer = directory / "final-root.tar"
+        directory = package(base_share_layer, runtime, builder, source)
+        layer = directory / "project.tar"
         with tarfile.open(layer, "a") as stream:
             addition = tarfile.TarInfo("opt/gow-full-x86/nondeterministic")
             addition.size = 4
             addition.uid, addition.gid = os.getuid(), os.getgid()
             stream.addfile(addition, io.BytesIO(b"new!"))
-        manifest = directory / "package-manifest.json"
-        manifest.write_text(
-            json.dumps({"verified_stock_paths": 2}),
-            encoding="utf-8",
-        )
         return directory
 
     monkeypatch.setattr(tiny_build, "package", changed_layer)
@@ -1336,7 +1504,7 @@ def test_retirement_preserves_unknown_availability_metadata(
 def test_same_source_cross_profile_builds_keep_distinct_images_and_evidence(
     tiny_build: TinyBuild,
 ) -> None:
-    """Global archive retirement retains both profile-bound compact image records."""
+    """Cross-profile promotion preserves both current working artifacts and evidence."""
     tiny_build.execute()
     first, first_tar = selected_payload(tiny_build)
     first_evidence = evidence_directory(
@@ -1355,8 +1523,23 @@ def test_same_source_cross_profile_builds_keep_distinct_images_and_evidence(
     assert first["adapter_revision"] == second["adapter_revision"]
     assert first["local_image"] != second["local_image"]
     assert first["image_id"] != second["image_id"]
-    assert not first_tar.exists()
+    assert first_tar.is_file()
     assert second_tar.is_file()
+    retention = read_record(tiny_build.output / "retention-report.json")
+    assert retention["status"] == "complete"
+    assert retention["one_current_output"] is True
+    payloads = retention["payloads"]
+    assert isinstance(payloads, dict)
+    assert payloads[str(first_tar.relative_to(tiny_build.output))] == {
+        "kind": "final",
+        "available": True,
+        "disposition": "selected-dependency",
+    }
+    assert payloads[str(second_tar.relative_to(tiny_build.output))] == {
+        "kind": "final",
+        "available": True,
+        "disposition": "current",
+    }
     second_evidence = evidence_directory(
         tiny_build.root, tiny_build.output / "build-manifest.json"
     )

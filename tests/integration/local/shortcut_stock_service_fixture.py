@@ -17,7 +17,10 @@ import pytest
 from coverage import Coverage
 
 from batocera_gow.runtime import stock_shortcut_worker as child
-from batocera_gow.runtime.stock_hotkeys import confine_service
+from batocera_gow.runtime.stock_hotkeys import (
+    attest_service_confinement,
+    confine_service,
+)
 from tests.integration.local import shortcut_stock_fixture as model
 
 
@@ -89,11 +92,10 @@ def main() -> None:  # noqa: C901, PLR0915 - isolated fixture sets all stock/con
                 ),
                 "rel": {},
             }
-        if mux._uinput is not None:  # noqa: SLF001 - model kernel state on the actual stock-retained target.
-            device = mux._uinput.device  # noqa: SLF001
-            if device is not None:
-                device.events = {0: [0], **stock.events}
-                device.keys = []
+        target = mux.target
+        if target is not None and (device := target.device) is not None:
+            device.events = {0: [0], **stock.events}
+            device.keys = []
         if mode == "mutate":
             (directory / "event1.json").write_text(
                 "changed during construction", encoding="utf-8"
@@ -122,7 +124,7 @@ def main() -> None:  # noqa: C901, PLR0915 - isolated fixture sets all stock/con
             return {"uid": uid, "gid": gid, "groups": groups, "modeled": True}
 
         patches.setattr(child, "confine_service", confine)
-        patches.setattr(child, "_credentials", credentials)
+        patches.setattr(child, "attest_service_confinement", credentials)
     real_stat = os.stat
 
     def grant_stat(
@@ -162,17 +164,15 @@ def main() -> None:  # noqa: C901, PLR0915 - isolated fixture sets all stock/con
     if real_credentials:
         # The actual confinement helper remains intact. Import order is observed
         # through the production credentials receipt, before the stock imports.
-        original_credentials = child._credentials  # noqa: SLF001
-
         def confined_credentials(
             *, uid: int, gid: int, groups: list[int]
         ) -> dict[str, object]:
-            value = original_credentials(uid=uid, gid=gid, groups=groups)
+            value = attest_service_confinement(uid=uid, gid=gid, groups=groups)
             importer.confined = True
             log.append("confine")
             return value
 
-        patches.setattr(child, "_credentials", confined_credentials)
+        patches.setattr(child, "attest_service_confinement", confined_credentials)
 
     def run(mux: model.Mux) -> None:
         del mux
@@ -190,7 +190,7 @@ def main() -> None:  # noqa: C901, PLR0915 - isolated fixture sets all stock/con
         while True:
             poller.poll(50)
 
-    patches.setattr(model.Mux, "_run", run)
+    patches.setattr(model.Mux, "run_turn", run)
     try:
         with socket.socket(fileno=channel_fd) as channel:
             try:

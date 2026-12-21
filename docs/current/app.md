@@ -1,6 +1,6 @@
 # Current project state
 
-This independent repository packages complete official x86 Batocera userspace with additive GoW startup and input integration. Separate native44/stock-LabWC and legacy43.1/Xwayland-Openbox integrations share one source tree. Both final images are machine-qualified and operator-accepted. Original43.1, its userdata and unrelated services remain protected; no automatic cross-release userdata migration occurs.
+This independent repository packages complete official x86 Batocera userspace with additive GoW startup and input integration. Separate native44/stock-LabWC and legacy43.1/Xwayland-Openbox integrations share one source tree. The v44 upgrade qualified and received operator acceptance for its two final builds. The later packaged integration results below do not change those release records. Original43.1, its userdata and unrelated services remain protected; no automatic cross-release userdata migration occurs.
 
 The [Batocera v44 upgrade completion](../completed/specs/batocera-v44-upgrade/completion.md) records delivered outcomes and acceptance limits. Earlier image histories below explain particular fixes, not today's selected release or permission to repeat an operation.
 
@@ -20,6 +20,17 @@ The repository is `ghcr.io/dafrenchyman/batocera-gow-full-x86`. Published44 has 
 The public [source guide](https://github.com/dafrenchyman/batocera-gow-full-x86/blob/aef041e5959cfc6cabd5f4f3d0e5b289e28956fa/SOURCE.md) supplies available source/patch/build routes and preserves the unknown upstream binary-build revision. Its isolated publication pushed only that guide, not local implementation/planning history. Archive-body validation, indefinite upstream availability and universal licensing clearance are not established.
 
 **Automated preparation exception:** this44 publication declares worktree provenance; original43 has a legacy receipt. Positive committed-only/modern-schema `batocera-gow-remote --prepare` for these two publications is explicitly deferred, not delivered. Actual immutable registry/config recovery passes for both; strict guard refusals remain unchanged. Do not relabel provenance, convert receipts or infer automated preparation success from registry recovery. Existing deployed profiles/homes remain unchanged.
+
+### Public stock bases
+
+The separate `ghcr.io/dafrenchyman/batocera-gow-stock-base` package holds
+the verified 43.1/generic and 44/v3 stock bases. Independent package metadata
+and anonymous exact-digest pulls proved public access and matched each
+base's original configuration and ordered layers. Neither publication
+changed application aliases. These are build inputs, not qualified
+application releases. [Source directions and digest references](../../SOURCE.md#stock-base-recipients-and-operators)
+identify the versions; [ticket 19](../completed/specs/optional-image-debug/tickets/19-public-base-publication.md#2026-12-21-0125-utc)
+records the proof and its limits.
 
 ## Runtime and deployment background
 
@@ -111,6 +122,20 @@ Builds use unique build IDs and actual Docker image identities, not custom proje
 
 Thin `startup.py` selects a complete integration. Legacy owns `legacy_input.Broker`, `LegacySession`, stock hotkeygen and XTEST; native owns LabWC, private services, parent keyboard/mouse and stock-final handling without the legacy Worker. Shared utilities do not implicitly select a backend. Native44 preserves the stock context's complete key/command mappings and its root-owned `gameStop` receipt. The independent host collector reads that receipt after normal container exit; an application copy or prolonged application lifetime cannot substitute.
 
+Current source accepts startup-only `GOW_DEBUG=0|1`, default off, and deliberately
+preserves the selected value through loader environments, privilege-drop
+handoff and project wrappers. Bounded allowlisted stderr events expose startup,
+DuckStation correction decisions and Winebus stages/results without raw
+arguments, environment values or media paths. The writer uses nonblocking
+splice for pipes, including after privilege drop, and nonblocking send for
+the Unix stream socket created by the v44 stock launcher. It does not
+reopen stderr, change its flags or permissions, or pass extra descriptors.
+Full, broken and unsupported sinks disable optional events.
+Ordinary errors keep their existing stderr behavior. [Activation and limits](../../README.md#startup-selected-project-diagnostics)
+describe the operator interface. Focused [packaged debug-off/on checks](../completed/specs/optional-image-debug/tickets/03-project-debug.md)
+passed on both selections with unchanged scenario requirements. That evidence
+does not establish installation in the published images above.
+
 Per-invocation `HostSettings` uses CLI > exported environment > explicitly selected `--env-file` > defaults. There is no dotenv discovery or environment mutation. Shared `BATOCERA_GOW_ROMS_ROOT` and `BATOCERA_GOW_BIOS_ROOT` select Docker-host sources for fixed read-only native destinations. Local views remain explicit; effective mounts must be independently validated.
 
 The [startup adapter](../../src/batocera_gow/runtime/runtime.py) permits ordinary libraries in persistent userdata, separate mounts or a mix. It no longer requires separate read-only mounts or a BIOS source nested under ROMs. First initialization seeds only absent destinations and preserves existing libraries. Generated registrations and native verification remain read-only. This runtime flexibility does not weaken native content-mount checks.
@@ -140,13 +165,17 @@ The native [dependency record](../completed/specs/batocera-v44-upgrade/research/
 
 ## Automatic local output retention
 
-Normal builds stage each attempt separately. The canonical record changes only after stock/saved-image verification, exact selection and durable promotion. Failure preserves the prior selection and available payload. Consumed intermediates, failed-attempt payloads and superseded archives retire only with proven ownership/non-use; missing historical archives are not reconstructed as caches.
+Normal builds stage each attempt separately. The canonical record changes only after exact base-proof reuse, actual added-layer/configuration admission and durable promotion. Failure preserves the prior selection and available payload. Consumed intermediates, failed-attempt payloads and superseded project archives retire only with proven ownership/non-use; selected reusable dependency/compiled archives remain protected. Deliberately retired historical archives are not reconstructed as caches.
 
 `build-manifest.json` selects a project-relative `evidence_root`. Matching stock/runtime/report inputs remain indexed by exact image configuration under `output/gow-full-x86/images/`. Publication, qualification and preparation follow that selected record rather than mutable top-level paths. Archive availability is separate. Automatic retention never removes Docker images, compressed official inputs, Nix storage, remote resources or compact evidence.
 
 Actual immutable-tag identity is checked before retagging. A post-promotion retention/metadata-write error is nonzero but preserves the usable verified selection; stale availability reports do not establish cleanup. [Retention ticket01](../completed/specs/batocera-v44-upgrade/tickets/01-output-retention.md) records normal-build/installed checks, real filesystem/image fixtures and publication dry-run results, not native or registry acceptance.
 
-Global retention remains deferred for52 tiny unproven historical extraction paths. This is not a universal one-output guarantee. Generic namespace visibility is not artifact use, but actual mounts, aliases, binds and process users remain guarded. Separately authorized Docker retirement is manual, exact-identity/nonforce/no-prune work; automatic archive retention does not authorize it.
+The canonical record identifies one final artifact. Rollover protects the
+other profile's current recovery artifact, and an unresolved promotion protects
+both candidates until reconciliation. Unknown legacy paths can still defer
+cleanup. Separately authorized Docker retirement is manual and nonforce;
+automatic archive retention does not authorize image removal or pruning.
 
 Build selection independently declares release, CPU variant and display integration. `batocera-v43.1-generic` and `batocera-v44-v3` use separately pinned official inputs and shared runtime source. Root-owned `image-selection.json` binds startup/state expectations; missing or unsupported selections refuse. New immutable names include profile and unique build ID. Historical deployed references remain untouched.
 
@@ -237,7 +266,13 @@ The preceding pidfd-lifecycle image was removed from local and Wolf Docker store
 
 ## Packaging decision
 
-Docker BuildKit ADD dropped a stock file's xattr and directory timestamp precision in a fixture. The builder streams the complete final TAR as a single Docker-save layer into `docker load`, avoiding ADD unpack/repack. The unchanged inventory gate then passed; no stock-path comparison was relaxed. The [original build record](../completed/specs/gow-full-x86/completion.md) retains this packaging decision.
+Docker BuildKit ADD dropped a stock file's xattr and directory timestamp precision in a fixture, so image construction uses unchanged metadata-preserving TAR bytes rather than ADD unpack/repack. The [original build record](../completed/specs/gow-full-x86/completion.md) retains that historical finding. Ordinary builds compose verified stock, dependencies, stable compiled support and a fresh project layer. [Ticket 08](../completed/specs/optional-image-debug/tickets/08-additive-image-layers.md) records the loaded configuration, exact layer reuse and focused packaged smoke for both selections. It does not measure build speed.
+
+The [integration and diagnostics delivery](../completed/specs/optional-image-debug/completion.md)
+records a separate full packaged runtime pass for both later ordinary builds.
+The checks used the installed case inventory, no development-code mounts and
+completed required visual review. They did not release or deploy either build,
+and they do not replace exact-image qualification or physical Moonlight acceptance.
 
 ## Remote deployment and acceptance
 

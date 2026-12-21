@@ -140,6 +140,14 @@ def test_actual_x11_observation_survives_only_expected_window_loss(
     assert completed.returncode == 0, completed.stderr
 
 
+def test_native_pointer_query_distinguishes_target_from_keyboard_focus(
+    owned_x11: tuple[str, str, Path],
+) -> None:
+    """A covering window changes the real X11 target without moving key focus."""
+    completed = run_desktop(owned_x11, "native-pointer-target")
+    assert completed.returncode == 0, completed.stderr
+
+
 @pytest.mark.parametrize(
     "mode", ["pending-default", "restored-default", "foreign-default"]
 )

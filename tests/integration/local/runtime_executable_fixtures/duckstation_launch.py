@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+from batocera_gow.runtime import duckstation_visual, integration_logs
 from batocera_gow.runtime import duckstation_wrapper as wrapper
 from batocera_gow.runtime.duckstation_visual import VisualError
 
@@ -10,18 +11,23 @@ from batocera_gow.runtime.duckstation_visual import VisualError
 def main() -> None:
     """Select owned paths from argv and let the wrapper exec its stock consumer."""
     wrapper.STOCK_EXECUTABLE = sys.argv[2]
+    wrapper.SETTINGS = Path(sys.argv[1])
+    witness = Path(sys.argv[3])
+    outcome = sys.argv[4]
+    if outcome == "source-quota":
+        integration_logs.SOURCE_LOG_ROOT = wrapper.SETTINGS.parent / "source-root"
 
     def discover() -> int:
         """Record discovery and provide its selected success or refusal outcome."""
-        Path(sys.argv[3]).write_text("discovery ran", encoding="utf-8")
-        if sys.argv[4] == "failure":
+        witness.write_text("discovery ran", encoding="utf-8")
+        if outcome == "failure":
             message = "controlled discovery failure"
             raise VisualError(message)
         return 0x125
 
-    wrapper.launch(
-        ["-batch", "-nogui", "--", "private disc.chd"], Path(sys.argv[1]), discover
-    )
+    duckstation_visual.discover_visual = discover
+    sys.argv = [sys.argv[0], "-batch", "-nogui", "--", "private disc.chd"]
+    raise SystemExit(wrapper.main())
 
 
 if __name__ == "__main__":

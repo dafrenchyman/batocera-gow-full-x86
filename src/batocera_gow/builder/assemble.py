@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -20,16 +19,17 @@ from pathlib import Path
 from typing import TypedDict
 
 from batocera_gow.builder.inventory import (
+    STOCK_LAYER_BYTES,
     Inventory,
     checked_local,
     compare_file,
-    integer,
     mapping,
     read_object,
-    read_snapshot,
     string,
     validate_tar,
 )
+from batocera_gow.host.native_remote import admit_storage, storage_observation
+from batocera_gow.host.output_retention import atomic_record
 from batocera_gow.provenance import project_mounts
 from batocera_gow.runtime.selection import ImageSelection, profile_selection
 
@@ -39,6 +39,14 @@ LINUX_TYPE = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 STOCK_PARTITION_COUNT = 2
 SQUASHFS_SUPERBLOCK_BYTES = 96
 SQUASHFS_MAJOR_VERSION = 4
+EXT4_SUPERBLOCK_OFFSET = 1024
+EXT4_SUPERBLOCK_BYTES = 1024
+EXT4_MAGIC = 0xEF53
+
+# Bump when extraction, metadata preservation or stock layer layout changes.
+STOCK_BASE_FORMAT = 2
+# Version of the complete extraction/inventory contract, not physical ordering.
+STOCK_EXTRACTION_SCHEMA = 2
 
 
 class Partition(TypedDict):
@@ -153,6 +161,7 @@ def squashfs_superblock(path: Path) -> dict[str, int]:
     used = struct.unpack_from("<Q", block, 40)[0]
     if (
         major != SQUASHFS_MAJOR_VERSION
+        or inode_count == 0
         or used < SQUASHFS_SUPERBLOCK_BYTES
         or used > path.stat().st_size
     ):
@@ -200,6 +209,22 @@ class Assembler:
         self.boot: Path = self.output / "fat"
         self.root: Path = self.output / "root"
         self.partitions: list[Partition] = []
+        self.boot_paths: int = 0
+        self.storage_admissions: list[dict[str, object]] = []
+
+    def _admit_storage(self, *, phase: str, needed: int, inodes: int) -> None:
+        """Retain byte floors and check the actual builder writer's allowance."""
+        require_space(self.output, needed)
+        observed = storage_observation(self.output)
+        demand = {phase: {"assembly": {"bytes": needed, "inodes": inodes}}}
+        admitted = admit_storage({"assembly": observed}, demand)
+        self.storage_admissions.append(
+            {
+                "observation": observed,
+                "phases": demand,
+                "admission": admitted,
+            }
+        )
 
     def decompressed_size(self) -> int:
         """Measure the complete decompressed disk before allocating products."""
@@ -216,7 +241,11 @@ class Assembler:
         """Decompress and validate GPT geometry and both filesystem kinds."""
         # The first bound includes the decompressed image and one full FAT copy.
         # Expanded layer sizes are measured before either layer is extracted.
-        require_space(self.output, disk_size * 2 + self.closure_bytes * 3)
+        self._admit_storage(
+            phase="disk",
+            needed=disk_size * 2 + self.closure_bytes * 3,
+            inodes=16,
+        )
         with gzip.open(self.image, "rb") as source, self.disk.open("xb") as destination:
             shutil.copyfileobj(source, destination, 8 * 1024 * 1024)
         table = json.loads(
@@ -256,6 +285,39 @@ class Assembler:
 
     def extract_boot(self) -> None:
         """Copy the complete FAT tree and require both root images."""
+        # Bare recursive listing includes hidden/system entries and performs no
+        # extraction. An unfamiliar transcript cannot establish an inode bound.
+        listing = subprocess.check_output(  # noqa: S603
+            [
+                "/usr/bin/mdir",
+                "-a",
+                "-b",
+                "-/",
+                "-i",
+                f"{self.disk}@@{self.partitions[0]['offset']}",
+                "::*",
+            ],
+            text=True,
+        ).splitlines()
+        if not listing or any(not line.startswith("::/") for line in listing):
+            message = "Complete FAT inode inventory is unavailable"
+            raise ValueError(message)
+        # Recursive mdir can omit ancestor directory rows. Every listed path
+        # still consumes all its parents, including empty-directory entries.
+        paths = {Path("/")}
+        for line in listing:
+            path = Path(line.removeprefix("::"))
+            if ".." in path.parts:
+                message = "Complete FAT inode inventory is unavailable"
+                raise ValueError(message)
+            paths.add(path)
+            paths.update(path.parents)
+        self.boot_paths = len(paths)
+        self._admit_storage(
+            phase="boot",
+            needed=self.partitions[0]["bytes"],
+            inodes=self.boot_paths * 2 + 16,
+        )
         self.boot.mkdir()
         run(
             [
@@ -316,7 +378,32 @@ class Assembler:
         remaining = (
             expanded * 5 + self.partitions[1]["bytes"] * 3 + self.closure_bytes * 3
         )
-        require_space(self.output, remaining)
+        # Count allocated SHARE inodes directly from its validated ext4
+        # superblock. Reserved inodes overcount rather than hide real objects.
+        if self.partitions[1]["bytes"] < EXT4_SUPERBLOCK_OFFSET + EXT4_SUPERBLOCK_BYTES:
+            message = "SHARE partition cannot contain its ext4 superblock"
+            raise ValueError(message)
+        with self.disk.open("rb") as stream:
+            stream.seek(self.partitions[1]["offset"] + EXT4_SUPERBLOCK_OFFSET)
+            block = stream.read(EXT4_SUPERBLOCK_BYTES)
+        if (
+            len(block) != EXT4_SUPERBLOCK_BYTES
+            or struct.unpack_from("<H", block, 56)[0] != EXT4_MAGIC
+        ):
+            message = "SHARE inode allowance requires an ext4 superblock"
+            raise ValueError(message)
+        total = struct.unpack_from("<I", block, 0)[0]
+        free = struct.unpack_from("<I", block, 16)[0]
+        if total <= free or self.boot_paths <= 0:
+            message = "Complete SHARE and FAT inode inventory is unavailable"
+            raise ValueError(message)
+        share_inodes = total - free
+        root_inodes = sum(layer["inode_count"] for layer in metadata.values())
+        self._admit_storage(
+            phase="expanded-stock-and-share",
+            needed=remaining,
+            inodes=root_inodes * 5 + share_inodes * 3 + self.boot_paths * 2 + 10000,
+        )
         return metadata, remaining
 
     def extract_layers(self) -> None:
@@ -479,13 +566,14 @@ class Assembler:
             ]
         )
         result: dict[str, object] = {
-            "schema": 2,
+            "schema": STOCK_EXTRACTION_SCHEMA,
             "disk_bytes": disk_size,
             "partitions": self.partitions,
             "squashfs": layers,
             "remaining_space_bound_bytes": remaining,
             "closure_bytes": self.closure_bytes,
             "stock_paths": len(manifest["entries"]),
+            "storage_admissions": self.storage_admissions,
         }
         package_list = Path("/builder-packages.tsv")
         if package_list.is_file():
@@ -519,6 +607,7 @@ def assemble_in_builder(  # noqa: PLR0913
     project_root: Path,
     docker: list[str],
     profile: str = "batocera-v43.1-generic",
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Check official bytes and run installed assembly without networking."""
     image = checked_local(image, project_root)
@@ -562,6 +651,8 @@ def assemble_in_builder(  # noqa: PLR0913
             *project_mounts(project_root.resolve()),
             "--mount",
             f"type=bind,src={output},dst=/work",
+            "--env",
+            "PYTHONPATH=/project/src",
             builder,
             "--project-root",
             "/project",
@@ -578,6 +669,7 @@ def assemble_in_builder(  # noqa: PLR0913
             str(closure_bytes),
         ],
         check=True,
+        env=environment,
     )
     manifest = read_object(output / "assembly-manifest.json")
     manifest["builder"] = builder
@@ -603,6 +695,132 @@ def extract_archive(archive: Path, root: Path) -> None:
             "--delay-directory-restore",
         ]
     )
+
+
+def stock_base_layers(
+    *, stock_root: Path, seed: Path, output: Path, limit: int = STOCK_LAYER_BYTES
+) -> list[Path]:
+    """Split complete stock at member boundaries without rewriting PAX metadata.
+
+    Original directory records precede each layer's children so extraction can
+    defer their metadata restoration until traversal-bearing symlinks settle.
+    Hardlinks retain their order and may target an earlier stock layer.
+    The final seed layer contains no project code or dependency binaries.
+    """
+    if any(output.iterdir()):
+        message = "stock layer output must be fresh"
+        raise ValueError(message)
+    validate_tar(stock_root)
+    validate_tar(seed)
+    directories, groups = _stock_layer_groups(stock_root=stock_root, limit=limit)
+    directory_bytes = sum(_member_bytes(member) for member in directories)
+    if seed.stat().st_size + directory_bytes + 20480 > limit:
+        message = "complete SHARE exceeds physical layer limit"
+        raise ValueError(message)
+    needed = (
+        stock_root.stat().st_size
+        + seed.stat().st_size
+        + directory_bytes * (len(groups) + 1)
+        + 40960
+    )
+    require_space(output, needed)
+    admit_storage(
+        {"layers": storage_observation(output)},
+        {"physical-layers": {"layers": {"bytes": needed, "inodes": len(groups) + 1}}},
+    )
+    layers: list[Path] = []
+    for index, group in enumerate(groups):
+        path = output / f"stock-{index:03d}.tar"
+        _write_stock_layer(
+            stock_root=stock_root,
+            destination=path,
+            members=[*directories, *group],
+        )
+        layers.append(path)
+    path = output / "stock-share.tar"
+    _write_share_layer(seed=seed, destination=path, directories=directories)
+    layers.append(path)
+    if any(layer.stat().st_size > limit for layer in layers):
+        message = "exported stock layer exceeds physical layer limit"
+        raise ValueError(message)
+    return layers
+
+
+def _member_bytes(member: tarfile.TarInfo) -> int:
+    """Include the original extended headers and padded payload."""
+    return member.offset_data - member.offset + ((member.size + 511) // 512) * 512
+
+
+def _stock_layer_groups(
+    *, stock_root: Path, limit: int
+) -> tuple[list[tarfile.TarInfo], list[list[tarfile.TarInfo]]]:
+    directories: list[tarfile.TarInfo] = []
+    files: list[tarfile.TarInfo] = []
+    with tarfile.open(stock_root, "r:") as archive:
+        for member in archive:
+            if member.sparse is not None or archive.pax_headers:
+                message = "stock splitting requires ordinary local-PAX archive records"
+                raise ValueError(message)
+            (directories if member.isdir() else files).append(member)
+    allowance = limit - sum(_member_bytes(member) for member in directories) - 10240
+    if allowance <= 0 or any(_member_bytes(member) > allowance for member in files):
+        message = "stock member or directory metadata exceeds physical layer limit"
+        raise ValueError(message)
+    groups: list[list[tarfile.TarInfo]] = [[]]
+    used = 0
+    for member in files:
+        size = _member_bytes(member)
+        if used + size > allowance:
+            groups.append([])
+            used = 0
+        groups[-1].append(member)
+        used += size
+    return directories, groups
+
+
+def _write_stock_layer(
+    *, stock_root: Path, destination: Path, members: Sequence[tarfile.TarInfo]
+) -> None:
+    """Copy each complete original header/payload record in bounded memory."""
+    with stock_root.open("rb") as source, destination.open("xb") as stream:
+        for member in members:
+            source.seek(member.offset)
+            remaining = _member_bytes(member)
+            while remaining:
+                block = source.read(min(remaining, 8 * 1024 * 1024))
+                if not block:
+                    message = "stock archive changed during layer construction"
+                    raise ValueError(message)
+                stream.write(block)
+                remaining -= len(block)
+        stream.write(b"\0" * 1024)
+
+
+def _write_share_layer(
+    *, seed: Path, destination: Path, directories: Sequence[tarfile.TarInfo]
+) -> None:
+    """Add only the complete SHARE archive and restore original stock parents."""
+    stock_parents = {str(Path(member.name)): member for member in directories}
+    root_member = stock_parents.get(".")
+    if root_member is None:
+        message = "complete stock archive requires its root metadata"
+        raise ValueError(message)
+    with tarfile.open(destination, "w", format=tarfile.PAX_FORMAT) as archive:
+        for name in ("opt", "opt/gow-full-x86"):
+            if name in stock_parents:
+                continue
+            member = tarfile.TarInfo(name)
+            member.uid, member.gid = root_member.uid, root_member.gid
+            member.type, member.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(member)
+        member = tarfile.TarInfo("opt/gow-full-x86/stock-share.tar")
+        member.uid, member.gid = root_member.uid, root_member.gid
+        member.mode, member.size = 0o644, seed.stat().st_size
+        with seed.open("rb") as source:
+            archive.addfile(member, source)
+        for name in (".", "opt"):
+            if name in stock_parents:
+                archive.addfile(stock_parents[name])
 
 
 def compile_parent_pointer(destination: Path) -> None:
@@ -640,85 +858,37 @@ def compile_parent_pointer(destination: Path) -> None:
         (library / name).chmod(0o644)
 
 
-# This is one atomic multi-artifact packaging operation with explicit ownership.
-def package_root(  # noqa: PLR0913, PLR0917
-    stock_root: Path,
-    reference: Path,
-    bridge: Path,
-    runtime: Path,
-    seed: Path,
-    output: Path,
-) -> dict[str, object]:
-    """Package isolated additions without altering any stock metadata."""
-    if any(output.iterdir()):
-        msg = "packaging output must be fresh"
-        raise ValueError(msg)
-    reference_snapshot = read_snapshot(reference)
-    # Stock archive, closure, unpacked root, final tar and subsequent Docker
-    # import must fit without borrowing any unrelated build's storage.
-    archive_bytes = (
-        Path(stock_root).stat().st_size
-        + Path(bridge).stat().st_size
-        + Path(seed).stat().st_size
+def compile_parent_receiver(destination: Path) -> None:
+    """Compile the installed actual Wayland consumer with the existing builder."""
+    selection = ImageSelection.from_record(
+        read_object(destination / "image-selection.json")
     )
-    require_space(output, archive_bytes * 4)
-    (output / "tmp").mkdir()
-    root = output / "root"
-    root.mkdir()
-    extract_archive(stock_root, root)
-    Inventory.compare_archive(
-        archive=stock_root, reference=reference_snapshot, root=root
+    if selection.display_backend != "stock-labwc":
+        return
+    source = destination / "parent-input"
+    for name in ("receiver.c", "build.sh"):
+        if not (source / name).is_file() or (source / name).is_symlink():
+            raise ValueError("Installed parent receiver build input missing: " + name)
+    run(["/bin/sh", source / "build.sh", source / "native-receiver"])
+    (source / "native-receiver").chmod(0o755)
+    (source / "build-info.txt").chmod(0o644)
+
+
+def _additive_tar(*, root: Path, destination: Path, parents: Path) -> None:
+    """Write GNU metadata records and restore exact retained parent headers."""
+    payload = destination.with_suffix(".payload.tar")
+    retained = {".", "opt", "opt/gow-full-x86"}
+    paths = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if str(path.relative_to(root)) not in retained
     )
-    # Closure tar must contain only its isolated store paths. Even a harmless
-    # archive entry for /usr would otherwise overwrite stock directory metadata.
-    with tarfile.open(bridge, "r:*") as archive:
-        for member in archive:
-            name = member.name.rstrip("/")
-            if name not in ("nix", "nix/store") and not name.startswith("nix/store/"):
-                msg = f"closure path outside /nix/store: {name}"
-                raise ValueError(msg)
-    extract_archive(bridge, root)
-    destination = root / "opt/gow-full-x86"
-    destination.mkdir(parents=True)
-    run(
-        [
-            "rsync",
-            "-aHAX",
-            "--numeric-ids",
-            "--chown=0:0",
-            "--chmod=a+rX,go-w",
-            str(runtime) + "/",
-            str(destination) + "/",
-        ]
-    )
-    compile_parent_pointer(destination)
-    run(["setfacl", "--recursive", "--remove-all", "--remove-default", destination])
-    shutil.copyfile(seed, destination / "stock-share.tar")
-    (destination / "stock-share.tar").chmod(0o644)
-    compare_file(seed, destination / "stock-share.tar")
-    # Creation of allowed children changes stock parent directory timestamps.
-    # Restore them before both the complete comparison and final archive.
-    for name, entry in reference_snapshot["entries"].items():
-        if entry["type"] == stat.S_IFDIR:
-            directory = root / name.lstrip("/")
-            os.chown(directory, entry["uid"], entry["gid"], follow_symlinks=False)
-            directory.chmod(entry["mode"], follow_symlinks=False)
-            mtime_ns = integer(entry.get("mtime_ns"))
-            os.utime(
-                directory,
-                ns=(mtime_ns, mtime_ns),
-                follow_symlinks=False,
-            )
-    comparison = Inventory.compare_archive(
-        archive=stock_root, reference=reference_snapshot, root=root
-    )
-    result: dict[str, object] = dict(comparison)
     run(
         [
             "tar",
             "--create",
             "--file",
-            output / "final-root.tar",
+            payload,
             "--directory",
             root,
             "--format=posix",
@@ -727,47 +897,292 @@ def package_root(  # noqa: PLR0913, PLR0917
             "--xattrs",
             "--xattrs-include=*",
             "--pax-option=delete=atime,delete=ctime",
-            ".",
+            "--no-recursion",
+            "--null",
+            "--files-from=-",
+        ],
+        stdin_text="\0".join(paths) + ("\0" if paths else ""),
+    )
+    with tarfile.open(parents) as archive:
+        headers = {
+            str(Path(member.name)): member for member in archive if member.isdir()
+        }
+    required = [".", "opt", "opt/gow-full-x86"] if (root / "opt").exists() else ["."]
+    if any(name not in headers for name in required):
+        message = "base SHARE layer lacks required stock parent metadata"
+        raise ValueError(message)
+    with payload.open("rb") as source, destination.open("wb") as target:
+        # GNU tar defers directory restoration and traversal-bearing symlinks.
+        # Emit retained parents first, matching the verified format2 stock rule.
+        with parents.open("rb") as parent_stream:
+            for name in required:
+                member = headers[name]
+                parent_stream.seek(member.offset)
+                target.write(parent_stream.read(_member_bytes(member)))
+        with tarfile.open(payload) as archive:
+            end = max(
+                (member.offset + _member_bytes(member) for member in archive),
+                default=0,
+            )
+        remaining = end
+        while remaining:
+            block = source.read(min(remaining, 1024 * 1024))
+            if not block:
+                message = "additive archive changed during packaging"
+                raise ValueError(message)
+            target.write(block)
+            remaining -= len(block)
+        target.write(b"\0" * 1024)
+    payload.unlink()
+
+
+def _reuse_parent_receiver(*, source: Path, destination: Path) -> None:
+    """Admit the existing compiler export against staged source and SDK record."""
+    installed = destination / "parent-input"
+    for name in ("receiver.c", "build.sh", "PROJECT-LICENSE"):
+        expected = installed / name
+        if name == "PROJECT-LICENSE" and not expected.exists():
+            expected = destination / "LICENSE"
+        compare_file(expected, source / name)
+    binary = source / "native-receiver"
+    info = source / "build-info.txt"
+    minimum_elf_bytes = 64
+    if (
+        binary.is_symlink()
+        or not binary.is_file()
+        or not minimum_elf_bytes <= binary.stat().st_size <= 16 * 1024 * 1024
+    ):
+        message = "parent receiver export has invalid ELF bounds"
+        raise ValueError(message)
+    with binary.open("rb") as stream:
+        header = stream.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+        message = "parent receiver export is not x86_64 ELF"
+        raise ValueError(message)
+    maximum_build_info_bytes = 16384
+    if (
+        info.is_symlink()
+        or not info.is_file()
+        or not 1 <= info.stat().st_size <= maximum_build_info_bytes
+    ):
+        message = "parent receiver export has invalid build-info bounds"
+        raise ValueError(message)
+    record = info.read_text(encoding="utf-8")
+    for field in (
+        "artifact=native-receiver",
+        "compiler=cc (Debian 14.2.0-19) 14.2.0",
+        "compiler_target=x86_64-linux-gnu",
+        "wayland_client_sdk=1.23.1",
+        "wayland_protocols=1.44",
+    ):
+        if field not in record.splitlines():
+            message = "parent receiver export has incompatible build-info"
+            raise ValueError(message)
+    run(
+        [
+            "rsync",
+            "-aHAX",
+            "--numeric-ids",
+            "--chown=0:0",
+            "--chmod=a+rX,go-w",
+            str(source) + "/",
+            str(installed) + "/",
         ]
     )
-    (output / "package-manifest.json").write_text(
-        json.dumps(result, indent=2) + "\n", encoding="utf-8"
+
+
+def _package_dependency(
+    *, bridge: Path | None, work: Path, output: Path, base_share_layer: Path
+) -> None:
+    """Validate and package the declared closure without touching stock bodies."""
+    if bridge is None:
+        message = "bridge is required without dependency_layer"
+        raise ValueError(message)
+    with tarfile.open(bridge, "r:*") as archive:
+        for member in archive:
+            name = member.name.rstrip("/").removeprefix("./")
+            if name not in ("nix", "nix/store") and not name.startswith("nix/store/"):
+                message = f"closure path outside /nix/store: {name}"
+                raise ValueError(message)
+            if ".." in Path(name).parts or name.startswith("/"):
+                message = f"unsafe closure path: {name}"
+                raise ValueError(message)
+            if any(part in ("", ".", "..") for part in name.split("/")):
+                message = f"closure path outside /nix/store: {name}"
+                raise ValueError(message)
+    dependency = work / "dependency"
+    dependency.mkdir()
+    extract_archive(bridge, dependency)
+    _additive_tar(
+        root=dependency, destination=output / "dependency.tar", parents=base_share_layer
     )
-    shutil.rmtree(root)
-    shutil.rmtree(output / "tmp")
+
+
+def package_additions(  # noqa: PLR0913
+    *,
+    runtime: Path,
+    bridge: Path | None = None,
+    base_share_layer: Path,
+    output: Path,
+    compiled_layer: Path | None = None,
+    dependency_layer: Path | None = None,
+    parent_support: Path | None = None,
+) -> dict[str, object]:
+    """Package only additions, reusing exact stable archives when supplied.
+
+    Inputs are a coherent runtime stage, a declared Nix closure and the tiny
+    retained SHARE layer. No complete stock archive is consumed or extracted.
+    Output must be fresh. Returned counts describe staged runtime input inodes
+    and regular-file bytes, not stock or expanded closure sizes.
+    """
+    if any(output.iterdir()):
+        message = "packaging output must be fresh"
+        raise ValueError(message)
+    stable = ("windows-support", "native-parent-input", "parent-input")
+    paths = [runtime, *runtime.rglob("*")]
+    result: dict[str, object] = {
+        "dependency_layer": "dependency.tar",
+        "compiled_layer": "compiled.tar",
+        "project_layer": "project.tar",
+        "input_inodes": len(paths),
+        "input_bytes": sum(
+            path.lstat().st_size
+            for path in paths
+            if path.is_file() and not path.is_symlink()
+        ),
+    }
+    work = output / "staging"
+    work.mkdir()
+    try:
+        if dependency_layer is not None:
+            result["dependency_layer"] = str(dependency_layer.resolve())
+        else:
+            _package_dependency(
+                bridge=bridge,
+                work=work,
+                output=output,
+                base_share_layer=base_share_layer,
+            )
+        owned = work / "owned"
+        destination = owned / "opt/gow-full-x86"
+        destination.mkdir(parents=True)
+        run(
+            [
+                "rsync",
+                "-aHAX",
+                "--numeric-ids",
+                "--chown=0:0",
+                "--chmod=a+rX,go-w",
+                str(runtime) + "/",
+                str(destination) + "/",
+            ]
+        )
+        if (destination / "stock-share.tar").exists():
+            message = "runtime stage must not duplicate the stock SHARE seed"
+            raise ValueError(message)
+        if compiled_layer is None:
+            compile_parent_pointer(destination)
+            if parent_support is None:
+                compile_parent_receiver(destination)
+            else:
+                _reuse_parent_receiver(source=parent_support, destination=destination)
+        run(["setfacl", "--recursive", "--remove-all", "--remove-default", destination])
+        # Parent headers come only from the retained base, never the staging FS.
+        compiled = work / "compiled"
+        compiled_destination = compiled / "opt/gow-full-x86"
+        compiled_destination.mkdir(parents=True)
+        for name in stable:
+            source = destination / name
+            if source.exists() or source.is_symlink():
+                source.rename(compiled_destination / name)
+        if compiled_layer is None:
+            _additive_tar(
+                root=compiled,
+                destination=output / "compiled.tar",
+                parents=base_share_layer,
+            )
+        else:
+            result["compiled_layer"] = str(compiled_layer.resolve())
+        _additive_tar(
+            root=owned, destination=output / "project.tar", parents=base_share_layer
+        )
+        (output / "package-manifest.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8"
+        )
+    finally:
+        shutil.rmtree(work)
+    return result
+
+
+class PackageArguments(argparse.Namespace):
+    """Explicit paths at the package CLI boundary."""
+
+    runtime: Path | None = None
+    bridge: Path | None = None
+    base_share_layer: Path | None = None
+    output: Path | None = None
+    compiled_layer: Path | None = None
+    dependency_layer: Path | None = None
+    parent_support: Path | None = None
+    builder: str | None = None
+    inside: bool = False
+
+
+def _finalize_package_manifest(
+    *,
+    compiled_layer: Path | None,
+    dependency_layer: Path | None,
+    output: Path,
+    project_root: Path,
+) -> dict[str, object]:
+    """Durably record host paths for the networkless builder's package result."""
+    result = read_object(output / "package-manifest.json")
+    for name, value in (
+        ("compiled_layer", compiled_layer),
+        ("dependency_layer", dependency_layer),
+    ):
+        if value is not None:
+            result[name] = str(checked_local(value, project_root).resolve())
+    # The networkless builder owns the original record. Replace it through the
+    # host-owned output directory instead of reopening its root-owned inode.
+    atomic_record(output / "package-manifest.json", result)
     return result
 
 
 def package_command(
     argv: Sequence[str], *, project_root: Path, docker: list[str]
 ) -> dict[str, object]:
-    """Dispatch explicit package inputs to the installed networkless builder."""
-    parser = argparse.ArgumentParser(
-        description="Create a single metadata-preserving runtime root archive"
-    )
-    for flag in ("stock-root", "reference", "bridge", "runtime", "seed", "output"):
-        parser.add_argument("--" + flag, required=True, type=Path)
+    """Dispatch additive packaging to the installed networkless builder."""
+    parser = argparse.ArgumentParser(description="Create additive runtime archives")
+    required = ("runtime", "base_share_layer")
+    optional = ("bridge", "compiled_layer", "dependency_layer", "parent_support")
+    for name in (*required, "output"):
+        parser.add_argument("--" + name.replace("_", "-"), required=True, type=Path)
+    for name in optional:
+        parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--builder")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
+    args = PackageArguments()
+    parser.parse_args(argv, namespace=args)
+    if args.runtime is None or args.base_share_layer is None or args.output is None:
+        parser.error("runtime, base-share-layer and output are required")
     if args.inside:
-        return package_root(
-            args.stock_root,
-            args.reference,
-            args.bridge,
-            args.runtime,
-            args.seed,
-            args.output,
+        return package_additions(
+            runtime=args.runtime,
+            bridge=args.bridge,
+            base_share_layer=args.base_share_layer,
+            output=args.output,
+            compiled_layer=args.compiled_layer,
+            dependency_layer=args.dependency_layer,
+            parent_support=args.parent_support,
         )
     if not args.builder:
         parser.error("--builder is required")
     output = checked_local(args.output, project_root)
     output.mkdir(parents=True, exist_ok=True)
-    for name in ("stock_root", "reference", "bridge", "runtime", "seed"):
-        setattr(args, name, checked_local(getattr(args, name), project_root))
     if any(output.iterdir()):
-        msg = "packaging output must be fresh"
-        raise ValueError(msg)
+        message = "packaging output must be fresh"
+        raise ValueError(message)
     command = [
         *docker,
         "run",
@@ -779,15 +1194,25 @@ def package_command(
         *project_mounts(project_root.resolve()),
         "--mount",
         f"type=bind,src={output},dst=/work",
+        "--env",
+        "PYTHONPATH=/project/src",
     ]
     inner = ["--project-root", "/project", "package", "--inside", "--output", "/work"]
-    for name in ("stock_root", "reference", "bridge", "runtime", "seed"):
-        source = checked_local(getattr(args, name), project_root)
+    for name in (*required, *optional):
+        value = getattr(args, name)
+        if value is None:
+            continue
+        source = checked_local(value, project_root)
         target = "/inputs/" + name
         command.extend(["--mount", f"type=bind,src={source},dst={target},readonly"])
         inner.extend(["--" + name.replace("_", "-"), target])
     run([*command, args.builder, *inner])
-    return read_object(output / "package-manifest.json")
+    return _finalize_package_manifest(
+        compiled_layer=args.compiled_layer,
+        dependency_layer=args.dependency_layer,
+        output=output,
+        project_root=project_root,
+    )
 
 
 def clean_failed_assembly(output: Path) -> None:
@@ -838,6 +1263,10 @@ def retire_assembly_product(output: Path, name: str) -> None:
         "stock-root.tar",
         "stock-share.tar",
         "final-root.tar",
+        "dependency.tar",
+        "compiled.tar",
+        "project.tar",
+        "staging",
         "image-save.tar",
         "filesystem-layer.tar",
         "release.img",

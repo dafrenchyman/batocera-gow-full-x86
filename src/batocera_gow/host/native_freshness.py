@@ -7,18 +7,73 @@ import select
 import subprocess
 import time
 import zlib
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
 from batocera_gow.host.native_remote import NativeError, record, sequence, text
 from batocera_gow.provenance import BUILD_MANIFEST_SCHEMA
+from batocera_gow.runtime.integration_cases import (
+    INTEGRATION_MANIFEST_LABEL,
+    MANIFEST_VERSION,
+    MAX_MANIFEST_LABEL_LENGTH,
+    CaseDefinition,
+    resolve_selectors,
+)
+from batocera_gow.runtime.media_catalog import emulator_case
 from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.stock_contract import StockContract
 
 BUILD_GUIDANCE = (
     "Native setup requires a new explicit batocera-gow-build before retrying"
 )
 MAX_IMAGE_BYTES = 32 * 1024**3
+
+
+def stock_inspection_scope(
+    selection: ImageSelection, selectors: Sequence[str]
+) -> tuple[set[str], tuple[str, ...]]:
+    """Select mandatory individual files and shared stock inspection prefixes."""
+    contract = StockContract(selection)
+    names = {
+        definition.legacy_name
+        for definition in (resolve_selectors(selectors) if selectors else ())
+        if definition.applicable(selection) and definition.probe == "emulator"
+    }
+    required = {
+        "/usr/bin/hotkeygen",
+        "/usr/bin/evmapy",
+        contract.launcher,
+        contract.launcher_source,
+        "/usr/bin/udevadm",
+        contract.sdl2,
+        "/lib/libudev.so.1.6.3",
+        "/etc/hotkeygen/default_mapping.conf",
+        "/etc/hotkeygen/default_context.conf",
+        "/etc/hotkeygen/common_context.conf",
+        "/usr/share/evmapy/hotkeys.keys",
+        "/usr/share/emulationstation/es_systems.cfg",
+        *contract.input_sources,
+        *(
+            path
+            for name in names
+            for path in emulator_case(name).inventory_paths(selection)
+        ),
+    }
+    packages = (
+        ("configgen", "evmapy")
+        if contract.legacy
+        else (
+            "batocera_launch",
+            "batocera_launch_libretro",
+            "batocera_common",
+            "evmapy",
+            "hotkeygen",
+        )
+    )
+    prefixes = tuple(f"{contract.package_root}/{package}/" for package in packages)
+    return required, prefixes
 
 
 def _write_archive(stream: BinaryIO, data: bytes) -> None:
@@ -179,6 +234,49 @@ def _verify_local_image(local: dict[str, object], build: dict[str, object]) -> N
         labels.get(key) != value for key, value in expected.items()
     ):
         raise NativeError(BUILD_GUIDANCE)
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        message = "Duplicate integration manifest label fields"
+        raise ValueError(message)
+    return fields
+
+
+def admit_packaged_manifest(
+    labels: Mapping[str, object], cases: Iterable[CaseDefinition]
+) -> None:
+    """Require the same manifest and each selected applicable revision.
+
+    The caller supplies labels from the exact inspected local image. This is
+    an early version check, not a substitute for the installed declaration.
+    """
+    label = labels.get(INTEGRATION_MANIFEST_LABEL)
+    message = (
+        "Packaged integration manifest label is missing or malformed; rebuild the image"
+    )
+    if not isinstance(label, str) or len(label) > MAX_MANIFEST_LABEL_LENGTH:
+        raise NativeError(message)
+    try:
+        manifest: object = json.loads(label, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as error:
+        raise NativeError(message) from error
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("cases"), dict):
+        raise NativeError(message)
+    version = manifest.get("version")
+    if type(version) is not int or version != MANIFEST_VERSION:
+        message = f"Packaged integration manifest version must be {MANIFEST_VERSION}"
+        raise NativeError(message)
+    revisions = manifest["cases"]
+    for case in cases:
+        revision = revisions.get(case.id)
+        if type(revision) is not int or revision != case.contract_version:
+            message = (
+                f"Packaged integration case {case.id} must have "
+                f"contract revision {case.contract_version}"
+            )
+            raise NativeError(message)
 
 
 @dataclass(frozen=True)

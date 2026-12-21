@@ -17,6 +17,7 @@ from batocera_gow.runtime.diagnostics.emulator_probe import Clock as ProductionC
 from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
 from batocera_gow.runtime.diagnostics.transport_probe import ProbeError
 from batocera_gow.runtime.emulator_lifecycle import (
+    BlankCheckpointError,
     EmulatorLifecycle,
     ExitBudgets,
     Observation,
@@ -325,6 +326,51 @@ def exercise(runtime: Runtime) -> dict[str, object]:
     ).run()
 
 
+@pytest.mark.parametrize("elapsed", [0.2, 1.0])
+def test_required_observation_uses_existing_startup_deadline(elapsed: float) -> None:
+    """Required acquisition consumes, rather than resets, normal readiness time."""
+    clock, runtime = Clock(), Runtime()
+    observed_deadlines: list[float] = []
+
+    def before_output(deadline: float) -> None:
+        observed_deadlines.append(deadline)
+        assert runtime.observations == 0
+        clock.sleep(elapsed)
+
+    lifecycle = EmulatorLifecycle(
+        runtime,
+        clock,
+        ExitBudgets(startup=1, before_chord=0.2, exit=1, poll=0.05),
+        before_output=before_output,
+    )
+    if elapsed < 1:
+        assert lifecycle.run()["same_emulator_exited"] is True
+        assert runtime.effects == ["emulator-before-exit", "native-guide-start"]
+    else:
+        with pytest.raises(TransitionError, match="transition deadline expired"):
+            lifecycle.run()
+        assert runtime.effects == []
+        assert runtime.observations == 0
+    assert observed_deadlines == [1.0]
+
+
+def test_required_observation_failure_is_original_and_precedes_runtime_use() -> None:
+    """A required collector refusal cannot be reduced to an ordinary game pass."""
+    runtime = Runtime()
+    failure = PermissionError(errno.EACCES, "required observation denied")
+
+    def before_output(_deadline: float) -> None:
+        raise failure
+
+    with pytest.raises(PermissionError) as caught:
+        EmulatorLifecycle(
+            runtime, Clock(), ExitBudgets(), before_output=before_output
+        ).run()
+    assert caught.value is failure
+    assert runtime.observations == 0
+    assert runtime.effects == []
+
+
 def test_chord_follows_live_output_barrier_and_observes_same_emulator_exit() -> None:
     """Require continuous live output before input and report the pinned exit."""
     runtime = Runtime()
@@ -336,6 +382,37 @@ def test_chord_follows_live_output_barrier_and_observes_same_emulator_exit() -> 
     assert result["emulator"] == {"pid": 41, "start": 100}
     assert result["same_emulator_exited"] is True
     assert result["launcher_code"] == 0
+
+
+@pytest.mark.parametrize("case", ["recovers", "persistent", "replaced"])
+def test_prechord_capture_waits_for_rendered_pixels_from_the_pinned_emulator(
+    case: str,
+) -> None:
+    """Recover only with fresh pixels from the same live emulator before input."""
+
+    class BlankingRuntime(Runtime):
+        def checkpoint(self, name: str) -> dict[str, object]:
+            first = not self.effects
+            capture = super().checkpoint(name)
+            if case == "replaced":
+                self.emulator = ProcessIdentity(41, 101)
+            if first or case == "persistent":
+                raise BlankCheckpointError
+            return capture
+
+    runtime = BlankingRuntime()
+    if case == "recovers":
+        assert exercise(runtime)["same_emulator_exited"] is True
+        assert runtime.effects == [
+            "emulator-before-exit",
+            "emulator-before-exit",
+            "native-guide-start",
+        ]
+    else:
+        match = "deadline expired" if case == "persistent" else "changed or died"
+        with pytest.raises(TransitionError, match=match):
+            exercise(runtime)
+        assert "native-guide-start" not in runtime.effects
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@
 import json
 import os
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -21,8 +22,9 @@ from batocera_gow.runtime import native_transport_diagnostic as diagnostic
 from batocera_gow.runtime import stock_shortcut_service as shortcut
 from batocera_gow.runtime.selection import LEGACY_SELECTION
 from tests.integration.local.native_executable_fixtures.transport_admission import (
-    _admission_binding,
     install_peer,
+    legacy_dispatch_command,
+    stage_admission_binding,
 )
 
 
@@ -40,7 +42,7 @@ class StartupFixture:
         """Stage immutable selection and remove the grant before any app readiness."""
         self.root, self.profile = root, profile
         root.chmod(0o755)
-        self.home, control, self.env, self.init = _admission_binding(root, "valid")
+        self.home, control, self.env, self.init = stage_admission_binding(root, "valid")
         if profile == "invalid-mode":
             self.env["GOW_NATIVE_TRANSPORT"] = "unsupported"
         self.request = control / "transport-request.json"
@@ -48,9 +50,27 @@ class StartupFixture:
         self.request.unlink()
         self.lease = control / "lease"
         self.lease.unlink()
-        self.installed, self.peer_env = install_peer(root)
-        if profile == "43-inherited":
-            self.peer_env["LEGACY_STARTUP_CREDENTIALS"] = "inherited"
+        installed, self.peer_env = install_peer(root)
+        shutil.copyfile(installed, root / "integration.py")
+        evidence = root / "evidence"
+        evidence.mkdir(mode=0o700)
+        os.chown(evidence, 1000, 1000)
+        self.manifest = evidence / "integration-manifest.json"
+        self.receiver = (
+            "stock_context_pointer_button" if profile == "receiver" else None
+        )
+        self.case_id = (
+            "transport/lifecycle"
+            if self.receiver is None
+            else "receivers/" + self.receiver
+        )
+        credentials = "inherited" if profile == "43-inherited" else "drop"
+        self.peer_env.update(
+            GOW_NATIVE_RESULTS="/home/retro/.native-evidence",
+            GOW_INTEGRATION_MODE="packaged",
+            GOW_INPUT_TRIAL_CASE="must-be-replaced",
+            LEGACY_STARTUP_CREDENTIALS=credentials,
+        )
         selection = LEGACY_SELECTION.record()
         if profile == "invalid-selection":
             selection["display_backend"] = "unsupported"
@@ -65,11 +85,7 @@ class StartupFixture:
         self.response_failed = False
         self.real_samefile = Path.samefile
         self.owner = broker.Broker(
-            command=[
-                str(root / "entrypoint.sh"),
-                "/usr/bin/python3",
-                str(self.installed),
-            ],
+            command=legacy_dispatch_command(root, self.case_id),
             identity=(1000, 1000),
             process_factory=self.process_factory,
             monotonic=time.monotonic,
@@ -108,7 +124,6 @@ class StartupFixture:
         preexec_fn: Callable[[], None] | None = None,
     ) -> subprocess.Popen[bytes]:
         """Substitute only installed external actors, retaining actual startup waits."""
-        del command
         if pass_fds:
             child = input_transport.start_process(
                 [sys.executable, str(Path(__file__).with_name("sleep_child.py"))],
@@ -116,12 +131,7 @@ class StartupFixture:
             )
         else:
             child = subprocess.Popen(  # noqa: S603 - fixed installed fixture under the resolved owned interpreter.
-                [
-                    "/usr/bin/python3",
-                    str(self.installed),
-                    "startup",
-                    str(self.endpoint),
-                ],
+                command[1:],
                 executable=str(Path(sys.executable).resolve()),
                 env=self.peer_env,
                 stdin=subprocess.PIPE,
@@ -136,8 +146,16 @@ class StartupFixture:
                 message = "Owned receiver output missing"
                 raise RuntimeError(message)
             readable(child.stdout)
+            announcement = child.stdout.readline()
+            if not announcement:
+                self.response_failed = True
+                _, stderr = child.communicate(timeout=5)
+                message = "Owned dispatcher did not reach readiness: "
+                raise RuntimeError(message + stderr.decode("utf-8", "replace"))
             self.result["ready_before_seed"] = (
-                json.loads(child.stdout.readline()) == {"ready": True}
+                json.loads(announcement)
+                == {"ready": True, "case": self.case_id, "receiver": self.receiver}
+                and self.manifest.is_file()
                 and not self.request.exists()
                 and not self.lease.exists()
             )
@@ -228,7 +246,7 @@ class StartupFixture:
 
         before = len(list(Path("/proc/self/fd").iterdir()))
         with pytest.MonkeyPatch.context() as patches:
-            patches.setattr(keyboard, "_native_init_identity", lambda: self.init)
+            patches.setattr(keyboard, "native_init_identity", lambda: self.init)
             patches.setattr(diagnostic, "HOME", self.home)
             patches.setattr(broker, "RUNTIME_ROOT", self.root)
             patches.setattr(input_transport, "STATUS", self.root / "broker-status.json")

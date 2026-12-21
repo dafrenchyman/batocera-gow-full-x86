@@ -22,7 +22,11 @@ def test_load_stream_keeps_layer_bytes_and_digest(tmp_path: Path) -> None:
     packager = ImagePackager(
         [sys.executable, str(reader), str(saved)], tmp_path, dict(os.environ)
     )
-    image = packager.load(layer, "fixture:exact", {"identity": "fixture"})
+    image = packager.load_layers(
+        layers=[layer],
+        tag="fixture:exact",
+        labels={"identity": "fixture"},
+    )
     with tarfile.open(saved) as archive:
         layer_stream = archive.extractfile("layer/layer.tar")
         assert layer_stream is not None
@@ -55,4 +59,37 @@ def test_loader_failure_cannot_return_success(tmp_path: Path) -> None:
         [sys.executable, str(reader), "refuse"], tmp_path, dict(os.environ)
     )
     with pytest.raises(RuntimeError, match="Docker rejected"):
-        packager.load(layer, "fixture:refused", {})
+        packager.load_layers(layers=[layer], tag="fixture:refused", labels={})
+
+
+def test_ordered_load_reuses_verified_prefix_and_keeps_exact_addition(
+    tmp_path: Path,
+) -> None:
+    """The real stream identifies retained stock and fresh project bytes separately."""
+    base = tmp_path / "base.tar"
+    project = tmp_path / "project.tar"
+    base.write_bytes(b"retained exact protected archive")
+    project.write_bytes(b"fresh project archive")
+    saved = tmp_path / "saved.tar"
+    packager = ImagePackager(
+        docker=[sys.executable, str(FIXTURES / "image_loader.py"), str(saved)],
+        root=tmp_path,
+        env=dict(os.environ),
+    )
+    base_identity = "sha256:" + hashlib.sha256(base.read_bytes()).hexdigest()
+    image = packager.load_layers(
+        layers=[base, project],
+        tag="fixture:derived",
+        labels={},
+        verified_prefix=[base_identity],
+    )
+    assert image.layers == (
+        base_identity,
+        "sha256:" + hashlib.sha256(project.read_bytes()).hexdigest(),
+    )
+    with tarfile.open(saved) as archive:
+        for index, path in enumerate((base, project)):
+            stream = archive.extractfile(f"layer-{index}/layer.tar")
+            assert stream is not None
+            with stream:
+                assert stream.read() == path.read_bytes()

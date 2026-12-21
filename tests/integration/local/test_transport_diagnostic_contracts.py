@@ -29,16 +29,76 @@ from batocera_gow.runtime import input_transport as broker
 from batocera_gow.runtime import legacy_input as supervision
 from batocera_gow.runtime import native_diagnostics as diagnostics
 from batocera_gow.runtime import native_transport_diagnostic as root_diagnostic
-from batocera_gow.runtime import x11_input
+from batocera_gow.runtime import transport_input_events, x11_input
 from batocera_gow.runtime.diagnostics import transport_probe as probe_module
 
 if TYPE_CHECKING:
     # ctypes has no public generic annotation for the pointers its callbacks use.
     from _ctypes import CFuncPtr as _CFuncPtr
     from collections.abc import Callable
-    from ctypes import _Pointer
+    from ctypes import _Pointer  # pyright: ignore[reportPrivateUsage]
 
     from batocera_gow.runtime.udev_input import UdevPublisher
+
+
+@pytest.mark.parametrize(
+    ("ending", "coverage"),
+    [
+        ("quiet", "drained"),
+        ("drop", "dropped"),
+        ("limit", "limit"),
+        ("eof", "eof"),
+        ("withdrawal", "withdrawn"),
+    ],
+)
+def test_pointer_reader_retains_only_complete_allowlisted_frames(
+    monkeypatch: pytest.MonkeyPatch, ending: str, coverage: str
+) -> None:
+    """Use a real nonblocking byte stream; do not infer input from a writer ACK."""
+    event = struct.Struct("llHHi")
+    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    expected: dict[str, object] = {
+        "coverage": coverage,
+        "frames": [{"keys": [[316, 1], [304, 1]], "syn_us": 1000400}],
+    }
+    if ending == "withdrawal":
+        read_input = os.read
+
+        def disconnect_after_drain(descriptor: int, size: int) -> bytes:
+            try:
+                return read_input(descriptor, size)
+            except BlockingIOError as error:
+                if descriptor != reader:
+                    raise
+                raise OSError(errno.ENODEV, os.strerror(errno.ENODEV)) from error
+
+        monkeypatch.setattr(os, "read", disconnect_after_drain)
+        expected["errno"] = errno.ENODEV
+    with ExitStack() as cleanup:
+        cleanup.callback(os.close, reader)
+        with os.fdopen(writer, "wb", buffering=0) as stream:
+            stream.write(
+                event.pack(1, 100, 1, 29, 1)
+                + event.pack(1, 200, 1, 316, 1)
+                + event.pack(1, 300, 1, 304, 1)
+                + event.pack(1, 400, 0, 0, 0)
+            )
+            if ending == "drop":
+                stream.write(
+                    event.pack(1, 500, 1, 304, 0)
+                    + event.pack(1, 600, 0, 3, 0)
+                    + event.pack(1, 700, 0, 0, 0)
+                )
+            elif ending == "limit":
+                stream.write(event.pack(1, 800, 0, 0, 0) * 64)
+            if ending == "eof":
+                stream.close()
+            assert (
+                transport_input_events.pointer_button_frames(
+                    reader, frozenset({316, 304})
+                )
+                == expected
+            )
 
 
 class XTestLibrary(ctypes.CDLL):
@@ -1356,8 +1416,8 @@ def test_legacy_generation_withdrawal_resets_worker_and_does_not_reap_app_child(
         source.process = pin
         monkeypatch.setattr(
             root_diagnostic,
-            "_bits",
-            lambda _fd, request, _size: [139] if request == 0x80604521 else [],
+            "read_ioctl_bits",
+            lambda *, request, **_kwargs: [139] if request == 0x80604521 else [],
         )
         generation = root_diagnostic.LegacyGeneration(source)
         owner = object.__new__(root_diagnostic.LegacyDiagnosticOwner)

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
+from batocera_gow.runtime.integration_cases import NATIVE_REPLAY_RECORD
 from batocera_gow.runtime.selection import ImageSelection
 
 LINUX_MAX_ERRNO = 4095
@@ -136,7 +137,7 @@ def qualified_input(
         return False
 
     selection = read_selection(
-        root / "home/retro/.native-control/selection.json",
+        root / "home/retro" / NATIVE_REPLAY_RECORD,
         root / "home/retro/userdata/roms",
         catalog_path=root / "usr/share/emulationstation/es_systems.cfg",
         image_selection=packaged,

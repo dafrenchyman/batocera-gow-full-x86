@@ -6,11 +6,52 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import IO
 from unittest.mock import patch
 
 from batocera_gow.runtime.diagnostics import xenia_bootstrap
 from batocera_gow.runtime.input_transport import process_stat
+
+
+@contextmanager
+def watch_command_reads(
+    command: Path,
+    *,
+    before: Callable[[], None] | None = None,
+    after: Callable[[], None] | None = None,
+) -> Iterator[None]:
+    """Run a fixture action before opening or after reading an actual cmdline."""
+    real_open = Path.open
+
+    @contextmanager
+    def watch(  # noqa: PLR0913, PLR0917 - Match the Path.open signature.
+        path: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> Iterator[IO[str] | IO[bytes]]:
+        selected = path == command
+        if selected and before is not None:
+            before()
+        with real_open(
+            path,
+            mode=mode,
+            buffering=buffering,
+            encoding=encoding,
+            errors=errors,
+            newline=newline,
+        ) as stream:
+            yield stream
+        if selected and after is not None:
+            after()
+
+    with patch.object(Path, "open", watch):
+        yield
 
 
 def _retention(
@@ -52,12 +93,13 @@ def _retention(
 
 def run_case(directory: Path, mode: str) -> dict[str, object]:
     """Own a real tree and assert private retention or a precise refusal boundary."""
-    cache = directory / "cache"
-    cache.mkdir(mode=0o700)
+    cache = directory / "system/.cache/winetricks/vcrun2022"
+    cache.mkdir(mode=0o700, parents=True)
     stdin = cache / "vc_redist.x86.exe"
     stdin.write_bytes(b"private installer bytes must never be consumed")
     (cache / "vc_redist.x64.exe").write_bytes(b"other fixed cache")
-    log = directory / "xenia.log"
+    log = directory / "system/wine-bottles/xbox360/xenia-canary/xenia.log"
+    log.parent.mkdir(mode=0o700, parents=True)
     log.write_bytes(b"private independent log")
     artifact = directory / "xenia-failure-setup-leaf-private.json"
     fixture_mode = "normal" if mode in {"collision", "symlink", "stale"} else mode
@@ -83,13 +125,12 @@ def run_case(directory: Path, mode: str) -> dict[str, object]:
     try:
         assert launcher.stdout is not None
         child = int(launcher.stdout.readline())
-        original_read = xenia_bootstrap._read  # noqa: SLF001 - Trigger a real same-PID exec at the owned proc-read boundary.
+        command_path = Path(f"/proc/{child}/cmdline")
         reads = 0
 
-        def replace_command(path: Path) -> bytes:
+        def replace_command() -> None:
             nonlocal reads
-            data = original_read(path)
-            if mode == "leaf-exec" and path == Path(f"/proc/{child}/cmdline"):
+            if mode == "leaf-exec":
                 reads += 1
                 if reads == 2:
                     assert launcher.stdin is not None
@@ -97,20 +138,16 @@ def run_case(directory: Path, mode: str) -> dict[str, object]:
                     launcher.stdin.flush()
                     assert launcher.stdout is not None
                     assert launcher.stdout.readline() == b"changed\n"
-            return data
 
-        with (
-            patch.object(xenia_bootstrap, "_CACHE", cache),
-            patch.object(xenia_bootstrap, "_XENIA_LOG", log),
-            patch.object(xenia_bootstrap, "_read", replace_command),
-        ):
+        with watch_command_reads(command_path, after=replace_command):
             result = xenia_bootstrap.snapshot(
-                (
+                launcher=(
                     launcher.pid,
                     process_stat(launcher.pid)[1] + (1 if mode == "stale" else 0),
                 ),
                 owner_pid=os.getpid(),
                 directory=directory,
+                userdata=directory,
             )
         expected = _retention(
             directory=directory, result=result, child=child, mode=mode
@@ -118,9 +155,7 @@ def run_case(directory: Path, mode: str) -> dict[str, object]:
         if mode == "leaf-exec":
             assert reads == 3
             assert result["tree_status"] == "partial"
-            assert b"private-replaced-argv\0" in original_read(
-                Path(f"/proc/{child}/cmdline")
-            )
+            assert b"private-replaced-argv\0" in command_path.read_bytes()
         assert launcher.poll() is None
         return {"mode": mode, "raw_retained": expected, "passed": True}
     finally:

@@ -12,9 +12,16 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from batocera_gow.host.audio_health import AudioObservationError, require_service_health
+from batocera_gow.host.integration_results import aggregate_status
 from batocera_gow.host.media_qualification import CaseIdentity, load_cases
 from batocera_gow.host.native_remote import NativeError, number, record, sequence, text
+from batocera_gow.host.native_review_judgments import (
+    validate_xemu_judgments,
+    validate_xenia_judgments,
+)
 from batocera_gow.host.native_transport import validate_native_transport
+from batocera_gow.runtime.integration_cases import PARENT_INPUT_CASES, RECEIVER_CASES
 from batocera_gow.runtime.media_catalog import (
     MRBOOM_CONTENT,
     emulator_case,
@@ -24,25 +31,6 @@ from batocera_gow.runtime.media_catalog import (
 from batocera_gow.runtime.selection import LEGACY_SELECTION, ImageSelection
 from batocera_gow.runtime.stock_contract import StockContract
 
-RECEIVER_CASES = (
-    "stock_combo_exit_held_and_pointer_reset",
-    "stock_context_pointer_button",
-    "context_switch_without_shortcut_leakage",
-    "held_graceful_source_removal_and_recreation",
-    "stock_command_once_per_stock_release",
-)
-PARENT_INPUT_CASES = tuple(
-    name + "[" + backend + "]"
-    for name in (
-        "test_parent_keyboard_press_release_and_modifiers_once",
-        "test_parent_pointer_button_and_scroll_once",
-        "test_parent_absolute_and_relative_pointer_coordinates_once",
-        "test_parent_held_key_is_neutral_after_focus_return",
-        "test_parent_locked_relative_motion_and_absolute_return",
-        "test_parent_and_stock_gamepad_menu_exit_without_reflection",
-    )
-    for backend in ("wayland", "x11")
-)
 OUTCOMES = (
     "passed",
     "failed",
@@ -50,6 +38,8 @@ OUTCOMES = (
     "blocked",
     "interrupted",
     "not-run",
+    "inapplicable",
+    "visual review pending",
 )
 NO_MEDIA = "Skipped: no compatible mounted media"
 MRBOOM_CAPTURES = (
@@ -59,7 +49,6 @@ MRBOOM_CAPTURES = (
     "mrboom-menu-closed.png",
 )
 XENIA_CASE = "xbox360-xenia-canary"
-MAX_XENIA_REVIEW_DESCRIPTION = 1024
 XENIA_CAPTURES = (
     "xenia-fresh-before-input.png",
     "xenia-fresh-after-input.png",
@@ -68,10 +57,10 @@ XENIA_CAPTURES = (
 )
 XEMU_CASE = "xbox-xemu"
 XEMU_CAPTURES = ("emulator-before-exit.png",)
-MAX_XEMU_REVIEW_DESCRIPTION = 1024
 LEGACY_VISUAL_CASES = ("mrboom-mrboom", XENIA_CASE)
 VISUAL_CASES = (*LEGACY_VISUAL_CASES, XEMU_CASE)
 MRBOOM_COMPATIBILITY = "actual stock-dispatched owned gameStop metadata refresh"
+CURRENT_NATIVE_REPORT_SCHEMA = 3
 NODE_IDENTITY_FIELDS = 3
 MRBOOM_CHORD_RECEIPTS = 3
 CONTEXT_FIELDS = 2
@@ -665,45 +654,14 @@ def review_xenia_report(
     The artifact caller must first revalidate the complete native machine proof.
     """
     health = record(report.get("service_health", {}))
-    if (
-        set(judgments) != {"fresh", "cold"}
-        or re.fullmatch(r"[a-f0-9]{64}", str(health.get("wolf_id"))) is None
-        or not isinstance(health.get("wolf_started"), str)
-        or not str(health["wolf_started"]).strip()
-        or health.get("wolf_running") is not True
-        or health.get("pulse_socket") is not True
-        or any(
-            type(health.get(key)) is not int or number(health[key]) <= 0
-            for key in ("pulse_sinks", "pulse_sources")
+    try:
+        require_service_health(health)
+    except AudioObservationError as error:
+        message = (
+            "Xenia review requires healthy host services with original audio proof"
         )
-    ):
-        msg = "Xenia review requires fresh/cold judgments and healthy host services"
-        raise NativeError(msg)
-    for value in judgments.values():
-        decision = record(value)
-        if (
-            set(decision)
-            != {
-                "rendered_content",
-                "controller_response",
-                "before",
-                "after",
-                "response",
-            }
-            or decision.get("rendered_content") is not True
-            or decision.get("controller_response") is not True
-            or any(
-                not isinstance(decision.get(key), str)
-                or not str(decision[key]).strip()
-                or len(str(decision[key])) > MAX_XENIA_REVIEW_DESCRIPTION
-                for key in ("before", "after", "response")
-            )
-        ):
-            msg = (
-                "Xenia review requires actual guest rendering "
-                "and defined input response"
-            )
-            raise NativeError(msg)
+        raise NativeError(message) from error
+    validate_xenia_judgments(judgments)
     return _review_native_report(
         report=report,
         name=XENIA_CASE,
@@ -722,18 +680,10 @@ def review_xemu_report(
     artifacts: Mapping[str, str],
 ) -> dict[str, object]:
     """Require an independent selected-guest description, never BIOS animation."""
-    description = judgments.get("description")
-    if (
-        ImageSelection.from_record(report).display_backend != "stock-labwc"
-        or set(judgments) != {"selected_guest", "bios_only", "description"}
-        or judgments.get("selected_guest") is not True
-        or judgments.get("bios_only") is not False
-        or not isinstance(description, str)
-        or not description.strip()
-        or len(description) > MAX_XEMU_REVIEW_DESCRIPTION
-    ):
-        msg = "Xemu review requires actual selected guest, not BIOS-only output"
-        raise NativeError(msg)
+    if ImageSelection.from_record(report).display_backend != "stock-labwc":
+        message = "Xemu selected-guest review requires selected44 native evidence"
+        raise NativeError(message)
+    validate_xemu_judgments(judgments)
     return _review_native_report(
         report=report,
         name=XEMU_CASE,
@@ -755,14 +705,30 @@ def _review_native_report(  # noqa: PLR0913 - explicit case, judgment and retain
 ) -> dict[str, object]:
     """Apply only visual judgments; preserve every native and host failure."""
     rows = [record(row) for row in sequence(report.get("cases"))]
-    matches = [row for row in rows if row.get("name") == name]
-    machine_passed = report.get("status") == "passed"
+    matches = [row for row in rows if row.get("legacy_name", row.get("name")) == name]
+    current = report.get("schema") == CURRENT_NATIVE_REPORT_SCHEMA
+    if current or report.get("service_health") is not None:
+        try:
+            require_service_health(report.get("service_health"))
+        except AudioObservationError as error:
+            message = "Native review requires original logical audio health proof"
+            raise NativeError(message) from error
+    machine_passed = (
+        (
+            len(matches) == 1
+            and matches[0].get("behavior") == "passed"
+            and matches[0].get("diagnostics") == "passed"
+            and record(matches[0].get("cleanup")).get("status") == "passed"
+        )
+        if current
+        else report.get("status") == "passed"
+    )
     selection = ImageSelection.from_record(report)
-    if report.get("tier") == "regression":
+    if not current and "all" in sequence(report.get("selectors", [])):
         pending = aggregate_regression(
             cases=[
                 {**row, "visual_acceptance": "accepted"}
-                if row.get("name") in visual_cases(selection)
+                if row.get("legacy_name", row.get("name")) in visual_cases(selection)
                 else row
                 for row in rows
             ],
@@ -783,7 +749,7 @@ def _review_native_report(  # noqa: PLR0913 - explicit case, judgment and retain
     if (
         len(matches) != 1
         or not machine_passed
-        or report.get("evidence_complete") is not True
+        or (not current and report.get("evidence_complete") is not True)
         or report.get("cleanup_complete") is not True
         or report.get("errors")
         or report.get("interruption")
@@ -791,13 +757,6 @@ def _review_native_report(  # noqa: PLR0913 - explicit case, judgment and retain
         or report.get("diagnostic_only") is True
         or report.get("experimental_overlay")
         or report.get("qualification_eligible") is False
-        or (
-            report.get("service_health") is not None
-            and (
-                record(report["service_health"]).get("wolf_running") is not True
-                or record(report["service_health"]).get("pulse_socket") is not True
-            )
-        )
         or not reviewer.strip()
         or not judgments
     ):
@@ -836,12 +795,21 @@ def _review_native_report(  # noqa: PLR0913 - explicit case, judgment and retain
     reviewed = dict(report)
     reviewed["visual_acceptance"] = visual
     reviewed["cases"] = [
-        {**item, "visual_acceptance": "accepted", "visual_review": visual}
-        if item.get("name") == name
+        {
+            **item,
+            "visual_acceptance": "accepted",
+            "visual_review": visual,
+            **({"status": "passed"} if current else {}),
+        }
+        if item.get("legacy_name", item.get("name")) == name
         else item
         for item in rows
     ]
-    if report.get("tier") == "regression":
+    if current:
+        reviewed["status"] = aggregate_status(sequence_rows(reviewed["cases"]))
+        reviewed["acceptance_complete"] = reviewed["status"] == "passed"
+        reviewed["full_regression_gate"] = False
+    elif "all" in sequence(report.get("selectors", [])):
         reviewed.update(
             aggregate_regression(
                 cases=sequence_rows(reviewed["cases"]),
@@ -860,7 +828,7 @@ def _review_native_report(  # noqa: PLR0913 - explicit case, judgment and retain
         )
     else:
         reviewed["acceptance_complete"] = all(
-            item.get("name") not in visual_cases(selection)
+            item.get("legacy_name", item.get("name")) not in visual_cases(selection)
             or item.get("visual_acceptance") == "accepted"
             for item in sequence_rows(reviewed["cases"])
         )
@@ -964,7 +932,7 @@ def required_dispositions(
     """Index exact case identities while preserving every independent refusal."""
     indexed: dict[str, dict[str, object]] = {}
     for row in cases:
-        name = row.get("name")
+        name = row.get("legacy_name", row.get("name"))
         if not isinstance(name, str) or name not in expected or name in indexed:
             errors.append("Unknown or duplicate case disposition")
             continue

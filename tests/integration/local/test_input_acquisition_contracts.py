@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -90,7 +91,9 @@ class AcquisitionEnvironment:
         )
         self.cmdline: Path = root / "cmdline"
         self.cmdline.write_bytes(
-            b"/usr/bin/python3\0/opt/gow-full-x86/emulator_probe.py\0"
+            b"/usr/bin/python3\0"
+            + os.fsencode(self.runtime / "emulator_probe.py")
+            + b"\0"
         )
         self.records: Path = root / "udev-data"
         self.keyboard_codes: tuple[int, ...] = ()
@@ -128,8 +131,8 @@ class AcquisitionEnvironment:
             return self.root / path.relative_to("/")
         if path == Path(f"/proc/{self.process.pid}/cmdline"):
             return self.cmdline
-        if path == Path(f"/proc/{self.process.pid}/exe"):
-            return ProbeExecutable(sys.executable)
+        if path.name == "exe" and path.parent.parent == Path("/proc"):
+            return ProbeExecutable(path)
         return path
 
     def open(
@@ -300,9 +303,10 @@ def test_shortcut_acquisition_retains_reader_and_keeps_private_pins_out_of_summa
 
 
 def test_legacy_broker_publishes_owned_shortcut_and_revokes_before_closing(
-    acquisition: AcquisitionEnvironment, monkeypatch: pytest.MonkeyPatch
+    acquisition: AcquisitionEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Legacy discovery advertises a real acquired keyboard through owned teardown."""
+    """Keep discovering admitted sources past an unreadable candidate."""
     acquisition.keyboard_codes = (139,)
 
     def application(process: broker.OwnedProcess, uid: int, gid: int) -> None:
@@ -319,13 +323,24 @@ def test_legacy_broker_publishes_owned_shortcut_and_revokes_before_closing(
         lambda: 0.0,
         lambda _seconds: None,
     )
+    directory = Path(f"/proc/{acquisition.process.pid}/fd")
+    candidate = directory / str(acquisition.creator)
+    denied = directory / "0"
+    stat_path, list_directory = Path.stat, Path.iterdir
+
+    def metadata(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == denied:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return stat_path(path, follow_symlinks=follow_symlinks)
+
+    def entries(path: Path) -> Iterator[Path]:
+        return iter((denied, candidate)) if path == directory else list_directory(path)
+
+    monkeypatch.setattr(Path, "stat", metadata)
+    monkeypatch.setattr(Path, "iterdir", entries)
     source: broker.Source | None = None
     try:
-        owner.acquire_source(
-            acquisition.process,
-            Path(f"/proc/{os.getpid()}/fd/{acquisition.creator}"),
-            Path(os.devnull).stat().st_rdev,
-        )
+        owner.discover_process(acquisition.process, Path(os.devnull).stat().st_rdev)
         source = owner.sources["input7"]
         assert source.reader is not None
         assert source.creator is not None
@@ -356,6 +371,97 @@ def test_legacy_broker_publishes_owned_shortcut_and_revokes_before_closing(
         assert acquisition.process.valid()
     finally:
         owner.close_sources()
+
+
+@pytest.mark.parametrize(
+    ("route", "actor"),
+    [
+        ("canonical", "direct"),
+        ("canonical", "wrong-command"),
+        ("canonical", "nested"),
+        ("frontend/full", "direct"),
+        ("duckstation/unknown", "direct"),
+        ("mrboom/wayland", "direct"),
+        ("wrong-version", "direct"),
+        ("ordinary", "direct"),
+        ("raw", "direct"),
+    ],
+)
+def test_legacy_suite_classification_requires_exact_dispatch_and_owned_probe(
+    acquisition: AcquisitionEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    actor: str,
+) -> None:
+    """Read the real creator's argv and ancestry before advertising the pad."""
+    acquisition.label = b"suite controller"
+    acquisition.classification = "ID_INPUT=1\nID_INPUT_JOYSTICK=1\n"
+    runtime = acquisition.runtime
+    entrypoint = str(runtime / "entrypoint.sh")
+    probe = runtime / "emulator_probe.py"
+    fixture = EXECUTABLE_FIXTURES / "acquisition_tree.py"
+    shutil.copyfile(fixture, probe)
+    case = "duckstation/opengl" if route in ("canonical", "wrong-version") else route
+    command = [
+        entrypoint,
+        "/usr/bin/python3",
+        str(runtime / "integration.py"),
+        "run",
+        case,
+        "--manifest-version",
+        "0" if route == "wrong-version" else "1",
+    ]
+    if route == "ordinary":
+        command = [entrypoint, str(runtime / "frontend.sh")]
+    elif route == "raw":
+        command = [entrypoint, "/usr/bin/python3", str(probe)]
+    monkeypatch.setattr(supervision, "RUNTIME_ROOT", runtime)
+    # Appliance UID and capability checks are outside this local process fixture.
+    monkeypatch.setattr(supervision, "verify_application", lambda *_args: None)
+    # A valid case environment alone must never authorize joystick metadata.
+    monkeypatch.setenv("GOW_EMULATOR_CASE", "psx-duckstation")
+    monkeypatch.setenv("GOW_INTEGRATION_CASE", "duckstation/opengl")
+    owner = supervision.Broker(
+        command=command,
+        identity=(os.getuid(), os.getgid()),
+        process_factory=broker.start_process,
+        monotonic=lambda: 0.0,
+        sleep=lambda _seconds: None,
+    )
+    record = acquisition.records / "c13:73"
+    with (
+        bounded_child(
+            [sys.executable, str(fixture), "suite-session", actor, str(probe)]
+        ) as session,
+        ExitStack() as cleanup,
+    ):
+        assert session.stdout is not None
+        assert select.select([session.stdout], [], [], 5)[0], "probe did not start"
+        pid, descriptor = map(int, session.stdout.readline().split())
+        tree = broker.ProcessTree(session)
+        owner.tree = tree
+        cleanup.callback(tree.close)
+        cleanup.callback(owner.close_sources)
+        tree.scan()
+        creator = tree.records[pid]
+        owner.acquire_source(
+            process=creator,
+            descriptor=Path(f"/proc/{pid}/fd/{descriptor}"),
+            uinput=Path(os.devnull).stat().st_rdev,
+        )
+        source = owner.sources["input7"]
+        assert source.valid()
+        if (route, actor) == ("canonical", "direct"):
+            assert record.read_bytes() == b"E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\n"
+            assert source.summary()["udev_properties"] == {
+                "ID_INPUT": "1",
+                "ID_INPUT_JOYSTICK": "1",
+            }
+        else:
+            assert "udev_properties" not in source.summary()
+            assert not record.exists()
+    assert not record.exists()
+    assert not acquisition.nodes[0].path.exists()
 
 
 def test_legacy_loop_withdraws_publication_after_original_creator_exit(

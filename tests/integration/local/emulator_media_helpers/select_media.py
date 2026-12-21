@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
+from batocera_gow.runtime.selection import profile_selection
 
 
 def main() -> None:
@@ -17,6 +18,7 @@ def main() -> None:
             reproduction=Path(sys.argv[4]),
             reproduce_required=sys.argv[5] == "yes",
             case=sys.argv[6],
+            image_selection=profile_selection(sys.argv[7]),
         )
         selected = probe.select()
         sys.stdout.write(

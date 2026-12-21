@@ -11,6 +11,10 @@ def main() -> int:
     if sys.argv[1] == "ps":
         sys.stdout.write("e" * 64 + "\n")
     elif sys.argv[1] == "inspect":
+        if sys.argv[2:] == [os.environ.get("INSPECTION_ABSENT_CONTAINER")]:
+            sys.stdout.write("[]\n")
+            sys.stderr.write("Error: No such object: " + sys.argv[2] + "\n")
+            return 1
         sys.stdout.write(
             Path(os.environ["INSPECTION_CONTAINER"]).read_text(encoding="utf-8") + "\n"
         )

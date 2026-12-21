@@ -67,10 +67,12 @@ def main() -> int:  # noqa: C901, PLR0911, PLR0912 - Finite external failure sce
                     "argv": operation,
                     "overrides": os.environ.get("WINEDLLOVERRIDES"),
                     "loader": os.environ.get("LD_LIBRARY_PATH"),
+                    "debug": os.environ.get("GOW_DEBUG"),
                 },
             )
             + "\n",
         )
+    sys.stderr.write(os.environ.get("XENIA_FIXTURE_STDERR", ""))
     if Path(sys.argv[0]).name == "wineserver" and operation == ["-w"]:
         for name in ("system.reg", "user.reg", "userdef.reg"):
             (prefix / (name + ".unflushed")).replace(prefix / name)
@@ -110,6 +112,10 @@ def main() -> int:  # noqa: C901, PLR0911, PLR0912 - Finite external failure sce
         "WINEDLLOVERRIDES",
         "",
     ):
+        return 25
+    if fault == "failed-query":
+        sys.stdout.write("PRIVATE-PARTIAL-QUERY\n")
+        sys.stderr.write("PRIVATE-QUERY-FAILURE\n")
         return 25
     state = json.loads((prefix / "fixture-registry.json").read_text(encoding="utf-8"))
     values = state.get(operation[2])

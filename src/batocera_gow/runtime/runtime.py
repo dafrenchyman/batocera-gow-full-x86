@@ -29,6 +29,7 @@ from typing import ClassVar, Never, Protocol, TextIO, runtime_checkable
 from .duckstation_install import command_asset
 from .labwc_session import NativeSession
 from .native_frontend import NativeFrontend
+from .project_debug import ProjectEvents, debug_value
 from .resolution_adapter import ProducerMode, ResolutionAdapter, load_producer_mode
 from .resources import RUNTIME_ROOT
 from .selection import ImageSelection
@@ -100,6 +101,8 @@ def real_directory(path: Path) -> None:
 def safe_link(path: Path, target: Path, allowed: Sequence[Path] = ()) -> None:
     """Replace only an empty directory or recognized link with the target."""
     if path.is_symlink():
+        if os.readlink(path) == str(target):  # noqa: PTH115
+            return
         # Path.readlink normalizes text; link recognition must compare exact bytes.
         if os.readlink(path) not in (str(target), *map(str, allowed)):  # noqa: PTH115
             fail("unrecognized symlink: " + str(path))
@@ -158,6 +161,23 @@ class StateInitializer:
         ).strip():
             fail("initialized data.version differs from packaged release")
 
+    def validate_identity_destinations(self) -> None:
+        """Refuse redirected identity destinations before population or relabeling."""
+        destination = Path("/userdata")
+        if destination.is_symlink():
+            if os.readlink(destination) not in (str(self.final), str(self.stage)):  # noqa: PTH115
+                fail("unrecognized symlink: " + str(destination))
+        elif destination.exists() and (
+            not destination.is_dir() or any(destination.iterdir())
+        ):
+            fail("conflicting path: " + str(destination))
+        for path in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+            if path.is_symlink():
+                if os.readlink(path) != "/userdata/system/machine-id":  # noqa: PTH115
+                    fail("unrecognized machine-id link: " + str(path))
+            elif path.exists() and not path.is_file():
+                fail("invalid machine-id destination")
+
     def links(self) -> None:
         """Expose userdata and stock machine identity through recognized links."""
         safe_link(Path("/userdata"), self.final)
@@ -166,8 +186,8 @@ class StateInitializer:
                 # Preserve exact stock target spelling, not Path normalization.
                 if os.readlink(path) != "/userdata/system/machine-id":  # noqa: PTH115
                     fail("unrecognized machine-id link: " + str(path))
-                path.unlink()
-            elif path.exists():
+                continue
+            if path.exists():
                 if not path.is_file():
                     fail("invalid machine-id destination")
                 path.unlink()
@@ -411,6 +431,10 @@ class StateInitializer:
         real_directory(self.home)
         if self.home.resolve() != self.home:
             fail("home has a symlinked ancestor")
+        self.validate_identity_destinations()
+        partial = self.home / ".gow-full-x86-state.json.partial"
+        if partial.exists() or partial.is_symlink():
+            fail("interrupted marker publication")
         if not self.final.exists():
             self.final.mkdir()
         real_directory(self.final)
@@ -907,8 +931,10 @@ def entrypoint(command: Sequence[str], selection: ImageSelection) -> None:
     Private transients are removed if preparation or exec fails. Successful exec
     transfers them to the disposable session container, not persistent userdata.
     """
+    env = dict(os.environ)
+    env["GOW_DEBUG"] = debug_value(env)
     with ExitStack() as cleanup:
-        _entrypoint(command, dict(os.environ), cleanup, selection)
+        _entrypoint(command, env, cleanup, selection)
 
 
 def _unlink_owned(path: Path, device: int, inode: int) -> None:
@@ -991,6 +1017,43 @@ def _prepare_x11_socket_directory() -> None:
     x11.chmod(0o1777)
 
 
+def _record_session_runtime(
+    runtime: Path,
+    *,
+    uid: int,
+    gid: int,
+    selection: ImageSelection,
+    cleanup: ExitStack,
+) -> None:
+    """Publish the session's actual runtime/display identity with owned cleanup."""
+    metadata = Path("/run/gow-full-x86-session.json")
+    with metadata.open("x", encoding="utf-8") as stream:
+        created = os.fstat(stream.fileno())
+        cleanup.callback(_unlink_owned, metadata, created.st_dev, created.st_ino)
+        json.dump(
+            {
+                "runtime": str(runtime),
+                "display": ":0"
+                if selection.display_backend == "xwayland-openbox"
+                else "",
+                "xauthority": str(runtime / "Xauthority")
+                if selection.display_backend == "xwayland-openbox"
+                else "",
+                "puid": uid,
+                "pgid": gid,
+                **(
+                    {"display_backend": selection.display_backend}
+                    if selection.display_backend == "stock-labwc"
+                    else {}
+                ),
+            },
+            stream,
+            sort_keys=True,
+        )
+        stream.write("\n")
+    metadata.chmod(0o644)
+
+
 def _entrypoint(
     command: Sequence[str],
     env: dict[str, str],
@@ -1027,32 +1090,9 @@ def _entrypoint(
     )
     runtime.chmod(0o700)
     os.chown(runtime, uid, gid)
-    metadata = Path("/run/gow-full-x86-session.json")
-    with metadata.open("x", encoding="utf-8") as stream:
-        created = os.fstat(stream.fileno())
-        cleanup.callback(_unlink_owned, metadata, created.st_dev, created.st_ino)
-        json.dump(
-            {
-                "runtime": str(runtime),
-                "display": ":0"
-                if selection.display_backend == "xwayland-openbox"
-                else "",
-                "xauthority": str(runtime / "Xauthority")
-                if selection.display_backend == "xwayland-openbox"
-                else "",
-                "puid": uid,
-                "pgid": gid,
-                **(
-                    {"display_backend": selection.display_backend}
-                    if selection.display_backend == "stock-labwc"
-                    else {}
-                ),
-            },
-            stream,
-            sort_keys=True,
-        )
-        stream.write("\n")
-    metadata.chmod(0o644)
+    _record_session_runtime(
+        runtime, uid=uid, gid=gid, selection=selection, cleanup=cleanup
+    )
     env.update(
         GOW_CHILD_RUNTIME=str(runtime), USER=user, LOGNAME=user, HOME="/userdata/system"
     )
@@ -1084,19 +1124,34 @@ def _entrypoint(
     with connect_wayland(env) as connection:
         if selection.display_backend == "stock-labwc":
             _native_mode(env, runtime, cleanup, uid=uid, gid=gid)
-            status = NativeSession(
-                process_factory=launch_process,
-                monotonic=time.monotonic,
-                sleep=time.sleep,
-            ).run(
-                command=command,
-                env=env,
-                selection=selection,
-                uid=uid,
-                gid=gid,
-                groups=sorted(groups),
-                parent=connection,
+            # Parent recipes keep this exact initialization and NativeSession.
+            # Their explicit root observer records only owned scenario facts.
+            from .integration_parent import parent_recipe, session_for, settled  # noqa: PLC0415 - selected native integration and runtime imports form an invocation-only cycle.
+
+            recipe = parent_recipe(command)
+            session = (
+                session_for(recipe)
+                if recipe is not None
+                else NativeSession(
+                    process_factory=launch_process,
+                    monotonic=time.monotonic,
+                    sleep=time.sleep,
+                )
             )
+            status = 1
+            try:
+                status = session.run(
+                    command=command,
+                    env=env,
+                    selection=selection,
+                    uid=uid,
+                    gid=gid,
+                    groups=sorted(groups),
+                    parent=connection,
+                )
+            finally:
+                if recipe is not None:
+                    settled(session, status=status)
             raise SystemExit(status)
         connection.set_inheritable(True)
         env["WAYLAND_SOCKET"] = str(connection.fileno())
@@ -1316,12 +1371,17 @@ def _require_legacy_display(selection: ImageSelection) -> None:
         fail("Configured stock LabWC cannot use the Xwayland/Openbox session path")
 
 
-def _native_client(
+def run_native_client(
     command: Sequence[str],
     env: Mapping[str, str],
     selection: ImageSelection,
 ) -> int:
-    """Require the independent inner connection and supported producer mode."""
+    """Synchronize the independent LabWC output, then supervise the stock command.
+
+    The supplied environment must identify the inner Wayland connection and
+    immutable producer mode receipt. Failed admission does not launch a child.
+    Once admitted, the child receives stdin EOF and its exit status is returned.
+    """
     if selection.display_backend != "stock-labwc":
         fail("Native client requires stock LabWC")
     if not env.get("WAYLAND_DISPLAY") or "WAYLAND_SOCKET" in env:
@@ -1371,7 +1431,7 @@ def _dispatch(
             dict(os.environ),
         )
     if action == "native-client":
-        return _native_client(command, os.environ, selection)
+        return run_native_client(command=command, env=os.environ, selection=selection)
     if action == "frontend":
         return _frontend(os.environ, selection)
     if action == "entrypoint":
@@ -1412,7 +1472,16 @@ def main() -> int:
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(namespace=RuntimeArguments())
     command: list[str] = args.command or [str(HERE / "frontend.sh")]
+    events: ProjectEvents | None = None
+    operation = "policy"
     try:
+        os.environ["GOW_DEBUG"] = debug_value(os.environ)
+        events = ProjectEvents(
+            component="runtime", environment=os.environ, stream=sys.stderr
+        )
+        events.emit(operation, "selected")
+        operation = "selection"
+        events.emit(operation, "entered")
         selection = ImageSelection.load(HERE / "image-selection.json")
         stock_version = (
             Path("/usr/share/batocera/batocera.version")
@@ -1424,6 +1493,13 @@ def main() -> int:
             or sys.version_info[:2] != selection.python_minor
         ):
             fail("Packaged selection disagrees with stock release/interpreter")
+        events.emit(
+            operation=operation,
+            outcome="selected",
+            facts={"backend": selection.display_backend},
+        )
+        operation = "dispatch"
+        events.emit(operation, "entered")
         return _dispatch(args.action, command, selection)
     except InterruptedError as error:
         return error.args[0] if error.args and isinstance(error.args[0], int) else 143
@@ -1435,6 +1511,8 @@ def main() -> int:
         subprocess.SubprocessError,
         ExceptionGroup,
     ) as error:
+        if events is not None:
+            events.refused(operation, error)
         sys.stderr.write("gow-full-x86: " + str(error) + "\n")
         return 1
 

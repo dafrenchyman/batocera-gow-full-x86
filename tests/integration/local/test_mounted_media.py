@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 
 from batocera_gow.runtime import mounted_media
-from batocera_gow.runtime.media_catalog import load_catalog
+from batocera_gow.runtime.media_catalog import Catalog, SystemRecord
 from batocera_gow.runtime.mounted_media import (
     MediaError,
     inspect_media,
@@ -21,6 +21,38 @@ from batocera_gow.runtime.mounted_media import (
 )
 
 RANDOM_UUID_VERSION = 4
+
+# Inspection consumes directory/format records, not release-wide stock admission.
+# Replay below still validates each saved record through the real stock loader.
+MEDIA_CATALOG = Catalog(
+    systems=tuple(
+        SystemRecord(
+            system=identifier,
+            fullname=identifier,
+            directory=directory,
+            extensions=extensions,
+            backends=(),
+            command="unused-by-media-inspection",
+        )
+        for identifier, directory, extensions in (
+            ("nes", "/userdata/roms/nes", (".nes",)),
+            ("snes", "/userdata/roms/snes", (".sfc",)),
+            ("megadrive", "/userdata/roms/megadrive", (".md",)),
+            ("atari2600", "/userdata/roms/atari2600", (".a26",)),
+            (
+                "psx",
+                "/userdata/roms/psx",
+                (".cue", ".img", ".mdf", ".toc", ".m3u", ".ccd", ".iso"),
+            ),
+            ("xbox", "/userdata/roms/xbox", (".iso", ".squashfs")),
+            ("ps3", "/userdata/roms/ps3", (".ps3",)),
+            ("dreamcast", "/userdata/roms/dreamcast", (".gdi",)),
+            ("imageviewer", "/userdata/screenshots", (".png",)),
+        )
+    ),
+    catalog_id="representative-media-rules-only",
+    revision=None,
+)
 
 
 def library(tmp_path: Path, system: str = "nes") -> Path:
@@ -83,7 +115,7 @@ def test_absence_is_visible_untested_skip(tmp_path: Path, state: str) -> None:
         (root / "nes").rmdir()
     if state == "unsupported":
         (root / "nes/readme.txt").write_bytes(b"synthetic notes")
-    result = inspect_media(load_catalog().system("nes"), root)
+    result = inspect_media(MEDIA_CATALOG.system("nes"), root)
     assert result.disposition == "Skipped: no compatible mounted media"
     assert not result.candidates
 
@@ -91,7 +123,7 @@ def test_absence_is_visible_untested_skip(tmp_path: Path, state: str) -> None:
 def test_remaining_libretro_routes_keep_formats_and_absence_case_local(
     tmp_path: Path,
 ) -> None:
-    """Real stock selection cannot borrow a neighboring system's cartridge."""
+    """Inspection cannot borrow a neighboring system's supported cartridge."""
     root = tmp_path / "library"
     entries = {
         "snes": "snes/selected.sfc",
@@ -109,7 +141,7 @@ def test_remaining_libretro_routes_keep_formats_and_absence_case_local(
         "atari2600/foreign.md",
     ):
         (root / relative).write_bytes(b"Wrong system's synthetic cartridge")
-    catalog = load_catalog()
+    catalog = MEDIA_CATALOG
     for system, entry in entries.items():
         inspected = inspect_media(catalog.system(system), root)
         assert [candidate.relative_path for candidate in inspected.candidates] == [
@@ -138,7 +170,7 @@ def test_xbox_stock_formats_do_not_accept_raw_xbe_or_another_system_disc(
     (root / "xbox/disc.xiso").write_bytes(b"Synthetic unsupported suffix")
     (root / "xbox360").mkdir()
     (root / "xbox360/foreign.iso").write_bytes(b"Synthetic foreign-system disc")
-    system = load_catalog().system("xbox")
+    system = MEDIA_CATALOG.system("xbox")
     absent = inspect_media(system, root)
     assert absent.disposition == "Skipped: no compatible mounted media"
     assert not absent.candidates
@@ -303,7 +335,7 @@ def test_xiso_structure_rejects_invalid_selected_media_without_mutation(
     path.chmod(0o444)
     before = path.stat()
     original = path.read_bytes()
-    eligible = inspect_media(load_catalog().system("xbox"), root)
+    eligible = inspect_media(MEDIA_CATALOG.system("xbox"), root)
     assert eligible.disposition == "eligible"
     assert select_media(eligible, lambda _count: 0).entry == "xbox/private-invalid.iso"
     with pytest.raises(MediaError, match=r"(?i)xiso|xdvdfs") as caught:
@@ -389,16 +421,16 @@ def test_directory_access_and_symlink_errors_are_not_media_absence(
     (root / "nes").chmod(0o000)
     try:
         with pytest.raises(MediaError, match="discovery"):
-            inspect_media(load_catalog().system("nes"), root)
+            inspect_media(MEDIA_CATALOG.system("nes"), root)
     finally:
         (root / "nes").chmod(0o700)
     outside = tmp_path / "outside.nes"
     outside.write_bytes(b"synthetic secret")
     (root / "nes/link.nes").symlink_to(outside)
     with pytest.raises(MediaError, match="symlink"):
-        inspect_media(load_catalog().system("nes"), root)
+        inspect_media(MEDIA_CATALOG.system("nes"), root)
     with pytest.raises(MediaError):
-        inspect_media(load_catalog().system("nes"), tmp_path / "missing-root")
+        inspect_media(MEDIA_CATALOG.system("nes"), tmp_path / "missing-root")
 
 
 def test_cue_companions_are_complete_and_tracks_are_not_independent(
@@ -408,7 +440,7 @@ def test_cue_companions_are_complete_and_tracks_are_not_independent(
     root = library(tmp_path, "psx")
     cue = root / "psx/disc.cue"
     cue.write_text('FILE "track.bin" BINARY\n  TRACK 01 MODE2/2352\n', encoding="utf-8")
-    system = load_catalog().system("psx")
+    system = MEDIA_CATALOG.system("psx")
     incomplete = inspect_media(system, root)
     assert not incomplete.candidates
     assert incomplete.rejected == 1
@@ -444,7 +476,7 @@ def test_descriptor_cannot_escape_selected_system(
     root = library(tmp_path, "psx")
     (root / "psx/disc.cue").write_text(f'FILE "{reference}" BINARY\n', encoding="utf-8")
     with pytest.raises(MediaError, match="containment"):
-        inspect_media(load_catalog().system("psx"), root)
+        inspect_media(MEDIA_CATALOG.system("psx"), root)
 
 
 def test_playlist_nested_companions_and_cycles(tmp_path: Path) -> None:
@@ -453,7 +485,7 @@ def test_playlist_nested_companions_and_cycles(tmp_path: Path) -> None:
     (root / "psx/list.m3u").write_text("disc.cue\n", encoding="utf-8")
     (root / "psx/disc.cue").write_text('FILE "track.bin" BINARY\n', encoding="utf-8")
     (root / "psx/track.bin").write_bytes(b"synthetic")
-    result = inspect_media(load_catalog().system("psx"), root)
+    result = inspect_media(MEDIA_CATALOG.system("psx"), root)
     assert [candidate.relative_path for candidate in result.candidates] == [
         "psx/list.m3u"
     ]
@@ -465,7 +497,7 @@ def test_playlist_nested_companions_and_cycles(tmp_path: Path) -> None:
         "psx/track.bin",
     }
     (root / "psx/list.m3u").write_text("list.m3u\n", encoding="utf-8")
-    assert inspect_media(load_catalog().system("psx"), root).rejected == 1
+    assert inspect_media(MEDIA_CATALOG.system("psx"), root).rejected == 1
 
 
 def test_selected_identity_is_private_reproducible_and_never_rerolled(
@@ -489,7 +521,7 @@ def test_selected_identity_is_private_reproducible_and_never_rerolled(
         choices.append(count)
         return 1
 
-    eligible = inspect_media(load_catalog().system("nes"), root)
+    eligible = inspect_media(MEDIA_CATALOG.system("nes"), root)
     selected = select_media(eligible, choose)
     assert UUID(selected.identity).version == RANDOM_UUID_VERSION
     assert UUID(selected.identity).hex == selected.identity
@@ -528,7 +560,7 @@ def test_reproduction_rejects_nonopaque_selection_identity(
     root = library(tmp_path)
     (root / "nes/private-title.nes").write_bytes(b"synthetic media")
     selected = select_media(
-        inspect_media(load_catalog().system("nes"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("nes"), root), lambda _count: 0
     )
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
@@ -546,7 +578,7 @@ def test_replaced_selected_file_fails_without_choosing_again(tmp_path: Path) -> 
     root = library(tmp_path)
     entry = root / "nes/a.nes"
     entry.write_bytes(b"synthetic")
-    eligible = inspect_media(load_catalog().system("nes"), root)
+    eligible = inspect_media(MEDIA_CATALOG.system("nes"), root)
     entry.unlink()
     entry.symlink_to(tmp_path / "foreign")
     with pytest.raises(MediaError):
@@ -560,19 +592,19 @@ def test_unreadable_entry_and_non_rom_category_are_errors(tmp_path: Path) -> Non
     entry.write_bytes(b"synthetic")
     entry.chmod(0o000)
     with pytest.raises(MediaError):
-        inspect_media(load_catalog().system("nes"), root)
+        inspect_media(MEDIA_CATALOG.system("nes"), root)
     with pytest.raises(MediaError, match="ROM"):
-        inspect_media(load_catalog().system("imageviewer"), root)
+        inspect_media(MEDIA_CATALOG.system("imageviewer"), root)
 
 
 def test_paired_mdf_and_directory_media_require_their_contents(tmp_path: Path) -> None:
     """Paired discs and directory media are eligible only with their contents."""
     root = library(tmp_path, "psx")
     (root / "psx/disc.mdf").write_bytes(b"synthetic disc")
-    assert not inspect_media(load_catalog().system("psx"), root).candidates
+    assert not inspect_media(MEDIA_CATALOG.system("psx"), root).candidates
     (root / "psx/disc.mds").write_bytes(b"synthetic descriptor")
     selected = select_media(
-        inspect_media(load_catalog().system("psx"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("psx"), root), lambda _count: 0
     )
     assert selected.entry == "psx/disc.mdf"
     assert {member.relative_path for member in selected.members} == {
@@ -581,10 +613,10 @@ def test_paired_mdf_and_directory_media_require_their_contents(tmp_path: Path) -
     }
     (root / "ps3").mkdir()
     (root / "ps3/title.ps3").mkdir()
-    assert not inspect_media(load_catalog().system("ps3"), root).candidates
+    assert not inspect_media(MEDIA_CATALOG.system("ps3"), root).candidates
     (root / "ps3/title.ps3/data").write_bytes(b"synthetic package data")
     selected = select_media(
-        inspect_media(load_catalog().system("ps3"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("ps3"), root), lambda _count: 0
     )
     assert selected.entry == "ps3/title.ps3"
     assert [member.relative_path for member in selected.members] == [
@@ -598,9 +630,9 @@ def test_clonecd_includes_optional_subchannels_without_requiring_them(
     """CloneCD requires its image while including optional subchannel data."""
     root = library(tmp_path, "psx")
     (root / "psx/disc.ccd").write_bytes(b"synthetic descriptor")
-    assert not inspect_media(load_catalog().system("psx"), root).candidates
+    assert not inspect_media(MEDIA_CATALOG.system("psx"), root).candidates
     (root / "psx/disc.img").write_bytes(b"synthetic image")
-    eligible = inspect_media(load_catalog().system("psx"), root)
+    eligible = inspect_media(MEDIA_CATALOG.system("psx"), root)
     assert len(eligible.candidates) == 1
     selected = select_media(eligible, lambda _count: 0)
     assert selected.entry == "psx/disc.ccd"
@@ -610,7 +642,7 @@ def test_clonecd_includes_optional_subchannels_without_requiring_them(
     }
     (root / "psx/disc.sub").write_bytes(b"synthetic subchannels")
     selected = select_media(
-        inspect_media(load_catalog().system("psx"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("psx"), root), lambda _count: 0
     )
     assert selected.entry == "psx/disc.ccd"
     assert {member.relative_path for member in selected.members} == {
@@ -633,10 +665,10 @@ def test_other_disc_descriptors_require_referenced_tracks(
     """GDI and TOC selections retain the exact referenced track companions."""
     root = library(tmp_path, system)
     (root / system / descriptor).write_text(content, encoding="utf-8")
-    assert not inspect_media(load_catalog().system(system), root).candidates
+    assert not inspect_media(MEDIA_CATALOG.system(system), root).candidates
     (root / system / companion).write_bytes(b"synthetic track")
     selected = select_media(
-        inspect_media(load_catalog().system(system), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system(system), root), lambda _count: 0
     )
     assert selected.entry == f"{system}/{descriptor}"
     assert {member.relative_path for member in selected.members} == {
@@ -650,7 +682,7 @@ def test_private_record_rejects_shared_parent_and_symlink(tmp_path: Path) -> Non
     root = library(tmp_path)
     (root / "nes/test.nes").write_bytes(b"synthetic")
     selected = select_media(
-        inspect_media(load_catalog().system("nes"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("nes"), root), lambda _count: 0
     )
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o755)
@@ -671,7 +703,7 @@ def test_all_six_absent_rows_remain_untested(tmp_path: Path) -> None:
     root = tmp_path / "empty-library"
     root.mkdir()
     results = [
-        inspect_media(load_catalog().system(system), root)
+        inspect_media(MEDIA_CATALOG.system(system), root)
         for system in ("nes", "snes", "megadrive", "atari2600", "psx", "xbox")
     ]
     assert all(
@@ -693,7 +725,7 @@ def test_relative_track_reference_may_stay_inside_the_same_system(
     )
     (root / "psx/tracks/track.bin").write_bytes(b"synthetic track")
     selected = select_media(
-        inspect_media(load_catalog().system("psx"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("psx"), root), lambda _count: 0
     )
     assert {member.relative_path for member in selected.members} == {
         "psx/discs/disc.cue",
@@ -706,7 +738,7 @@ def test_reproduction_does_not_search_or_choose_unrelated_media(tmp_path: Path) 
     root = library(tmp_path)
     (root / "nes/chosen.nes").write_bytes(b"synthetic")
     selected = select_media(
-        inspect_media(load_catalog().system("nes"), root), lambda _count: 0
+        inspect_media(MEDIA_CATALOG.system("nes"), root), lambda _count: 0
     )
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
@@ -724,7 +756,7 @@ def test_private_record_publication_never_exposes_partial_identity(
     root = library(tmp_path)
     (root / "nes/test.nes").write_bytes(b"synthetic non-ROM bytes")
     selected = select_media(
-        inspect_media(load_catalog().system("nes"), root), lambda _size: 0
+        inspect_media(MEDIA_CATALOG.system("nes"), root), lambda _size: 0
     )
     parent = tmp_path / "private"
     parent.mkdir(mode=0o700)

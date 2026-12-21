@@ -7,6 +7,12 @@ from batocera_gow.host.remote_payload.contracts import REPOSITORY
 from batocera_gow.host.remote_payload.json_data import Json, record, sequence, text
 
 PUBLICATION_SCHEMA = 2
+STOCK_BASE_REPOSITORY = "ghcr.io/dafrenchyman/batocera-gow-stock-base"
+STOCK_BASE_PUBLICATION_SCHEMA = 1
+_REGISTRY_LAYER_BYTES = 9_000_000_000
+_REGISTRY_MANIFEST_SCHEMA = 2
+_STOCK_BASE_FORMAT = 2
+_STOCK_INVENTORY_SCHEMA = 2
 
 
 def fingerprint(value: object, *, prefixed: bool = False) -> str:
@@ -262,3 +268,123 @@ def validate_receipt(value: object, *, committed_only: bool = False) -> dict[str
         message = "A verified complete publication manifest is required"
         raise ValueError(message)
     return receipt
+
+
+def validate_base_receipt(value: object) -> dict[str, Json]:
+    """Admit public exact-base reuse, never application deployment or alias moves."""
+    receipt = record(value)
+    required = {
+        "schema",
+        "role",
+        "release",
+        "cpu_variant",
+        "display_backend",
+        "build_id",
+        "input_sha256",
+        "input_md5",
+        "image_id",
+        "layers",
+        "assembly_format",
+        "inventory_schema",
+        "producer_source_metadata",
+        "status",
+        "immutable_reference",
+        "immutable_status",
+        "digest",
+        "registry_manifest",
+        "aliases",
+        "failed_stage",
+        "public_visibility",
+        "anonymous_exact_digest",
+        "source",
+        "consumer_route",
+    }
+    if set(receipt) - {"source_kind", "adapter_revision"} != required:
+        message = "Stock-base publication receipt has missing or obsolete fields"
+        raise ValueError(message)
+    fingerprint(receipt.get("image_id"), prefixed=True)
+    fingerprint(receipt.get("input_sha256"))
+    if not re.fullmatch(
+        "[0-9a-f]{32}", text(receipt.get("input_md5"))
+    ) or not re.fullmatch("[0-9a-f]{32}", text(receipt.get("build_id"))):
+        message = "Published stock-base input/build provenance is missing"
+        raise ValueError(message)
+    if {"source_kind", "adapter_revision"} & receipt.keys():
+        provenance(receipt)
+    layers = sequence(receipt.get("layers"))
+    if not layers:
+        message = "Published stock-base ordered layers are missing"
+        raise ValueError(message)
+    for layer in layers:
+        fingerprint(layer, prefixed=True)
+    digest = fingerprint(receipt.get("digest"), prefixed=True)
+    immutable = (
+        f"{STOCK_BASE_REPOSITORY}:batocera-v{receipt.get('release')}-"
+        f"{receipt.get('cpu_variant')}-build-{receipt.get('build_id')}"
+    )
+    validate_base_manifest(
+        value=receipt.get("registry_manifest"),
+        digest=digest,
+        image_id=text(receipt["image_id"]),
+        layer_count=len(layers),
+    )
+    selection = (
+        receipt.get("release"),
+        receipt.get("cpu_variant"),
+        receipt.get("display_backend"),
+    )
+    source = record(receipt.get("source"))
+    if (
+        receipt.get("schema") != STOCK_BASE_PUBLICATION_SCHEMA
+        or type(receipt.get("schema")) is not int
+        or receipt.get("role") != "stock-base"
+        or selection
+        not in {("43.1", "generic", "xwayland-openbox"), ("44", "v3", "stock-labwc")}
+        or receipt.get("assembly_format") != _STOCK_BASE_FORMAT
+        or receipt.get("inventory_schema") != _STOCK_INVENTORY_SCHEMA
+        or receipt.get("status") != "success"
+        or receipt.get("immutable_reference") != immutable
+        or receipt.get("immutable_status") not in {"published", "reused"}
+        or receipt.get("public_visibility") != "public"
+        or receipt.get("anonymous_exact_digest") != STOCK_BASE_REPOSITORY + "@" + digest
+        or receipt.get("consumer_route") != "verified-stock-base-build-input"
+        or receipt.get("aliases") != []
+        or receipt.get("failed_stage") is not None
+        or source.get("exact_binary_revision_known") is not False
+        or source.get("availability") != "directions-only-not-downloaded"
+        or not sequence(source.get("preserved_notices"))
+        or not text(source.get("recipient_instructions"))
+        or not text(source.get("source_tree"))
+    ):
+        message = "A complete public stock-base publication receipt is required"
+        raise ValueError(message)
+    return receipt
+
+
+def validate_base_manifest(
+    value: object,
+    *,
+    digest: str,
+    image_id: str,
+    layer_count: int,
+) -> dict[str, Json]:
+    """Validate actual registry descriptors before expensive base pulls."""
+    manifest = record(value)
+    registry = record(manifest.get("SchemaV2Manifest"))
+    layers = sequence(registry.get("layers"))
+    if (
+        record(manifest.get("Descriptor")).get("digest") != digest
+        or registry.get("schemaVersion") != _REGISTRY_MANIFEST_SCHEMA
+        or record(registry.get("config")).get("digest") != image_id
+        or len(layers) != layer_count
+    ):
+        message = "Registry stock-base manifest/config/ordered layers disagree"
+        raise ValueError(message)
+    for raw in layers:
+        layer = record(raw)
+        fingerprint(layer.get("digest"), prefixed=True)
+        size = layer.get("size")
+        if type(size) is not int or not 0 < size <= _REGISTRY_LAYER_BYTES:
+            message = "Registry physical stock layer exceeds its upload limit"
+            raise ValueError(message)
+    return manifest

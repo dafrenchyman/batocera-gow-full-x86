@@ -18,14 +18,15 @@ from .test_input_worker_behavior import BrokerProcesses, Clock
 FIXTURES = Path(__file__).with_name("runtime_executable_fixtures")
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_native_selection_execs_without_legacy_input_and_preserves_child_io(
-    tmp_path: Path,
+    tmp_path: Path, debug: str
 ) -> None:
     """Native hands off one PID, not an extra worker or altered input stream."""
     process = subprocess.run(  # noqa: S603 - fixed executable observer, no shell.
         [sys.executable, str(FIXTURES / "selected_startup.py"), str(tmp_path)],
         stdin=subprocess.DEVNULL,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "GOW_DEBUG": debug},
         capture_output=True,
         text=True,
         timeout=10,
@@ -39,6 +40,7 @@ def test_native_selection_execs_without_legacy_input_and_preserves_child_io(
     assert application["descendant_status"] == 0
     for observation in (application, descendant):
         assert observation["read"] == ""
+        assert observation["debug"] == debug
         assert observation["stat"][-1] == observation["null_rdev"]
         assert "stat_errno" not in observation
 
@@ -90,8 +92,43 @@ def test_legacy_selection_runs_owned_broker_and_reaps_both_children(
             process.wait(timeout=3)
 
 
-def test_packaged_startup_refuses_non_pid_one_before_any_integration() -> None:
+def test_packaged_startup_refuses_non_pid_one_before_any_integration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An ordinary host process cannot allocate either runtime through this CLI."""
+    monkeypatch.setenv("GOW_DEBUG", "0")
     assert os.getpid() != 1
     with pytest.raises(RuntimeError, match="root PID 1"):
         startup.main()
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+def test_debug_refusal_is_observation_only(debug: str) -> None:
+    """The same real startup guard refuses with actionable stderr in both modes."""
+    result = subprocess.run(
+        [sys.executable, "-m", "batocera_gow.runtime.startup", "--", "/not-launched"],
+        env={**os.environ, "GOW_DEBUG": debug},
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "runtime startup must be root PID 1 in a private container" in result.stderr
+    lines = [line for line in result.stderr.splitlines() if line.startswith("{")]
+    assert bool(lines) is (debug == "1")
+    if lines:
+        event = json.loads(lines[-1])
+        assert event["operation"] == "identity"
+        assert event["outcome"] == "refused"
+        assert event["facts"] == {"error": "RuntimeError", "reason": "operation"}
+
+
+def test_invalid_debug_refuses_before_startup_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Policy errors remain actionable without echoing their private input."""
+    monkeypatch.setenv("GOW_DEBUG", "PRIVATE-POLICY")
+    with pytest.raises(ValueError, match="GOW_DEBUG must be exactly 0 or 1") as failure:
+        startup.main()
+    assert "PRIVATE" not in str(failure.value)

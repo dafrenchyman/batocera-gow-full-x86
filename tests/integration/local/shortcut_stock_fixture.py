@@ -96,6 +96,10 @@ class Source:
         """Return the currently admitted modeled mapping union."""
         return self.keys
 
+    def fileno(self) -> int:
+        """Return the actual modeled source descriptor."""
+        return self._device.fd
+
 
 class Controller:
     """Own a real app-local datagram control socket."""
@@ -116,6 +120,14 @@ class Controller:
         self.log.append("controller-close")
         self._socket.close()
         self.path.unlink()
+
+    def fileno(self) -> int:
+        """Return the owned datagram socket descriptor."""
+        return self._socket.fileno()
+
+    def detach(self) -> int:
+        """Transfer the still-open descriptor after partial construction."""
+        return self._socket.detach()
 
 
 class Evdev:
@@ -196,16 +208,42 @@ class Mux:
             message = "partial stock constructor"
             raise RuntimeError(message)
         for source in self.devices:
-            self._fds[source._device.fd] = source  # noqa: SLF001 - stock source seam.
-        endpoint = self._controller._socket  # noqa: SLF001 - stock socket seam.
-        self._fds[endpoint.fileno()] = self._controller
+            self._fds[source.fileno()] = source
+        self._fds[self._controller.fileno()] = self._controller
 
     @property
     def devices(self) -> list[Source]:
         """Return sources actually admitted by this modeled constructor."""
         return self._sources
 
+    @property
+    def target(self) -> Target | None:
+        """Return the target retained by the modeled stock constructor."""
+        return self._uinput
+
+    def is_neutral(self) -> bool:
+        """Observe cancellation of delayed actions and pointer movement."""
+        return not self._delayed and self._mousePosition == {"x": 0, "y": 0}
+
+    def retained_descriptors(self) -> list[int]:
+        """List the current source and controller FDs for close observations."""
+        return [
+            *(source.fileno() for source in self.devices),
+            self._controller.fileno(),
+        ]
+
+    def detach_failed_descriptors(self) -> list[int]:
+        """Transfer failed-constructor descriptors to the lifecycle owner."""
+        return [
+            *(source.fileno() for source in self.devices),
+            self._controller.detach(),
+        ]
+
     def _run(self) -> None:
+        self.run_turn()
+
+    def run_turn(self) -> None:
+        """Run the modeled stock loop; executable fixtures can model blocking."""
         self.owner.log.append("stock-run")
         raise Terminated
 
@@ -235,15 +273,7 @@ class Stock:
             partial = self.constructed
             if partial is None:
                 raise
-            # Transfer failed-constructor descriptors to lifecycle cleanup.
-            # The socket object must not retain a second owner of that fd.
-            self.failed_descriptors = [
-                source._device.fd  # noqa: SLF001 - actual stock source seam.
-                for source in partial.devices
-            ]
-            controller = partial._controller  # noqa: SLF001 - stock controller seam.
-            endpoint = controller._socket  # noqa: SLF001 - stock socket seam.
-            self.failed_descriptors.append(endpoint.detach())
+            self.failed_descriptors = partial.detach_failed_descriptors()
             raise
         self.constructed = mux
         return mux

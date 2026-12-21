@@ -23,16 +23,17 @@ def main() -> None:
             )
             mounts[source] = destination
     stock = Path(
-        next(src for src, dst in mounts.items() if dst == "/inputs/stock_root")
+        next(src for src, dst in mounts.items() if dst == "/inputs/base_share_layer")
     )
     output = Path(next(src for src, dst in mounts.items() if dst == "/work"))
-    (output / "consumed-stock").write_bytes(stock.read_bytes())
+    (output / "consumed-base-share").write_bytes(stock.read_bytes())
     exit_code = int(os.environ["BUILD_FIXTURE_DOCKER_EXIT"])
     if exit_code:
         raise SystemExit(exit_code)
     (output / "package-manifest.json").write_text(
         json.dumps({"verified_stock_paths": 1}), encoding="utf-8"
     )
+    (output / "package-manifest.json").chmod(0o444)
 
 
 if __name__ == "__main__":

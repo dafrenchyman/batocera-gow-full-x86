@@ -35,10 +35,7 @@ def main() -> None:
     for descriptor in (grant_directory, duplicate, creator, source):
         os.set_inheritable(descriptor, True)  # noqa: FBT003 - intentionally model inherited authority.
     info = os.fstat(creator)
-    # Exercise the private grant boundary in an isolated subprocess.
-    child._seal_grant(  # noqa: SLF001 - grant sealing is the boundary under test.
-        grant_directory, (info.st_dev, info.st_ino, info.st_rdev)
-    )
+    child.seal_creation_grant(grant_directory, (info.st_dev, info.st_ino, info.st_rdev))
     closed_directories: list[int] = []
     for descriptor in (grant_directory, duplicate):
         try:

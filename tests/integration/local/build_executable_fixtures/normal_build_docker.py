@@ -15,6 +15,7 @@ from batocera_gow.builder.inventory import (
     compare_file,
     read_snapshot,
     saved_image_layer,
+    verify_base_command,
 )
 from batocera_gow.host.remote_payload.json_data import (
     Json,
@@ -61,6 +62,7 @@ class DockerFixture:
         image = "sha256:" + hashlib.sha256(config).hexdigest()
         (self.store / (image.removeprefix("sha256:") + ".tar")).write_bytes(data)
         self.images[image] = decode(config.decode("utf-8"))
+        self.state["latest_loaded"] = image
         for tag in sequence(manifest["RepoTags"]):
             self.tags[text(tag)] = image
         self.save()
@@ -68,6 +70,12 @@ class DockerFixture:
 
     def image(self, args: list[str]) -> int:
         """Inspect or save an existing image without inventing verification results."""
+        if (
+            os.environ.get("BUILD_FIXTURE_FAILURE") == "verification"
+            and args[-1] == self.state.get("latest_loaded")
+            and "--format" not in args
+        ):
+            return 11
         failure = os.environ.get("BUILD_FIXTURE_FAILURE")
         if args[1] == "ls":
             if failure == "tag-list":
@@ -91,9 +99,30 @@ class DockerFixture:
             else:
                 sys.stdout.write(image + "\n")
         else:
-            config = record(record(self.images[image])["config"])
-            sys.stdout.write(json.dumps([{"Id": image, "Config": config}]) + "\n")
+            self._inspect_image(image=image, failure=failure)
         return 0
+
+    def _inspect_image(self, *, image: str, failure: str | None) -> None:
+        """Report actual stored configuration with the selected refusal fault."""
+        image_config = record(self.images[image])
+        config = record(image_config["config"])
+        rootfs = record(image_config["rootfs"])
+        if failure == "loaded-order":
+            rootfs["diff_ids"] = list(reversed(sequence(rootfs["diff_ids"])))
+        if failure == "loaded-startup":
+            config["Entrypoint"] = ["/bin/sh"]
+        sys.stdout.write(
+            json.dumps(
+                [
+                    {
+                        "Id": image,
+                        "Config": config,
+                        "RootFS": {"Layers": rootfs["diff_ids"]},
+                    }
+                ]
+            )
+            + "\n"
+        )
 
     def tag(self, args: list[str]) -> int:
         """Fail promotion on request, otherwise retain the exact config identity."""
@@ -133,6 +162,14 @@ def verify(mounts: dict[str, str]) -> int:
     return 0
 
 
+def mounted_argument(value: str, mounts: dict[str, str]) -> str:
+    """Translate only paths actually supplied by this fixture's bind mounts."""
+    for destination, source in mounts.items():
+        if value.startswith(destination + "/"):
+            return str(Path(source) / value.removeprefix(destination + "/"))
+    return value
+
+
 def container(args: list[str]) -> int:
     """Translate explicit Docker binds into host-safe fixture inputs."""
     mounts: dict[str, str] = {}
@@ -144,6 +181,11 @@ def container(args: list[str]) -> int:
                 if "=" in field
             )
             mounts[fields["dst"]] = fields["src"]
+    if "verify-base" in args:
+        arguments = args[args.index("verify-base") + 1 :]
+        translated = [mounted_argument(value, mounts) for value in arguments]
+        verify_base_command(translated)
+        return 0
     if "unpack-verify" in args:
         return verify(mounts)
     if "cleanup" in args:
@@ -160,6 +202,17 @@ def main() -> int:
     args = sys.argv[1:]
     fixture = DockerFixture()
     if args == ["container", "ls", "--all", "--quiet", "--no-trunc"]:
+        return 0
+    if args == ["info", "--format", "{{json .}}"]:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "Driver": "overlay2",
+                    "DockerRootDir": str(fixture.store),
+                }
+            )
+            + "\n"
+        )
         return 0
     if args == ["load"]:
         result = fixture.load()

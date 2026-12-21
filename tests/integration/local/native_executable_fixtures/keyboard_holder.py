@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from batocera_gow.runtime import native_keyboard as keyboard
-from batocera_gow.runtime.native_diagnostics import DiagnosticError, _require_lease
+from batocera_gow.runtime.native_diagnostics import DiagnosticError, require_input_lease
 
 
 class LeaseObservation:
@@ -42,7 +42,7 @@ class LeaseObservation:
     def validate(self, path: Path) -> None:
         """Observe completed real validation, then pause before another lease read."""
         try:
-            _require_lease(path)
+            require_input_lease(path)
         except (OSError, ValueError, DiagnosticError) as error:
             if self.remaining:
                 self.report("refused", error=type(error).__name__, reason=str(error))
@@ -80,7 +80,7 @@ def main() -> None:
 
         with (
             patch.object(os, "open", open_boundary),
-            patch.object(keyboard, "_require_lease", lease.validate),
+            patch.object(keyboard, "require_input_lease", lease.validate),
             patch.object(fcntl, "ioctl", return_value=0),
             patch.object(keyboard, "sysname", return_value="input-local-keyboard"),
         ):

@@ -46,6 +46,9 @@ _Avoid_: Semantic action or semantic input without identifying the stock shortcu
 **Stock baseline context**:
 The stock shortcut context for frontend operation, rather than an emulator-specific context. Its restoration, also called stock default-context reset, is distinct from emulator exit and launcher completion.
 
+**Stock pointer reset**:
+The pointer movement Batocera performs as part of a stock shortcut or explicit reset. It is distinct from restoring the stock shortcut context and from moving the pointer to prepare a test.
+
 **Consumer-visible output**:
 The input or resulting action observed by the actual frontend, emulator or other target application. An intermediate transport event alone is not evidence of this output.
 

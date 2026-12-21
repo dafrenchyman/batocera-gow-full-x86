@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -20,9 +21,15 @@ from typing import ClassVar
 
 import pytest
 
+from batocera_gow.runtime.diagnostics import native_transport_probe as native
 from batocera_gow.runtime.diagnostics import transport_probe as transport
 from batocera_gow.runtime.diagnostics import transport_probe_entrypoint as entrypoint
+from batocera_gow.runtime.input_transport import OwnedProcess
+from batocera_gow.runtime.native_diagnostics import Desktop
+from batocera_gow.runtime.resolution_adapter import ProducerMode
 from batocera_gow.runtime.selection import LEGACY_SELECTION
+
+POINTER_CASE = "stock_context_pointer_button"
 
 EXECUTABLE_FIXTURES = Path(__file__).with_name("input_executable_fixtures")
 
@@ -324,6 +331,336 @@ def test_pointer_scenario_requires_one_click_without_key_leakage(
         [(1, 316, 1), (1, 304, 1)],
         [(1, 304, 0), (1, 316, 0)],
     ]
+
+
+def set_x11_target(
+    *,
+    probe: native.NativeProbe,
+    receiver: TranscriptReceiver,
+    monkeypatch: pytest.MonkeyPatch,
+    child: int | None,
+) -> None:
+    """Supply only the bounded X server's target reply or timeout."""
+    receiver.window = 51
+    desktop = object.__new__(Desktop)
+
+    def pointer_child(*, deadline: float) -> int:
+        assert 0 < deadline - time.monotonic() < 0.051
+        if child is None:
+            raise TimeoutError
+        return child
+
+    monkeypatch.setattr(desktop, "native_pointer_child", pointer_child)
+    monkeypatch.setattr(desktop, "dimensions", lambda: (1200, 600))
+    probe.desktop = desktop
+
+
+@pytest.fixture
+def native_pointer_probe(
+    receiver_probe: tuple[transport.Probe, TranscriptReceiver, TranscriptPad],
+) -> Iterator[tuple[native.NativeProbe, TranscriptReceiver, TranscriptPad]]:
+    """Provide a selected case with a real process pin and independent input I/O."""
+    shared, receiver, pad = receiver_probe
+    probe = native.NativeProbe()
+    probe.selected_case = POINTER_CASE
+    probe.receiver, probe.pad, probe.evdev = receiver, pad, shared.evdev
+    probe.mode = ProducerMode(width=1200, height=600, refresh=60)
+    pin = OwnedProcess(os.getpid())
+    probe.compositor = pin
+    try:
+        yield probe, receiver, pad
+    finally:
+        pin.close()
+
+
+def _fixture_motion() -> transport.MotionEvent:
+    return {"kind": "motion", "x": 800, "y": 300, "at_us": 13, "server_time_ms": 40}
+
+
+def set_compositor_motion(
+    receiver: TranscriptReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Supply the independent display observation in root/X11 failure controls."""
+
+    def prepare(**_options: object) -> tuple[int, int]:
+        receiver.pending.append(_fixture_motion())
+        return 800, 300
+
+    monkeypatch.setattr(native, "prepare_labwc_pointer", prepare)
+
+
+def _read_wayland_requests(peer: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        chunk = peer.recv(size - len(data))
+        assert chunk, "Wayland client closed before sending the expected request"
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _serve_pointer_preparation(
+    listener: socket.socket, receiver: TranscriptReceiver, outcome: str
+) -> None:
+    connection = listener.accept()[0]
+    with connection:
+        connection.settimeout(0.5)
+        if outcome == "wrong-peer":
+            assert connection.recv(1) == b""
+            return
+        assert _read_wayland_requests(connection, 24) == struct.pack(
+            "=6I", 1, 0xC0001, 2, 1, 0xC0000, 3
+        )
+        done = struct.pack("=3I", 3, 0xC0000, 20)
+        if outcome == "manager-missing":
+            connection.sendall(done)
+            assert connection.recv(1) == b""
+            return
+        interface = b"zwlr_virtual_pointer_manager_v1\x00"
+        connection.sendall(
+            struct.pack("=4I", 2, 0x340000, 31, len(interface))
+            + interface
+            + struct.pack("=I", 2)
+            + done
+        )
+        connection.sendall(struct.pack("=3I", 1, 0xC0001, 3))  # delete_id
+        packets = _read_wayland_requests(connection, 144)
+        assert packets[:72] == (
+            struct.pack("=4I", 2, 0x380000, 31, len(interface))
+            + interface
+            + struct.pack("=6I", 1, 4, 4, 0x100000, 0, 5)
+        )
+        # Read the requests in wire order; there must be no button or scroll opcode.
+        first = struct.unpack_from("=9I", packets, 72)
+        second = struct.unpack_from("=9I", packets, 108)
+        assert first[:2] == second[:2] == (5, 0x1C0001)
+        assert first[3:] == (400, 300, 1200, 600, 5, 0x80004)
+        assert second[3:] == (800, 300, 1200, 600, 5, 0x80004)
+        tail = _read_wayland_requests(connection, 28)
+        assert tail == struct.pack("=7I", 5, 0x80008, 4, 0x80001, 1, 0xC0000, 6)
+        if outcome == "motion-missing":
+            receiver.pending.append({**_fixture_motion(), "x": 400})
+        else:
+            receiver.pending.append(_fixture_motion())
+        if outcome == "unexpected-button":
+            receiver.pending.append(
+                {
+                    "kind": "button",
+                    "button": 1,
+                    "action": "press",
+                    "at_us": 14,
+                    "server_time_ms": 41,
+                }
+            )
+        if outcome != "sync-missing":
+            connection.sendall(struct.pack("=3I", 6, 0xC0000, 21))
+        assert connection.recv(1) == b""
+
+
+def _require_ready_pointer_case(row: transport.CaseRow, pad: TranscriptPad) -> None:
+    assert pad.frames == [
+        [(1, 316, 1), (1, 304, 1)],
+        [(1, 304, 0), (1, 316, 0)],
+    ]
+    trace = transport.object_record(row.get("pointer_observation"))
+    assert transport.object_record(trace["preparation"])["motion"] == _fixture_motion()
+    target = transport.object_record(trace["x11_after_motion"])
+    assert target["status"] == "owned-receiver"
+    assert transport.buttons(row["events"]) == [[1, "press"], [1, "release"]]
+    assert not transport.keys(row["events"])
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [
+        ("ready", "owned-receiver-motion"),
+        ("motion-missing", "motion-not-observed"),
+        ("manager-missing", "unavailable"),
+        ("wrong-peer", "unavailable"),
+        ("sync-missing", "timeout"),
+        ("unexpected-button", "unexpected-preparation-input"),
+    ],
+)
+def test_selected_native_pointer_requires_motion_over_the_private_wayland_connection(
+    native_pointer_probe: tuple[native.NativeProbe, TranscriptReceiver, TranscriptPad],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outcome: str,
+    status: str,
+) -> None:
+    """Only receiver motion, never an acknowledgment alone, precedes stock input."""
+    probe, receiver, pad = native_pointer_probe
+
+    def refuse_root_request(_value: object, **_options: object) -> dict[str, object]:
+        pytest.fail("pointer preparation must not use the root control socket")
+
+    monkeypatch.setattr(native, "native_request", refuse_root_request)
+    set_x11_target(probe=probe, receiver=receiver, monkeypatch=monkeypatch, child=51)
+    # A successful press/release can come only from the original controller frames.
+    pad.presses = [
+        {
+            "kind": "button",
+            "button": 1,
+            "action": "press",
+            "at_us": 20,
+            "server_time_ms": 50,
+        }
+    ]
+    pad.releases = [
+        {
+            "kind": "button",
+            "button": 1,
+            "action": "release",
+            "at_us": 250020,
+            "server_time_ms": 300,
+        }
+    ]
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("GOW_DEBUG", "0")
+    monkeypatch.setenv("GOW_CHILD_RUNTIME", str(tmp_path))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.delenv("WAYLAND_SOCKET", raising=False)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(tmp_path / "wayland-0"))
+        listener.listen(1)
+        listener.settimeout(0.5)
+        failure: Queue[AssertionError | OSError] = Queue()
+
+        def serve() -> None:
+            try:
+                _serve_pointer_preparation(listener, receiver, outcome)
+            except (AssertionError, OSError) as error:
+                failure.put(error)
+
+        server = Thread(target=serve)
+        if outcome == "wrong-peer":
+            probe.compositor = OwnedProcess(os.getppid())
+        server.start()
+        try:
+            row = probe.case(POINTER_CASE, {}, probe.pointer_button)
+        finally:
+            server.join(1)
+            if outcome == "wrong-peer" and probe.compositor is not None:
+                probe.compositor.close()
+        assert not server.is_alive()
+        if not failure.empty():
+            raise failure.get_nowait()
+    assert row is not None
+    trace = transport.object_record(row.get("pointer_observation"))
+    assert transport.object_record(trace.get("preparation"))["status"] == status
+    assert row["status"] == ("passed" if outcome == "ready" else "failed")
+    if outcome == "ready":
+        _require_ready_pointer_case(row, pad)
+    else:
+        assert not pad.frames
+
+
+@pytest.mark.parametrize("finish_lost", [False, True])
+def test_selected_native_pointer_retains_press_failure_and_passive_frames(
+    native_pointer_probe: tuple[native.NativeProbe, TranscriptReceiver, TranscriptPad],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    finish_lost: bool,
+) -> None:
+    """Keep the original click failure and evidence after successful preparation."""
+    probe, receiver, raw_pad = native_pointer_probe
+    probe.pad = None
+    set_compositor_motion(receiver, monkeypatch)
+    probe.output = tmp_path / "transport-probe.json"
+    set_x11_target(probe=probe, receiver=receiver, monkeypatch=monkeypatch, child=51)
+    sent: list[dict[str, object]] = []
+    press = {
+        "pad": {
+            "coverage": "drained",
+            "frames": [{"syn_us": 50, "keys": [[316, 1], [304, 1]]}],
+        },
+        "shortcut": {"coverage": "drained", "frames": []},
+        "final": {"coverage": "drained", "frames": []},
+    }
+
+    def wire(
+        value: dict[str, object], *, timeout: float | None = None
+    ) -> dict[str, object]:
+        sent.append(dict(value))
+        match value["operation"]:
+            case "create":
+                return {"source": {"node": "/dev/input/event99"}}
+            case "edge":
+                values = tuple(value[key] for key in ("type", "code", "value"))
+                assert all(type(item) is int for item in values)
+                raw_pad.write(*(int(str(item)) for item in values))
+                if values == (1, 304, 0):
+                    return {"pointer_before_release": press, "pointer_armed": {}}
+            case "syn":
+                raw_pad.syn()
+            case "pointer-finish":
+                assert timeout == 0.25
+                if finish_lost:
+                    message = "private unrelated exception text"
+                    raise TimeoutError(message)
+                return {"status": "collected", "after_action": {"pad": {}}}
+        return {}
+
+    monkeypatch.setattr(native, "native_request", wire)
+    monkeypatch.setattr(probe, "write_pad_configuration", lambda _name: None)
+    probe.new_pad()
+    row = probe.case(POINTER_CASE, {}, probe.pointer_button)
+    assert row is not None
+    assert raw_pad.frames == [
+        [(1, 316, 1), (1, 304, 1)],
+        [(1, 304, 0), (1, 316, 0)],
+    ]
+    assert sent[1] == {
+        "command": "suite-pad",
+        "operation": "edge",
+        "type": 1,
+        "code": 316,
+        "value": 1,
+        "observe_pointer": True,
+    }
+    assert "observe_pointer" not in sent[2]
+    assert probe.publish()
+    raw = probe.output.read_bytes()
+    assert b"private unrelated exception text" not in raw
+    assert probe.output.stat().st_mode & 0o077 == 0
+    retained = json.loads(raw)["cases"][0]
+    assert retained["status"] == "failed"
+    assert (
+        retained["error"] == "timeout waiting for receiver stock context button press"
+    )
+    trace = retained["pointer_observation"]
+    assert trace["preparation"]["status"] == "owned-receiver-motion"
+    assert trace["x11_after_motion"]["status"] == "owned-receiver"
+    assert trace["before_release"] == press
+    assert trace["status"] == ("finish-unavailable" if finish_lost else "collected")
+    assert ("after_action" in trace) is not finish_lost
+
+
+@pytest.mark.parametrize(
+    ("child", "status"),
+    [(52, "other-x11-window"), (0, "root-or-other-screen"), (None, "timeout")],
+)
+def test_selected_native_pointer_refuses_unknown_or_foreign_target_before_guide(
+    native_pointer_probe: tuple[native.NativeProbe, TranscriptReceiver, TranscriptPad],
+    monkeypatch: pytest.MonkeyPatch,
+    child: int | None,
+    status: str,
+) -> None:
+    """Keyboard focus never substitutes for a positively owned pointer target."""
+    probe, receiver, pad = native_pointer_probe
+    set_compositor_motion(receiver, monkeypatch)
+    set_x11_target(probe=probe, receiver=receiver, monkeypatch=monkeypatch, child=child)
+    row = probe.case(POINTER_CASE, {}, probe.pointer_button)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert (
+        row.get("error") == "X11 pointer target was not proven to be the owned receiver"
+    )
+    trace = transport.object_record(row.get("pointer_observation"))
+    assert transport.object_record(trace["x11_after_motion"])["status"] == status
+    assert trace["status"] == "not-armed"
+    assert pad.frames == []
 
 
 def test_lost_focus_and_unselected_case_do_not_inject(

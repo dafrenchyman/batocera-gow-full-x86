@@ -1,9 +1,11 @@
 """Exercise installed DuckStation policy, owned overrides and real exec behavior."""
 
 import errno
+import fcntl
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -194,11 +196,16 @@ def test_startup_preserves_modified_or_conflicting_user_commands(
 
 
 @pytest.mark.parametrize("renderer", ["OpenGL", "Vulkan", "Software", "Automatic"])
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_wrapper_exec_preserves_pid_environment_and_non_qt_arguments(
     tmp_path: Path,
     renderer: str,
+    debug: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exec the stock consumer without changing its parent, loader or media argv."""
+    monkeypatch.setenv("GOW_DEBUG", debug)
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
     settings = tmp_path / "settings.ini"
     settings.write_text("[GPU]\nRenderer=" + renderer + "\n", encoding="utf-8")
     child = tmp_path / "stock-consumer"
@@ -222,13 +229,182 @@ def test_wrapper_exec_preserves_pid_environment_and_non_qt_arguments(
     assert observed["path"] == os.environ["PATH"]
     assert observed["loader"] == os.environ.get("LD_LIBRARY_PATH")
     assert witness.exists() is (renderer == "OpenGL")
+    assert observed["debug"] == debug
+    events = [json.loads(line) for line in result.stderr.splitlines()]
+    assert bool(events) is (debug == "1")
+    if events:
+        assert events[0]["facts"] == {"renderer": renderer, "platform": "unset"}
+        assert events[1]["operation"] == "correction"
+        assert events[1]["outcome"] == (
+            "entered" if renderer == "OpenGL" else "skipped"
+        )
+        assert events[-1]["operation"] == "exec"
+    assert "private disc" not in result.stderr
 
 
+def _fill_stderr_socket(sender: socket.socket) -> bytes:
+    """Fill the small kernel send buffer before the wrapper is started."""
+    block = b"F" * 512
+    for queued in range(64):
+        try:
+            assert sender.send(block, socket.MSG_DONTWAIT) == len(block)
+        except BlockingIOError:
+            assert queued > 0
+            return block * queued
+    pytest.fail("Unix stream stderr did not reach backpressure")
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+@pytest.mark.parametrize("full", [False, True], ids=["available", "full"])
+@pytest.mark.parametrize("transport", ["pipe", "unix-stream"])
+def test_unread_stderr_preserves_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    debug: str,
+    transport: str,
+    *,
+    full: bool,
+) -> None:
+    """Inherited pipe and uvloop-style stderr keep the same stock exec behavior."""
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    settings = tmp_path / "settings.ini"
+    settings.write_text("[GPU]\nRenderer=Vulkan\n", encoding="utf-8")
+    child = tmp_path / "stock-consumer"
+    shutil.copyfile(EXECUTABLE_FIXTURES / "stock_consumer.py", child)
+    child.chmod(0o755)
+    filler = b""
+    if transport == "pipe":
+        read_fd, write_fd = os.pipe()
+    else:
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)
+            if full:
+                filler = _fill_stderr_socket(sender)
+            read_fd, write_fd = receiver.detach(), sender.detach()
+    with (
+        os.fdopen(read_fd, "rb") as reader,
+        os.fdopen(write_fd, "wb", buffering=0) as inherited,
+    ):
+        before_flags = fcntl.fcntl(inherited, fcntl.F_GETFL)
+        assert not before_flags & os.O_NONBLOCK
+        if full and transport == "pipe":
+            filler = b"F" * fcntl.fcntl(inherited, fcntl.F_GETPIPE_SZ)
+            assert inherited.write(filler) == len(filler)
+        result = subprocess.run(  # noqa: S603 - maintained wrapper and exec consumer.
+            [
+                sys.executable,
+                str(EXECUTABLE_FIXTURES / "duckstation_launch.py"),
+                str(settings),
+                str(child),
+                str(tmp_path / "discovery"),
+                "success",
+            ],
+            env={**os.environ, "GOW_DEBUG": debug},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=inherited,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        assert result.returncode == 0
+        observed = json.loads(result.stdout)
+        assert observed["debug"] == debug
+        assert observed["stderr_flags"] == before_flags
+        assert fcntl.fcntl(inherited, fcntl.F_GETFL) == before_flags
+        inherited.close()
+        output = reader.read()
+    if full:
+        assert output == filler
+    else:
+        lines = output.splitlines(keepends=True)
+        assert len(lines) <= 32
+        assert len(output) <= 8192
+        assert all(len(line) <= 512 and line.endswith(b"\n") for line in lines)
+        operations = [json.loads(line)["operation"] for line in lines]
+        assert operations == (
+            ["settings", "correction", "exec"] if debug == "1" else []
+        )
+    assert b"private disc" not in output
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+@pytest.mark.parametrize("full", [False, True], ids=["available-pipe", "full-pipe"])
+@pytest.mark.parametrize("route", ["direct", "stock"])
+def test_root_owned_stderr_survives_actual_privilege_drop(
+    debug: str, route: str, *, full: bool
+) -> None:
+    """The app emits despite denied reopening and stock's close_fds boundary."""
+    sudo = shutil.which("sudo")
+    if sudo is None:
+        pytest.skip("authorized local root subprocess requires sudo")
+    result = subprocess.run(  # noqa: S603 - authorized maintained isolated root fixture.
+        [
+            sudo,
+            "-n",
+            sys.executable,
+            str(EXECUTABLE_FIXTURES / "restricted_debug_pipe.py"),
+            "root",
+            debug,
+            "full" if full else "available",
+            route,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    assert observed["returncode"] == 0, observed
+    before, consumer = map(json.loads, observed["stdout"].splitlines())
+    assert before["uid"] == before["gid"] == 1000
+    assert before["groups"] == []
+    assert before["uids"] == before["gids"] == [1000, 1000, 1000]
+    assert before["capabilities"] == {"CapPrm": 0, "CapEff": 0, "CapAmb": 0}
+    assert before["reopen_errno"] == errno.EACCES
+    assert before["capability_present"] is (route == "direct")
+    assert observed["pipe_uid"] == 0
+    assert observed["pipe_mode"] == 0o600
+    assert observed["unchanged_identity"]
+    assert not observed["before_flags"] & os.O_NONBLOCK
+    assert (
+        observed["after_flags"]
+        == before["stderr_flags"]
+        == consumer["stderr_flags"]
+        == observed["before_flags"]
+    )
+    assert consumer["uid"] == consumer["gid"] == 1000
+    assert consumer["groups"] == []
+    assert consumer["descriptors"] == before["descriptors"]
+    assert consumer["debug"] == debug
+    assert consumer["argv"] == ["-batch", "-nogui", "--", "private disc.chd"]
+    output = observed["stderr"]
+    if full:
+        assert observed["full_bytes"] > 0
+        assert output == "F" * observed["full_bytes"]
+    else:
+        lines = output.splitlines(keepends=True)
+        assert bool(lines) is (debug == "1")
+        assert len(lines) <= 32
+        assert len(output.encode()) <= 8192
+        assert all(len(line.encode()) <= 512 and line.endswith("\n") for line in lines)
+        if lines:
+            events = list(map(json.loads, lines))
+            assert events[0]["operation"] == "settings"
+            assert events[-1]["operation"] == "exec"
+            assert all(event["component"] == "duckstation" for event in events)
+    assert "private disc" not in output
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_native_wayland_opengl_never_discovers_an_x11_visual(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, debug: str
 ) -> None:
     """Preserve the stock native Qt route and its generated OpenGL arguments."""
     monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
+    monkeypatch.setenv("GOW_DEBUG", debug)
     settings = tmp_path / "settings.ini"
     settings.write_text("[GPU]\nRenderer=OpenGL\n", encoding="utf-8")
     child = tmp_path / "stock-consumer"
@@ -250,6 +426,10 @@ def test_native_wayland_opengl_never_discovers_an_x11_visual(
         "private disc.chd",
     ]
     assert not witness.exists()
+    assert bool(result.stderr) is (debug == "1")
+    if debug == "1":
+        events = [json.loads(line) for line in result.stderr.splitlines()]
+        assert events[1]["facts"] == {"reason": "native-wayland"}
 
 
 @pytest.mark.parametrize(
@@ -260,11 +440,16 @@ def test_native_wayland_opengl_never_discovers_an_x11_visual(
         "[GPU]\nRenderer=OpenGL\nRenderer=Vulkan\n",
     ],
 )
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_wrapper_failure_never_executes_uncorrected_or_falls_back(
     tmp_path: Path,
     contents: str,
+    debug: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Invalid settings or failed discovery never reach the stock executable."""
+    monkeypatch.setenv("GOW_DEBUG", debug)
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
     settings = tmp_path / "settings.ini"
     settings.write_text(contents, encoding="utf-8")
     child = tmp_path / "stock-consumer"
@@ -280,6 +465,88 @@ def test_wrapper_failure_never_executes_uncorrected_or_falls_back(
     )
     assert result.returncode != 0
     assert not marker.exists()
+    assert (
+        "No fallback was attempted" in result.stderr
+        or "No uncorrected" in result.stderr
+    )
+    assert "private disc" not in result.stderr
+    assert str(settings) not in result.stderr
+    events = [
+        json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")
+    ]
+    assert bool(events) is (debug == "1")
+    if events:
+        assert events[-1]["outcome"] == "refused"
+        assert events[-1]["facts"]["reason"] in {"settings", "visual-discovery"}
+
+
+@pytest.mark.parametrize("debug", [None, "PRIVATE-POLICY"])
+def test_wrapper_default_and_malformed_policy_at_real_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, debug: str | None
+) -> None:
+    """Missing policy reaches stock with off; malformed policy never launches."""
+    if debug is None:
+        monkeypatch.delenv("GOW_DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("GOW_DEBUG", debug)
+    settings = tmp_path / "settings.ini"
+    settings.write_text("[GPU]\nRenderer=Vulkan\n", encoding="utf-8")
+    child = tmp_path / "stock-consumer"
+    shutil.copyfile(EXECUTABLE_FIXTURES / "stock_consumer.py", child)
+    child.chmod(0o755)
+    witness = tmp_path / "discovery"
+    result = invoke(
+        EXECUTABLE_FIXTURES / "duckstation_launch.py",
+        str(settings),
+        str(child),
+        str(witness),
+        "failure",
+    )
+    if debug is None:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["debug"] == "0"
+        assert result.stderr == ""
+    else:
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert "GOW_DEBUG must be exactly 0 or 1" in result.stderr
+        assert "PRIVATE" not in result.stderr
+    assert not witness.exists()
+
+
+def test_wrapper_events_never_echo_unknown_stock_settings_or_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unrecognized selections retain stock behavior but become safe categories."""
+    monkeypatch.setenv("GOW_DEBUG", "1")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "PRIVATE-PLATFORM")
+    monkeypatch.setenv("PRIVATE-ENVIRONMENT", "PRIVATE-VALUE")
+    settings = tmp_path / "settings.ini"
+    settings.write_text("[GPU]\nRenderer=PRIVATE-RENDERER\n", encoding="utf-8")
+    child = tmp_path / "stock-consumer"
+    shutil.copyfile(EXECUTABLE_FIXTURES / "stock_consumer.py", child)
+    child.chmod(0o755)
+    witness = tmp_path / "discovery"
+    result = invoke(
+        EXECUTABLE_FIXTURES / "duckstation_launch.py",
+        str(settings),
+        str(child),
+        str(witness),
+        "failure",
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["argv"] == [
+        "-batch",
+        "-nogui",
+        "--",
+        "private disc.chd",
+    ]
+    events = [json.loads(line) for line in result.stderr.splitlines()]
+    assert events[0]["facts"] == {"renderer": "other", "platform": "other"}
+    assert events[1]["facts"] == {"reason": "not-opengl"}
+    assert not witness.exists()
+    assert "PRIVATE" not in result.stderr
+    assert "private disc" not in result.stderr
 
 
 class DriverDisplay:
@@ -538,3 +805,44 @@ def test_failed_publication_open_removes_only_owned_staging(
                 override_name="es_systems_gow_duckstation.cfg",
             )
     assert {path.name: path.read_bytes() for path in directory.iterdir()} == before
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+@pytest.mark.parametrize("integration", [False, True])
+def test_post_configgen_wrapper_refuses_uncontained_writer_before_real_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    debug: str,
+    *,
+    integration: bool,
+) -> None:
+    """Only integration refuses an ordinary-disk writer before stock can start."""
+    monkeypatch.setenv("GOW_DEBUG", debug)
+    if integration:
+        monkeypatch.setenv("GOW_NATIVE_RESULTS", "/home/retro/.native-evidence")
+    else:
+        monkeypatch.delenv("GOW_NATIVE_RESULTS", raising=False)
+    settings = tmp_path / "settings.ini"
+    settings.write_text("[GPU]\nRenderer=Vulkan\n", encoding="utf-8")
+    (tmp_path / "source-root").mkdir(mode=0o700)
+    child = tmp_path / "stock-consumer"
+    shutil.copyfile(EXECUTABLE_FIXTURES / "stock_consumer.py", child)
+    child.chmod(0o755)
+    result = invoke(
+        EXECUTABLE_FIXTURES / "duckstation_launch.py",
+        str(settings),
+        str(child),
+        str(tmp_path / "discovery"),
+        "source-quota",
+    )
+    if integration:
+        assert result.returncode != 0
+        assert result.stdout == ""
+        assert "Source-log containment mount is absent" in result.stderr
+        assert list((tmp_path / "source-root").iterdir()) == []
+    else:
+        assert result.returncode == 0, result.stderr
+        observed = json.loads(result.stdout)
+        assert observed["parent"] == os.getpid()
+        assert observed["argv"] == ["-batch", "-nogui", "--", "private disc.chd"]
+        assert observed["debug"] == debug

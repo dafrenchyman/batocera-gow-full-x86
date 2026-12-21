@@ -12,10 +12,10 @@ from contextlib import ExitStack, closing, suppress
 from functools import partial
 from pathlib import Path
 from types import FrameType
-from typing import override
+from typing import NoReturn, override
 from unittest.mock import patch
 
-from batocera_gow.runtime import resources
+from batocera_gow.runtime import integration, resources
 from batocera_gow.runtime import stock_shortcut_service as shortcut
 from batocera_gow.runtime.diagnostics import native_transport_probe as native
 from batocera_gow.runtime.diagnostics import transport_probe as transport
@@ -23,7 +23,7 @@ from batocera_gow.runtime.input_transport import OwnedProcess
 from batocera_gow.runtime.native_frontend import confined_process
 from batocera_gow.runtime.resolution_adapter import ProducerMode
 from batocera_gow.runtime.selection import profile_selection
-from batocera_gow.runtime.stock_hotkeys import _clear_capabilities, confine_service
+from batocera_gow.runtime.stock_hotkeys import clear_capability_sets, confine_service
 
 
 def exchange(path: Path, value: dict[str, object]) -> dict[str, object]:
@@ -304,24 +304,67 @@ def send_helper(channel_fd: int, writers: list[int]) -> None:
             write(0)
 
 
-def startup(path: Path) -> None:
-    """Announce real confined readiness before the host supplies any grant."""
-    if os.environ.get("LEGACY_STARTUP_CREDENTIALS") == "inherited":
+def dispatch(root: Path) -> int:
+    """Enter the actual dispatcher as the app, then exec the staged receiver."""
+    executable = Path("/proc/self/exe").readlink()
+    if os.environ["LEGACY_STARTUP_CREDENTIALS"] == "inherited":
         os.setgroups([0, 1000])
         os.setgid(1000)
         os.setuid(1000)
-        _clear_capabilities()
+        clear_capability_sets()
     else:
         confine_service(uid=1000, gid=1000, groups=[1000])
-    sys.stdout.write('{"ready":true}\n')
+    real_exec = os.execv
+
+    def image_exec(path: str, argv: list[str]) -> NoReturn:
+        if path != "/usr/bin/python3":
+            raise ValueError(path)
+        real_exec(executable, argv)
+
+    def image_publish(path: Path, value: dict[str, object]) -> None:
+        resources.publish_json(root / "evidence" / path.name, value)
+
+    with (
+        patch.object(integration, "RUNTIME_ROOT", root),
+        patch.object(integration, "publish_json", image_publish),
+        patch.object(os, "execv", image_exec),
+    ):
+        return integration.main()
+
+
+def startup(path: Path) -> None:
+    """Announce real confined readiness before the host supplies any grant."""
+    sys.stdout.write(
+        json.dumps(
+            {
+                "ready": True,
+                "case": os.environ["GOW_INTEGRATION_CASE"],
+                "receiver": os.environ.get("GOW_INPUT_TRIAL_CASE"),
+            }
+        )
+        + "\n"
+    )
     sys.stdout.flush()
     interactive(path)
 
 
 def main() -> None:
     """Use the same literal installed command line checked by root admission."""
-    if sys.argv[1] == "startup":
-        startup(Path(sys.argv[2]))
+    installed = Path(__file__)
+    endpoint = installed.with_name("shortcut-control")
+    if installed.name == "integration.py":
+        raise SystemExit(dispatch(installed.parent))
+    mode = os.environ.get("LEGACY_FIXTURE_BATCH")
+    if mode is not None:
+        batch(endpoint, mode)
+        return
+    if len(sys.argv) == 1:
+        if "LEGACY_STARTUP_CREDENTIALS" in os.environ:
+            startup(endpoint)
+        elif os.environ.get("LEGACY_FIXTURE_OWNER") == "1":
+            legacy_interactive(endpoint)
+        else:
+            interactive(endpoint)
         return
     if sys.argv[1] == "holder":
         hold_creator(int(sys.argv[2]), int(sys.argv[3]))
@@ -333,9 +376,7 @@ def main() -> None:
     if sys.argv[1] != "peer":
         raise ValueError(sys.argv[1])
     path = Path(sys.argv[2])
-    if os.environ.get("LEGACY_FIXTURE_OWNER") == "1":
-        legacy_interactive(path)
-    elif len(sys.argv) == 4:
+    if len(sys.argv) == 4:
         batch(path, sys.argv[3])
     else:
         interactive(path)

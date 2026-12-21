@@ -22,6 +22,7 @@ from batocera_gow.runtime import native_keyboard as keyboard
 from batocera_gow.runtime import native_transport_diagnostic as diagnostic
 from batocera_gow.runtime import stock_shortcut_service as shortcut
 from batocera_gow.runtime.input_transport import OwnedProcess, node_identity
+from batocera_gow.runtime.integration_cases import native_session_command
 from batocera_gow.runtime.native_gamepad import PadEdges, SessionGamepad
 from batocera_gow.runtime.native_stock_lifecycle import StockGameLifecycle
 from batocera_gow.runtime.selection import LEGACY_SELECTION
@@ -99,10 +100,21 @@ def install_peer(
     return installed, dict(os.environ, PYTHONPATH=str(library))
 
 
-def _admission_binding(
+def legacy_dispatch_command(
+    root: Path, case_id: str = "transport/lifecycle"
+) -> list[str]:
+    """Keep the maintained host CMD and substitute only the staged asset path."""
+    return [
+        str(root / "entrypoint.sh"),
+        *native_session_command(case_id, root=root),
+    ]
+
+
+def stage_admission_binding(
     root: Path,
     mode: str,
 ) -> tuple[Path, Path, dict[str, str], dict[str, int]]:
+    """Seed the local request and return home, control and identity inputs."""
     home = root / "home"
     home.mkdir()
     control = home / ".native-control"
@@ -209,7 +221,7 @@ def _close_receiver(
 
 def run(root: Path, mode: str) -> dict[str, object]:
     """Drive the production service, replacing only installed/kernel/init seams."""
-    home, control, env, init = _admission_binding(root, mode)
+    home, control, env, init = stage_admission_binding(root, mode)
     installed, peer_env = install_peer(
         root,
         name="arbitrary_probe.py" if mode == "wrong-command" else "transport_probe.py",
@@ -241,7 +253,7 @@ def run(root: Path, mode: str) -> dict[str, object]:
         compositor = resources.enter_context(
             closing(OwnedProcess(ancestor.pid if ancestor is not None else os.getpid()))
         )
-        patches.setattr(keyboard, "_native_init_identity", lambda: init)
+        patches.setattr(keyboard, "native_init_identity", lambda: init)
         patches.setattr(diagnostic, "HOME", home)
         patches.setattr(shortcut, "RUNTIME_ROOT", root)
         patches.setattr(shortcut, "SessionGamepad", KernelPad)
@@ -327,63 +339,49 @@ def prepare_legacy_peer(root: Path, mode: str) -> tuple[Path, dict[str, str]]:
     return installed, peer_env
 
 
-def run_legacy(root: Path, mode: str) -> dict[str, object]:
-    """Refuse real legacy Unix actors before any source or destruction authority."""
-    home, _control, env, init = _admission_binding(root, "valid")
-    installed, peer_env = prepare_legacy_peer(root, mode)
-    real_samefile = Path.samefile
-
-    def samefile(path: Path, other: str | os.PathLike[str]) -> bool:
-        if (
-            str(path).startswith("/proc/")
-            and path.name == "exe"
-            and str(other) == "/usr/bin/python3"
-        ):
-            return real_samefile(path, sys.executable)
-        return real_samefile(path, other)
-
-    owner = supervision.Broker(
-        command=[
-            str(root / "entrypoint.sh"),
-            "/usr/bin/python3",
-            str(root / "transport_probe.py"),
-        ],
-        identity=(1000, 1000),
-        process_factory=broker_module.start_process,
-        monotonic=time.monotonic,
-        sleep=time.sleep,
+def legacy_control_command(installed: Path, mode: str) -> tuple[list[str], bool]:
+    """Select an exact host command or a known negative startup control."""
+    root = installed.parent
+    wrong_cases = {
+        "legacy-frontend-dispatch": "frontend/full",
+        "legacy-unknown-receiver": "receivers/unknown",
+    }
+    command = legacy_dispatch_command(
+        root, wrong_cases.get(mode, "transport/lifecycle")
     )
-    before = len(list(Path("/proc/self/fd").iterdir()))
-    with ExitStack() as resources, pytest.MonkeyPatch.context() as patches:
-        patches.setattr(keyboard, "_native_init_identity", lambda: init)
-        patches.setattr(diagnostic, "HOME", home)
-        patches.setattr(supervision, "RUNTIME_ROOT", root)
-        patches.setattr(shortcut, "ROOT", root)
-        patches.setattr(Path, "samefile", samefile)
-        for name, value in env.items():
-            patches.setenv(name, value)
-        owner.worker_identity = resources.enter_context(
-            closing(OwnedProcess(os.getpid()))
-        )
-        resources.callback(owner.close_diagnostic_control)
-        owner.open_diagnostic_control()
-        listener = owner.diagnostic_listener
-        path = owner.diagnostic_path
-        if listener is None or path is None:
-            message = "Owned legacy diagnostic endpoint was not created"
-            raise RuntimeError(message)
-        listener_fd = listener.fileno()
-        child = subprocess.Popen(  # noqa: S603 - exact installed fixture peer, fixed numeric confinement in the child.
-            ["/usr/bin/python3", str(installed), "peer", str(path), mode],
-            executable=str(Path(sys.executable).resolve()),
-            env=peer_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        owner.tree = broker_module.ProcessTree(child)
-        resources.callback(owner.tree.close)
+    if mode == "legacy-old-manifest":
+        command[-1] = "0"
+        return command, False
+    if mode == "legacy-raw-command":
+        return [str(root / "entrypoint.sh"), "/usr/bin/python3", str(installed)], False
+    return command, mode not in wrong_cases
+
+
+def run_legacy_packet(
+    *, owner: supervision.Broker, installed: Path, peer_env: dict[str, str], mode: str
+) -> dict[str, object]:
+    """Use a real child, admission tree and Unix exchange on the opened endpoint."""
+    listener, path = owner.diagnostic_listener, owner.diagnostic_path
+    if listener is None or path is None:
+        message = "Owned legacy diagnostic endpoint was not created"
+        raise RuntimeError(message)
+    listener_fd = listener.fileno()
+    argv = ["/usr/bin/python3", str(installed)]
+    if mode == "legacy-extra-argv":
+        argv.append("unexpected")
+    with subprocess.Popen(  # noqa: S603 - exact installed fixture peer, fixed numeric confinement in the child.
+        argv,
+        executable=str(Path(sys.executable).resolve()),
+        env=dict(peer_env, LEGACY_FIXTURE_BATCH=mode),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
         try:
-            replies = legacy_peer_replies(owner, listener, child, mode)
+            owner.tree = broker_module.ProcessTree(child)
+            with closing(owner.tree):
+                replies = legacy_peer_replies(
+                    owner=owner, listener=listener, child=child, mode=mode
+                )
             result = {
                 "responses": replies,
                 "transport_absent": owner.transport is None,
@@ -402,10 +400,54 @@ def run_legacy(root: Path, mode: str) -> dict[str, object]:
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)
-            if child.stdout is not None:
-                child.stdout.close()
-            if child.stderr is not None:
-                child.stderr.close()
+    return result
+
+
+def run_legacy(root: Path, mode: str) -> dict[str, object]:
+    """Refuse real legacy Unix actors before any source or destruction authority."""
+    home, _control, env, init = stage_admission_binding(root, "valid")
+    installed, peer_env = prepare_legacy_peer(root, mode)
+    real_samefile = Path.samefile
+
+    def samefile(path: Path, other: str | os.PathLike[str]) -> bool:
+        if (
+            str(path).startswith("/proc/")
+            and path.name == "exe"
+            and str(other) == "/usr/bin/python3"
+        ):
+            return real_samefile(path, sys.executable)
+        return real_samefile(path, other)
+
+    command, admitted = legacy_control_command(installed, mode)
+    owner = supervision.Broker(
+        command=command,
+        identity=(1000, 1000),
+        process_factory=broker_module.start_process,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    before = len(list(Path("/proc/self/fd").iterdir()))
+    with ExitStack() as resources, pytest.MonkeyPatch.context() as patches:
+        patches.setattr(keyboard, "native_init_identity", lambda: init)
+        patches.setattr(diagnostic, "HOME", home)
+        patches.setattr(supervision, "RUNTIME_ROOT", root)
+        patches.setattr(shortcut, "ROOT", root)
+        patches.setattr(Path, "samefile", samefile)
+        for name, value in env.items():
+            patches.setenv(name, value)
+        owner.worker_identity = resources.enter_context(
+            closing(OwnedProcess(os.getpid()))
+        )
+        resources.callback(owner.close_diagnostic_control)
+        owner.open_diagnostic_control()
+        if not admitted:
+            return {
+                "listener_absent": owner.diagnostic_listener is None,
+                "socket_absent": not (root / "shortcut-control").exists(),
+            }
+        result = run_legacy_packet(
+            owner=owner, installed=installed, peer_env=peer_env, mode=mode
+        )
     result["root_fds_closed"] = len(list(Path("/proc/self/fd").iterdir())) == before
     return result
 

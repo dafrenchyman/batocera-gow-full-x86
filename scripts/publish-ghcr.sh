@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish a verified image without qualifying or deploying it.
+# Publish a verified image. The Publisher admits optional pinned stock-base routes.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd -- "$root"

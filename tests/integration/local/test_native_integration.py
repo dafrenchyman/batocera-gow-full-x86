@@ -32,6 +32,7 @@ import pytest
 
 from batocera_gow.builder.inventory import Inventory
 from batocera_gow.host import native_matrix, native_remote
+from batocera_gow.host.integration_report import public_summary, validate_saved_run
 from batocera_gow.host.native_artifacts import Artifacts
 from batocera_gow.host.native_integration import (
     ENTRYPOINT,
@@ -46,7 +47,6 @@ from batocera_gow.host.native_integration import (
     read_reproduction_record,
     sanitize,
 )
-from batocera_gow.host.native_matrix import RECEIVER_CASES
 from batocera_gow.host.native_remote import (
     NativeError,
     Operations,
@@ -56,6 +56,7 @@ from batocera_gow.host.native_remote import (
     sequence,
     text,
 )
+from batocera_gow.host.native_request import Exchange, RequestError, exchange
 from batocera_gow.host.ssh_config import SettingsError, SSHConfig
 from batocera_gow.runtime import (
     input_transport,
@@ -65,6 +66,12 @@ from batocera_gow.runtime import (
     resources,
 )
 from batocera_gow.runtime import native_diagnostics as diagnostics
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe, execute_probe
+from batocera_gow.runtime.integration_cases import (
+    RECEIVER_CASES,
+    get_case,
+    manifest_record,
+)
 from batocera_gow.runtime.media_catalog import (
     emulator_case,
     emulator_cases,
@@ -76,6 +83,17 @@ from batocera_gow.runtime.native_transport_diagnostic import TRANSPORT_CASES
 from batocera_gow.runtime.resolution_adapter import ProducerMode
 from batocera_gow.runtime.selection import LEGACY_SELECTION, ImageSelection
 from batocera_gow.runtime.stock_contract import StockContract
+
+from .audio_fixtures import (
+    FIXTURE_PULSE_SERVER,
+    LOBBY_ID,
+    observe,
+    pulse_idle_fallback,
+    pulse_replacing_fallback,
+    pulse_response,
+    pulse_with_lobby,
+)
+from .resolution_fixtures import collect_fixture_resolution
 
 MISSING_OBSERVATION = object()
 LEGACY_CASES = emulator_cases(LEGACY_SELECTION)
@@ -119,7 +137,9 @@ def alter_observations(
             parent[path[-1]] = value
 
 
-def fixture_png(*, invalid_compression: bool = False) -> bytes:
+def fixture_png(
+    *, invalid_compression: bool = False, width: int = 1, height: int = 1
+) -> bytes:
     """Encode real tiny PNG pixels for transfer validation, not native proof."""
 
     def chunk(kind: bytes, value: bytes) -> bytes:
@@ -132,12 +152,12 @@ def fixture_png(*, invalid_compression: bool = False) -> bytes:
 
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
         + chunk(
             b"IDAT",
             b"invalid zlib stream"
             if invalid_compression
-            else zlib.compress(b"\x00\x12\x34\x56"),
+            else zlib.compress((b"\x00" + b"\x12\x34\x56" * width) * height),
         )
         + chunk(b"IEND", b"")
     )
@@ -165,9 +185,13 @@ class World:
     def __init__(self, clock: FakeClock) -> None:
         """Create isolated resource observations driven by the supplied clock."""
         self.clock: FakeClock = clock
+        self.image_selection = LEGACY_SELECTION
         self.effects: list[str] = []
         self.requests: list[dict[str, object]] = []
+        self.debug: str = "0"
         self.active: dict[str, object] | None = None
+        self.created_command: list[str] = []
+        self.created_environment: list[str] = []
         self.lobby: bool = False
         self.container: bool = False
         self.running: bool = False
@@ -203,6 +227,7 @@ class World:
         self.leased: bool = False
         self.cleaned: list[str] = []
         self.transport_binding: dict[str, object] = {}
+        self.resolution_evidence: tuple[dict[str, object], str] | None = None
 
     def snapshot(self) -> dict[str, object]:
         """Observe a world, including resources whose create response was lost."""
@@ -216,7 +241,7 @@ class World:
             if self.lobby:
                 lobbies.append(
                     {
-                        "id": "lobby-1",
+                        "id": LOBBY_ID,
                         "name": case["case_id"],
                         "profile": "user",
                         "runner": case["runner"],
@@ -249,8 +274,11 @@ class World:
                 "wolf_running": not self.health_failure
                 and not (self.late_contention and self.leased),
                 "pulse_socket": True,
-                "pulse_sinks": 1,
-                "pulse_sources": 1,
+                "pulse_audio": observe(
+                    pulse_with_lobby()
+                    if self.lobby and self.running
+                    else pulse_response(FIXTURE_PULSE_SERVER)
+                ),
             },
             "session_count": 1
             if self.busy or (self.late_contention and self.leased)
@@ -268,9 +296,14 @@ class World:
             "PGID=1000",
             "LANG=en_US.UTF-8",
             "LC_ALL=en_US.UTF-8",
+            "GOW_DEBUG=" + self.debug,
             "GOW_NATIVE_RESULTS=/home/retro/.native-evidence",
             "GOW_NATIVE_LEASE=/home/retro/.native-control/lease",
             "GOW_NATIVE_FRONTEND_TIMEOUT=4",
+            "GOW_INTEGRATION_MODE=packaged",
+            "PULSE_SERVER=" + FIXTURE_PULSE_SERVER,
+            "PULSE_SINK=virtual_sink_" + LOBBY_ID,
+            "PULSE_SOURCE=virtual_sink_" + LOBBY_ID + ".monitor",
         ]
         if receiver:
             environment.extend(
@@ -291,19 +324,23 @@ class World:
                     ),
                 ]
             )
+        if self.created_environment:
+            created_keys = {item.partition("=")[0] for item in self.created_environment}
+            environment = [
+                item
+                for item in environment
+                if not item.startswith("GOW_")
+                and item.partition("=")[0] not in created_keys
+            ] + self.created_environment
         return {
             "content_roots": {"roms": "/library", "bios": "/library/bios"},
             "container": {
+                "Id": "e" * 64,
                 "Image": "sha256:" + "a" * 64,
                 "State": {"Running": True},
                 "Config": {
                     "Entrypoint": ENTRYPOINT,
-                    "Cmd": [
-                        "/usr/bin/python3",
-                        "/opt/gow-full-x86/transport_probe.py",
-                    ]
-                    if receiver
-                    else ["/opt/gow-full-x86/frontend.sh"],
+                    "Cmd": self.created_command,
                     "Env": environment,
                 },
                 "HostConfig": {
@@ -330,6 +367,11 @@ class World:
                         ("/library", "/home/retro/userdata/roms", False),
                         ("/library/bios", "/home/retro/userdata/bios", False),
                         (
+                            "/var/run/wolf/pulse-socket",
+                            "/run/fixture-sockets/pulse-socket",
+                            True,
+                        ),
+                        (
                             text(request["host_root"]) + "/fake-udev",
                             "/usr/bin/fake-udev",
                             True,
@@ -345,7 +387,10 @@ class World:
             msg = "Evidence transfer failed"
             raise NativeError(msg)
         files: dict[str, object] = {
-            "startup.json": base64.b64encode(b'{"uid":1000,"gid":1000}').decode()
+            "startup.json": base64.b64encode(b'{"uid":1000,"gid":1000}').decode(),
+            "integration-manifest.json": base64.b64encode(
+                json.dumps(manifest_record(self.image_selection)).encode()
+            ).decode(),
         }
         if not self.leased or self.withhold_report:
             return {"files": files}
@@ -392,6 +437,27 @@ class World:
                 },
                 "captures": captures,
             }
+        if not receiver:
+            # These host models reach frontend readiness, not a real display.
+            # Preserve the maintained collector and private required-file path.
+            if self.resolution_evidence is None:
+                self.resolution_evidence = collect_fixture_resolution(
+                    selection=self.image_selection,
+                    mode=ProducerMode(width=1280, height=720, refresh=60),
+                    context={
+                        "case_id": request["case_id"],
+                        "image": request["image"],
+                        "build_id": request["build_id"],
+                        "display_backend": request["display_backend"],
+                        "app_uid": 1000,
+                        "frontend_pid": 22,
+                        "source": self.final_source,
+                        "host_root": request["host_root"],
+                    },
+                )
+            resolution, encoded = self.resolution_evidence
+            report["resolution_contract"] = resolution
+            files["resolution-contract.json"] = encoded
         name = "transport-probe.json" if receiver else "frontend-probe.json"
         observed: dict[str, object] = {}
         if receiver and request.get("display_backend") == "xwayland-openbox":
@@ -425,7 +491,11 @@ class World:
         if not self.capture_loss:
             for capture in captures:
                 files[text(capture["path"])] = base64.b64encode(
-                    fixture_png(invalid_compression=self.invalid_compression)
+                    fixture_png(
+                        invalid_compression=self.invalid_compression,
+                        width=1280,
+                        height=720,
+                    )
                 ).decode()
         return {"files": files, **observed}
 
@@ -550,14 +620,19 @@ class World:
         self.active = value
         if action == "allocate":
             self.leased = False
+            self.resolution_evidence = None
             return {"pin": {"home": [1, 2, 3, 1000], "control": [1, 3, 16384, 0, 0]}}
+        runner = record(record(value["payload"])["runner"])
+        options = record(json.loads(text(runner["base_create_json"])))
+        self.created_command = [text(argument) for argument in sequence(options["Cmd"])]
+        self.created_environment = [text(item) for item in sequence(runner["env"])]
         self.lobby = True
         self.container = not self.late_start
         self.running = self.container
         if self.lost_create:
             msg = "Lost create response"
             raise NativeError(msg)
-        return {"lobby_id": "lobby-1"}
+        return {"lobby_id": LOBBY_ID}
 
     def _finish(self, value: dict[str, object]) -> dict[str, object]:
         """Model permission and cleanup effects without weakening absence checks."""
@@ -617,7 +692,7 @@ def test_retained_review_configuration_never_authorizes_native_effects(
     """A roots-free review config cannot become a native execution grant."""
     world = World(FakeClock())
     settings = dataclasses.replace(config(), roots=None, retained_review=True)
-    with pytest.raises(NativeError, match="cannot authorize native execution"):
+    with pytest.raises(NativeError, match="cannot authorize session execution"):
         execute(tmp_path, world, native_config=settings)
     assert world.requests == []
 
@@ -625,15 +700,67 @@ def test_retained_review_configuration_never_authorizes_native_effects(
 def test_legacy_shipped_mrboom_admission_needs_no_external_media_roots() -> None:
     """Shipped MrBoom is executable without inventing a private media mount."""
     settings = dataclasses.replace(
-        matrix_config(), tier="mrboom-smoke", roots=None, mrboom_display="x11"
+        matrix_config(), selectors=("mrboom/x11",), roots=None, mrboom_display="x11"
     )
     assert settings.roots is None
-    assert settings.tier == "mrboom-smoke"
+    assert settings.selectors == ("mrboom/x11",)
     with pytest.raises(NativeError, match="External media roots"):
-        dataclasses.replace(settings, tier="xbox360-smoke")
+        dataclasses.replace(settings, selectors=("xenia/canary",))
 
 
-def config(tier: str = "frontend-receivers") -> NativeConfig:
+class FixtureTransport:
+    """Carry modeled native observations through a real finite child and pipes.
+
+    Only transport settlement is actual process evidence. The World still supplies
+    synthetic native observations, never native hardware acceptance.
+    """
+
+    target_kind = "ssh"
+    target = "test-target"
+    target_identity = None
+
+    def __init__(self, world: World) -> None:
+        """Borrow the independent producer without changing its modeled outcomes."""
+        self.world = world
+        self.last_exchange: Exchange | None = None
+
+    def observation_command(self) -> list[str]:
+        """Run the finite provider wire fixture, which never reports a GPU pass."""
+        helper = Path(__file__).with_name("emulator_probe_helpers")
+        return [sys.executable, "-S", str(helper / "provider_exchange.py"), "missed"]
+
+    def control_prefix(self) -> bytes:
+        """The local fixture executable needs no delivered source bundle."""
+        return b""
+
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        """Publish the complete produced response and observe exit plus both EOFs."""
+        self.last_exchange = None
+        try:
+            result = self.world.request(value, timeout)
+            self.last_exchange = exchange(
+                [
+                    sys.executable,
+                    str(FIXTURES / "native_request_child.py"),
+                    "echo-result",
+                ],
+                json.dumps(result).encode(),
+                timeout=timeout,
+            )
+        except RequestError as error:
+            self.last_exchange = error.exchange
+            raise
+        received = record(json.loads(self.last_exchange.stdout))
+        self.last_exchange = dataclasses.replace(
+            self.last_exchange,
+            facts={**self.last_exchange.facts, "payload_received": True},
+        )
+        return received
+
+
+def config(
+    selectors: tuple[str, ...] = ("frontend/full", "transport/lifecycle"),
+) -> NativeConfig:
     """Keep finite tiny fake-clock budgets independent of native timing claims."""
     return NativeConfig(
         "sha256:" + "a" * 64,
@@ -656,15 +783,18 @@ def config(tier: str = "frontend-receivers") -> NativeConfig:
                     "/usr/share/libretro/info/fceumm_libretro.info",
                     "/usr/lib/python3.12/site-packages/configgen/emulatorlauncher.py",
                 )
-                if tier == "nes-smoke"
+                if "nes/fceumm" in selectors
                 else ()
             ),
         ),
         "/dev/dri/renderD128",
         "video/x-raw",
-        tier=tier,
+        selectors=selectors,
         project_root=Path.cwd(),
         catalog=load_catalog(),
+        target_kind="ssh",
+        target="test-target",
+        target_identity=None,
         budgets=Budgets(
             call=2,
             create=3,
@@ -684,19 +814,79 @@ def execute(
     tmp_path: Path,
     world: World,
     *,
-    tier: str = "frontend-receivers",
+    selectors: tuple[str, ...] = ("frontend/full", "transport/lifecycle"),
     native_config: NativeConfig | None = None,
 ) -> tuple[Coordinator, dict[str, object]]:
     """Exercise the public coordinator and real artifact publication together."""
     run_id = "1" * 32
     artifacts = Artifacts(tmp_path / "output", run_id)
     coordinator = Coordinator(
-        native_config or config(tier), world, world.clock, artifacts, run_id
+        native_config or config(selectors),
+        FixtureTransport(world),
+        world.clock,
+        artifacts,
+        run_id,
     )
     try:
         return coordinator, coordinator.run()
     finally:
         artifacts.close()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["required-evidence", "process-settlement", "missing-origin", "typed-probe"],
+)
+def test_saved_native_case_rejects_changed_retained_evidence(
+    tmp_path: Path, damage: str
+) -> None:
+    """Reopen complete typed transport proof, then refuse damaged original evidence."""
+    world = World(FakeClock())
+    coordinator, report = execute(tmp_path, world, selectors=("transport/lifecycle",))
+    path = coordinator.artifacts.path / "report.json"
+    assert report["status"] == "passed"
+    assert validate_saved_run(path) == report
+    row = record(sequence(report["cases"])[0])
+    assert row["case_id"] == "transport/lifecycle"
+    assert row["behavior"] == row["diagnostics"] == "passed"
+    assert record(row["process_settlement"])["settled"] is True
+    directory = path.parent / str(row["artifact_directory"])
+    evidence = record(record(row["evidence"])["files"])
+    if damage == "required-evidence":
+        (directory / str(evidence["selected.log"])).unlink()
+    elif damage == "process-settlement":
+        saved = json.loads(path.read_bytes())
+        saved["cases"][0]["process_settlement"]["stderr_eof"] = False
+        path.write_bytes(json.dumps(saved).encode())
+    elif damage == "missing-origin":
+        saved = json.loads(path.read_bytes())
+        saved["cases"][0]["artifact_directory"] = "missing-original-case"
+        path.write_bytes(json.dumps(saved).encode())
+    else:
+        probe_path = directory / str(evidence["transport-probe.json"])
+        probe = json.loads(probe_path.read_bytes())
+        probe["stock_integrity"]["unchanged"] = False
+        probe_path.write_bytes(json.dumps(probe).encode())
+    with pytest.raises(NativeError, match="Retained required integration evidence"):
+        validate_saved_run(path)
+
+
+@pytest.mark.parametrize("debug", ["", "true", " 1", "1\n", "PRIVATE-POLICY"])
+def test_native_debug_rejects_invalid_policy_before_effects(debug: str) -> None:
+    """Direct native callers cannot defer malformed policy to application launch."""
+    world = World(FakeClock())
+    with pytest.raises(ValueError, match="GOW_DEBUG must be exactly 0 or 1"):
+        dataclasses.replace(config(), debug=debug)
+    assert world.requests == []
+    assert world.effects == []
+
+
+def test_native_debug_default_does_not_read_ambient_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing direct callers remain off even in an unrelated debug-on shell."""
+    monkeypatch.setenv("GOW_DEBUG", "1")
+    assert config().debug == "0"
 
 
 class DeliveredStartupWorld(World):
@@ -804,7 +994,7 @@ def test_missing_second_case_startup_retains_only_owned_bounded_attribution(
     rows = [record(row) for row in sequence(report["cases"])]
     assert report["status"] == "failed"
     assert report["full_frontend_receiver_gate"] is False
-    assert rows[0]["status"] == "passed"
+    assert rows[0]["status"] == "visual review pending"
     assert rows[1]["status"] in ("failed", "interrupted")
     observations = [record(row) for row in sequence(rows[1]["startup_observations"])]
     assert observations
@@ -844,13 +1034,14 @@ def test_missing_second_case_startup_retains_only_owned_bounded_attribution(
         index for index, effect in enumerate(world.effects) if effect == "create"
     ]
     assert world.effects.index("remove_state") < creates[1]
-    assert not (tmp_path / "test-runs" / ("1" * 32 + "-receivers")).exists()
+    assert not (tmp_path / "test-runs" / ("1" * 32 + "-002-receivers")).exists()
     output = tmp_path / "output" / ("1" * 32)
     saved = json.loads((output / "report.json").read_text(encoding="utf-8"))
     assert saved["cases"][1]["startup_observations"] == rows[1]["startup_observations"]
     assert all(
         b"synthetic-private-startup-marker" not in path.read_bytes()
-        for path in output.iterdir()
+        for path in output.rglob("*")
+        if path.is_file()
     )
 
 
@@ -880,7 +1071,7 @@ def test_missing_final_report_keeps_runtime_observations_after_valid_startup(
     native_config = dataclasses.replace(config(), host_root=str(tmp_path))
     _, report = execute(tmp_path, world, native_config=native_config)
     rows = [record(row) for row in sequence(report["cases"])]
-    assert rows[0]["status"] == "passed"
+    assert rows[0]["status"] == "visual review pending"
     assert rows[1]["status"] in ("failed", "interrupted")
     assert rows[1]["errors"]
     assert report["status"] == "failed"
@@ -917,19 +1108,26 @@ def test_missing_final_report_keeps_runtime_observations_after_valid_startup(
         assert cleanup["state_removed"] is True
     assert not world.container
     assert not world.lobby
-    assert not (tmp_path / "test-runs" / ("1" * 32 + "-receivers")).exists()
+    assert not (tmp_path / "test-runs" / ("1" * 32 + "-002-receivers")).exists()
     output = tmp_path / "output" / ("1" * 32)
-    assert json.loads((output / "receivers-startup.json").read_bytes()) == {
+    assert json.loads(
+        (
+            output / str(rows[1]["artifact_directory"]) / "receivers-startup.json"
+        ).read_bytes()
+    ) == {
         "uid": 1000,
         "gid": 1000,
     }
-    assert not (output / "receivers-transport-probe.json").exists()
+    assert not (
+        output / str(rows[1]["artifact_directory"]) / "receivers-transport-probe.json"
+    ).exists()
     saved = json.loads((output / "report.json").read_text(encoding="utf-8"))
     assert saved["cases"][1]["report"] is None
     assert saved["cases"][1]["startup_observations"] == observations
     assert all(
         b"synthetic-private-startup-marker" not in path.read_bytes()
-        for path in output.iterdir()
+        for path in output.rglob("*")
+        if path.is_file()
     )
 
 
@@ -978,14 +1176,18 @@ def test_unrecognized_startup_fields_cannot_leak_or_open_second_case_input(
     world = UnrecognizedStartupWorld(FakeClock())
     _, report = execute(tmp_path, world)
     rows = [record(row) for row in sequence(report["cases"])]
-    assert rows[0]["status"] == "passed"
+    assert rows[0]["status"] == "visual review pending"
     assert rows[1]["status"] == "failed"
     assert rows[1]["startup_observations"] == []
     assert report["status"] == "failed"
     assert world.effects.count("input") == 1
     assert all(record(row["cleanup"])["state_removed"] is True for row in rows)
     output = tmp_path / "output" / ("1" * 32)
-    assert all(secret.encode() not in path.read_bytes() for path in output.iterdir())
+    assert all(
+        secret.encode() not in path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    )
 
 
 class DeliveredCleanupWorld(World):
@@ -1003,6 +1205,9 @@ class DeliveredCleanupWorld(World):
         super().__init__(FakeClock())
         self.root: Path = root
         self.model: Path = root / "docker-state.json"
+        self.runtime_local = str(
+            Path(FIXTURE_PULSE_SERVER.removeprefix("unix:")).parent
+        )
         self.race: str = race
         self.fault: str = fault
         self.teardown: bool = False
@@ -1012,7 +1217,7 @@ class DeliveredCleanupWorld(World):
             {
                 "ssh": "ssh_payload.py",
                 "docker": "cleanup_docker.py",
-                "curl": "empty_curl.py",
+                "curl": "cleanup_curl.py",
             },
         )
         monkeypatch.setenv("CLEANUP_DOCKER_STATE", str(self.model))
@@ -1041,6 +1246,89 @@ class DeliveredCleanupWorld(World):
         }
         return self.transport.request(request, timeout)
 
+    @override
+    def inspection(self, request: dict[str, object]) -> dict[str, object]:
+        """Read the same effective container that the delivered helper discovers."""
+        model = self.saved_model()
+        return {
+            "content_roots": model["content_roots"],
+            "container": record(model["containers"])[text(request["container_id"])],
+        }
+
+    def stage_docker(self, request: dict[str, object], lobby: object) -> None:
+        """Stage the running app, its selected Pulse socket and the protected pair."""
+        inspection = super().inspection(request)
+        container = record(inspection["container"])
+        (mount,) = (
+            mount
+            for mount in fixture_rows(container["Mounts"])
+            if mount["Destination"] == FIXTURE_PULSE_SERVER.removeprefix("unix:")
+        )
+        mount["Source"] = str(self.root / "pulse-socket")
+        container.update(
+            Name="/owned-native",
+            Image=request["image"],
+            Config={
+                **record(container["Config"]),
+                "Labels": {"io.gow.integration.owner": request["token"]},
+            },
+            State={"Running": self.running, "Paused": False},
+        )
+        identifier = text(container["Id"])
+        model = {
+            "race": self.race,
+            "fault": self.fault,
+            "unknown": False,
+            "absence_ready": False,
+            "scenario": False,
+            "effects": [],
+            "container_id": identifier,
+            "content_roots": inspection["content_roots"],
+            "lobby": {
+                "id": lobby,
+                "name": request["case_id"],
+                "started_by_profile_id": request["profile"],
+                "pin_required": True,
+                "connected_sessions": [],
+                "runner": request["runner"],
+            },
+            "pulse": pulse_response(FIXTURE_PULSE_SERVER),
+            "pulse_live": pulse_with_lobby(),
+            "wolf": {
+                "Id": "d" * 64,
+                "Name": "/wolf",
+                "Image": "sha256:" + "d" * 64,
+                "Config": {
+                    "Labels": {},
+                    "Env": ["XDG_RUNTIME_DIR=" + self.runtime_local],
+                },
+                "State": {
+                    "Running": True,
+                    "Paused": False,
+                    "StartedAt": "fixture-start",
+                },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": str(self.root),
+                        "Destination": self.runtime_local,
+                    }
+                ],
+            },
+            "containers": {
+                identifier: container,
+                "f" * 64: {
+                    "Id": "f" * 64,
+                    "Name": "/unrelated-stopped",
+                    "Image": "sha256:" + "f" * 64,
+                    "Config": {"Labels": {}},
+                    "Mounts": [],
+                    "State": {"Running": False, "Paused": False},
+                },
+            },
+        }
+        self.model.write_text(json.dumps(model), encoding="utf-8")
+
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Deliver real discovery and cleanup around modeled probe observations."""
         action = value["action"]
@@ -1059,67 +1347,19 @@ class DeliveredCleanupWorld(World):
                 self.active: dict[str, object] | None = None
             return result
         result = super().request(value, timeout)
-        if action == "create":
-            model = {
-                "race": self.race,
-                "fault": self.fault,
-                "unknown": False,
-                "absence_ready": False,
-                "scenario": False,
-                "effects": [],
-                "wolf": {
-                    "Id": "d" * 64,
-                    "Name": "/wolf",
-                    "Image": "sha256:" + "d" * 64,
-                    "Config": {"Labels": {}, "Env": ["XDG_RUNTIME_DIR=/tmp/sockets"]},
-                    "State": {
-                        "Running": True,
-                        "Paused": False,
-                        "StartedAt": "fixture-start",
-                    },
-                    "Mounts": [
-                        {
-                            "Type": "bind",
-                            "Source": str(self.root),
-                            "Destination": "/tmp/sockets",  # noqa: S108 - inspected Wolf socket contract, fixture bind only.
-                        }
-                    ],
-                },
-                "containers": {
-                    "e" * 64: {
-                        "Id": "e" * 64,
-                        "Name": "/owned-native",
-                        "Image": value["image"],
-                        "Config": {
-                            "Labels": {"io.gow.integration.owner": value["token"]}
-                        },
-                        "Mounts": [
-                            {
-                                "Destination": "/home/retro",
-                                "Source": str(
-                                    self.root / "test-runs" / text(value["case_id"])
-                                ),
-                            }
-                        ],
-                        "State": {"Running": True, "Paused": False},
-                    },
-                    "f" * 64: {
-                        "Id": "f" * 64,
-                        "Name": "/unrelated-stopped",
-                        "Image": "sha256:" + "f" * 64,
-                        "Config": {"Labels": {}},
-                        "Mounts": [],
-                        "State": {"Running": False, "Paused": False},
-                    },
-                },
-            }
-            self.model.write_text(json.dumps(model), encoding="utf-8")
+        if action == "preflight":
+            result.update(runtime_host=str(self.root), runtime_local=self.runtime_local)
+        elif action == "create":
+            self.stage_docker(value, result["lobby_id"])
         elif action == "lease" and self.race == "snapshot":
             model = self.saved_model()
             model["scenario"] = True
             self.model.write_text(json.dumps(model), encoding="utf-8")
         elif action == "stop_lobby":
             self.teardown = True
+            model = self.saved_model()
+            model["lobby"] = None
+            self.model.write_text(json.dumps(model), encoding="utf-8")
         return result
 
 
@@ -1132,17 +1372,17 @@ def test_bound_owned_disappearance_during_snapshot_preserves_normal_completion(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), host_root=str(tmp_path)
+            config(("frontend/full",)), host_root=str(tmp_path)
         ),
     )
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     assert coordinator.interrupted is None
     row = record(sequence(report["cases"])[0])
-    assert row["status"] == "passed"
+    assert row["status"] == "visual review pending"
     assert record(row["cleanup"])["known_container_id"] == "e" * 64
     assert record(row["cleanup"])["state_removed"] is True
     assert world.effects.count("input") == 1
-    assert not (tmp_path / "test-runs" / ("1" * 32 + "-frontend")).exists()
+    assert not (tmp_path / "test-runs" / ("1" * 32 + "-001-frontend")).exists()
     model = world.saved_model()
     assert model["absence_ready"] is True
     assert set(record(model["containers"])) == {"f" * 64}
@@ -1265,10 +1505,10 @@ def test_completed_owned_child_during_lease_collects_final_report_without_input(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), host_root=str(tmp_path)
+            config(("frontend/full",)), host_root=str(tmp_path)
         ),
     )
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     assert world.completed
     assert world.exit_code == 0
     assert world.child_pid is not None
@@ -1313,7 +1553,7 @@ def test_completed_lease_never_hides_missing_proof_or_docker_errors(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), host_root=str(tmp_path)
+            config(("frontend/full",)), host_root=str(tmp_path)
         ),
     )
     assert report["status"] == "failed"
@@ -1361,10 +1601,13 @@ def test_snapshot_disappearance_never_hides_unknown_or_incomplete_observations(
         world,
         native_config=dataclasses.replace(config(), host_root=str(tmp_path)),
     )
-    assert report["status"] == "failed"
+    cleanup_blocked = fault == "incomplete-state" or fault.startswith("query-")
+    expected_status = "failed" if cleanup_blocked else "interrupted"
+    assert report["cleanup_complete"] is not cleanup_blocked
+    assert report["status"] == expected_status
     assert coordinator.interrupted is not None
     rows = [record(row) for row in sequence(report["cases"])]
-    assert rows[0]["status"] == "interrupted"
+    assert rows[0]["status"] == expected_status
     assert rows[1]["status"] == "not-run"
     assert world.effects.count("input") == 1
     assert world.effects.count("create") == 1
@@ -1372,7 +1615,9 @@ def test_snapshot_disappearance_never_hides_unknown_or_incomplete_observations(
         assert "f" * 64 in record(world.saved_model()["containers"])
     output = tmp_path / "output" / ("1" * 32)
     assert all(
-        b"private daemon failure" not in path.read_bytes() for path in output.iterdir()
+        b"private daemon failure" not in path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
     )
 
 
@@ -1386,10 +1631,10 @@ def test_complete_discovery_preserves_unrelated_family_activity(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), host_root=str(tmp_path)
+            config(("frontend/full",)), host_root=str(tmp_path)
         ),
     )
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     assert coordinator.interrupted is None
     assert world.effects.count("input") == 1
     model = world.saved_model()
@@ -1406,13 +1651,14 @@ def test_snapshot_reconciliation_requires_independently_bound_owned_state(
     """Neither preflight nor an unbound/changed capability can classify absence."""
     world = DeliveredCleanupWorld(tmp_path, monkeypatch, race="snapshot")
     native_config = dataclasses.replace(
-        config("frontend-smoke"), host_root=str(tmp_path)
+        config(("frontend/full",)), host_root=str(tmp_path)
     )
     with closing(Artifacts(tmp_path / "output", "1" * 32)) as artifacts:
         coordinator = Coordinator(
             native_config, world, world.clock, artifacts, "1" * 32
         )
         coordinator.wolf_id = "d" * 64
+        coordinator.active_definition = get_case("frontend/full")
         case = coordinator.make_case("frontend")
         deadline = world.clock.now() + 2
         case.pin = record(coordinator.call("allocate", deadline, case)["pin"])
@@ -1482,10 +1728,10 @@ def test_automatic_owned_removal_is_confirmed_without_false_cleanup_failure(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), host_root=str(tmp_path)
+            config(("frontend/full",)), host_root=str(tmp_path)
         ),
     )
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     row = record(sequence(report["cases"])[0])
     cleanup = record(row["cleanup"])
     assert cleanup["status"] == "passed"
@@ -1498,7 +1744,7 @@ def test_automatic_owned_removal_is_confirmed_without_false_cleanup_failure(
         if record(value)["operation"] == operation
     )
     assert attempt["already_absent"] is True
-    assert not (tmp_path / "test-runs" / ("1" * 32 + "-frontend")).exists()
+    assert not (tmp_path / "test-runs" / ("1" * 32 + "-001-frontend")).exists()
     model = world.saved_model()
     assert set(record(model["containers"])) == {"f" * 64}
     assert all(
@@ -1543,7 +1789,7 @@ def test_failed_or_unknown_owned_absence_retains_state_and_stops_later_cases(
     assert rows[1]["status"] == "not-run"
     assert world.effects.count("create") == 1
     assert "remove_state" not in world.effects
-    assert (tmp_path / "test-runs" / ("1" * 32 + "-frontend")).is_dir()
+    assert (tmp_path / "test-runs" / ("1" * 32 + "-001-frontend")).is_dir()
     assert not any(
         record(attempt).get("already_absent") is True
         for attempt in sequence(cleanup["attempts"])
@@ -1560,6 +1806,39 @@ def test_failed_or_unknown_owned_absence_retains_state_and_stops_later_cases(
     assert saved["cases"][0]["cleanup"] == cleanup
 
 
+def native_init_fixture_command(fault: str) -> tuple[str | None, list[str]]:
+    """Select the saved v44 command or an independently modeled command control."""
+    identifier = {
+        "receiver": "receivers/stock_context_pointer_button",
+        "transport": "transport/lifecycle",
+        "emulator": "duckstation/opengl",
+        "unknown-case": "frontend/unknown",
+        "wrong-adapter": "system/packaged-runtime",
+    }.get(fault, "frontend/full")
+    if fault in ("raw-frontend", "raw-for-canonical", "null-case"):
+        return (
+            identifier if fault == "raw-for-canonical" else None,
+            ["/opt/gow-full-x86/frontend.sh"],
+        )
+    command = [
+        "/usr/bin/python3",
+        "/opt/gow-full-x86/integration.py",
+        "run",
+        "frontend/display" if fault == "wrong-case" else identifier,
+        "--manifest-version",
+        "2" if fault == "wrong-manifest" else "1",
+    ]
+    if fault == "extra-argument":
+        command.append("--extra")
+    return None if fault == "unbound-dispatcher" else identifier, command
+
+
+def write_native_init_fixture_command(path: Path, command: list[str]) -> None:
+    """Model the v44 init argv while keeping live kernel identity independent."""
+    arguments = ["python3", "/opt/gow-full-x86/runtime.py", "entrypoint", *command]
+    path.write_bytes(b"\0".join(os.fsencode(value) for value in arguments) + b"\0")
+
+
 def damage_native_init_before_inspection(
     fault: str,
     container: dict[str, object],
@@ -1573,10 +1852,16 @@ def damage_native_init_before_inspection(
         container["Config"] = effective
     elif fault == "pid-mode":
         container["HostConfig"] = {"Privileged": False, "PidMode": "host"}
+    elif fault == "privileged":
+        container["HostConfig"] = {"Privileged": True, "PidMode": "private"}
     elif fault == "build-id":
         labels["io.gow.full-x86.build-id"] = "f" * 32
     elif fault == "command":
         command_file.write_bytes(b"python3\0/foreign/runtime.py\0entrypoint\0")
+    elif fault == "wrong-proc-case":
+        command_file.write_bytes(
+            command_file.read_bytes().replace(b"frontend/full", b"frontend/display")
+        )
 
 
 def damage_native_init_during_inspection(
@@ -1615,8 +1900,23 @@ def owned_idle_child() -> Iterator[subprocess.Popen[bytes]]:
     "fault",
     [
         "none",
+        "raw-frontend",
+        "receiver",
+        "transport",
+        "emulator",
+        "raw-for-canonical",
+        "null-case",
+        "unbound-dispatcher",
+        "unknown-case",
+        "wrong-case",
+        "wrong-proc-case",
+        "wrong-manifest",
+        "extra-argument",
+        "wrong-adapter",
+        "wrong-transport-role",
         "entrypoint",
         "pid-mode",
+        "privileged",
         "build-id",
         "command",
         "exit",
@@ -1634,9 +1934,8 @@ def test_native_host_inspection_binds_real_init_lifetime_and_namespace(
     """Synthetic Docker/source observations bind a real child pidfd/ns/executable."""
     child = owned_idle_child
     command_file = tmp_path / "init-command"
-    command_file.write_bytes(
-        b"python3\0/opt/gow-full-x86/runtime.py\0entrypoint\0/opt/gow-full-x86/frontend.sh\0"
-    )
+    canonical_id, command = native_init_fixture_command(fault)
+    write_native_init_fixture_command(command_file, command)
     real_path = Path
 
     class InitPath(PosixPath):
@@ -1666,7 +1965,7 @@ def test_native_host_inspection_binds_real_init_lifetime_and_namespace(
         "Image": image_id,
         "Config": {
             "Entrypoint": ENTRYPOINT,
-            "Cmd": ["/opt/gow-full-x86/frontend.sh"],
+            "Cmd": command,
             "Labels": {"io.gow.integration.owner": "fixture-owner"},
         },
         "HostConfig": {"Privileged": False, "PidMode": "private"},
@@ -1700,8 +1999,11 @@ def test_native_host_inspection_binds_real_init_lifetime_and_namespace(
             assert argv[:4] == ["docker", "exec", "-i", container_id]
             assert data is not None
             binding = record(record(json.loads(data))["native_init"])
-            namespace = real_path(f"/proc/{child.pid}/ns/pid").stat()
-            executable = real_path(f"/proc/{child.pid}/exe").stat()
+            proc = real_path(f"/proc/{child.pid}")
+            namespace = (proc / "ns/pid").stat()
+            executable = (proc / "exe").stat()
+            stat_fields = (proc / "stat").read_text(encoding="ascii").rsplit(") ", 1)
+            assert binding["start_time_ticks"] == int(stat_fields[1].split()[19])
             assert binding["pid_namespace_device"] == namespace.st_dev
             assert binding["pid_namespace_inode"] == namespace.st_ino
             assert binding["executable_device"] == executable.st_dev
@@ -1729,12 +2031,20 @@ def test_native_host_inspection_binds_real_init_lifetime_and_namespace(
         "gid": 1000,
         "host_root": str(tmp_path),
         "case_id": "e" * 32,
+        "transport_diagnostic": fault
+        in (
+            "receiver",
+            "transport",
+            "wrong-transport-role",
+        ),
         "token": "fixture-owner",
     }
+    if canonical_id is not None or fault == "null-case":
+        request["canonical_id"] = canonical_id
     damage_native_init_before_inspection(fault, container, labels, command_file)
     monkeypatch.setattr(native_remote, "Path", InitPath)
     operation = InitOperations(request)
-    if fault == "none":
+    if fault in {"none", "raw-frontend", "receiver", "transport", "emulator"}:
         assert operation.docker_inspect_runtime() == {"authenticated": True}
     else:
         with pytest.raises(NativeError):
@@ -1747,6 +2057,7 @@ class RuntimeFiles:
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Create proc-style files with controlled device and pidfd observations."""
         self.root: Path = root
+        self.monkeypatch = monkeypatch
         self.status: dict[str, object] = {
             "pid": 1,
             "app_uid": 1000,
@@ -1815,7 +2126,6 @@ class RuntimeFiles:
 
         self._install_paths(monkeypatch)
         monkeypatch.setattr(os, "pidfd_open", pidfd_open)
-        monkeypatch.setattr(os, "getpid", lambda: 99)
 
     def _install_paths(self, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: C901 - filesystem discovery must preserve independent kernel and late-process observations.
         """Select the existing proc filesystem seam with typed live enumeration."""
@@ -2406,21 +2716,23 @@ class RuntimeFiles:
     def inspect(self, extra: dict[str, object] | None = None) -> dict[str, object]:
         """Run the actual packaged inspector against the filesystem observations."""
         try:
-            return record(
-                diagnostics.inspect_runtime(
-                    {
-                        "uid": 1000,
-                        "gid": 1000,
-                        "inventory": self.inventory,
-                        **(
-                            {"native_init": self.init_identity}
-                            if self.init_identity
-                            else {}
-                        ),
-                        **(extra or {}),
-                    }
+            with self.monkeypatch.context() as guest:
+                guest.setattr(os, "getpid", lambda: 99)
+                return record(
+                    diagnostics.inspect_runtime(
+                        {
+                            "uid": 1000,
+                            "gid": 1000,
+                            "inventory": self.inventory,
+                            **(
+                                {"native_init": self.init_identity}
+                                if self.init_identity
+                                else {}
+                            ),
+                            **(extra or {}),
+                        }
+                    )
                 )
-            )
         finally:
             # The inspector owns pipe readers; this model owns their idle peers.
             # Release those peers before exact caller FD-baseline assertions.
@@ -2808,7 +3120,7 @@ def test_stock_inventory_metadata_reaches_actual_inspector_and_coordinator(
         ),
         encoding="utf-8",
     )
-    inventory = load_integrity(build, stock, "frontend-smoke")[3]
+    inventory = load_integrity(build, stock, ("frontend/full",))[3]
     link = record(inventory["/usr/bin/hotkeygen"])
     assert link["type"] == stat.S_IFLNK
     assert link["size"] == 0
@@ -2838,10 +3150,12 @@ def test_stock_inventory_metadata_reaches_actual_inspector_and_coordinator(
         tmp_path,
         InspectedWorld(FakeClock()),
         native_config=dataclasses.replace(
-            config("frontend-smoke"), inventory=inventory
+            config(("frontend/full",)), inventory=inventory
         ),
     )
-    assert report["status"] == ("passed" if change == "none" else "failed")
+    assert report["status"] == (
+        "visual review pending" if change == "none" else "failed"
+    )
     assert all(case.cleanup["status"] == "passed" for case in coordinator.cases)
     if change != "none":
         assert (
@@ -3592,10 +3906,10 @@ def test_proc_credential_separators_reach_the_inspected_input_gate(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), inventory=runtime_files.inventory
+            config(("frontend/full",)), inventory=runtime_files.inventory
         ),
     )
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     row = record(sequence(report["cases"])[0])
     assert row["isolation"] is not None
     integrity = record(record(row["isolation"])["packaged_integrity"])
@@ -3658,7 +3972,7 @@ def test_invalid_proc_credentials_deny_input_and_preserve_cleanup(
             return result
 
     world = InvalidCredentialsWorld(FakeClock())
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
     assert row["isolation"] is None
@@ -3692,7 +4006,7 @@ def test_tabs_in_non_proc_literals_still_deny_the_input_gate(tmp_path: Path) -> 
             return observed
 
     world = TabbedEnvironmentWorld(FakeClock())
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
     assert row["isolation"] is None
@@ -3727,10 +4041,10 @@ def test_restricted_worker_and_approved_native_actors_open_input(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), inventory=runtime_files.inventory
+            config(("frontend/full",)), inventory=runtime_files.inventory
         ),
     )
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     row = record(sequence(report["cases"])[0])
     integrity = record(record(row["isolation"])["packaged_integrity"])
     assert integrity["inventory"] == runtime_files.inventory
@@ -3897,7 +4211,7 @@ def test_host_refuses_incomplete_actual_actor_evidence_before_input(
         tmp_path,
         world,
         native_config=dataclasses.replace(
-            config("frontend-smoke"), inventory=runtime_files.inventory
+            config(("frontend/full",)), inventory=runtime_files.inventory
         ),
     )
     assert report["status"] == "failed"
@@ -3921,7 +4235,7 @@ def test_normal_frontend_then_five_receiver_checks_wait_for_cleanup(
     """A next case needs real observed absence, not just stop success."""
     world = World(FakeClock())
     _, report = execute(tmp_path, world)
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     assert world.effects.count("create") == 2
     assert world.effects.index("input") > world.effects.index("create")
     first_removed = world.effects.index("remove_state")
@@ -3933,15 +4247,17 @@ def test_normal_frontend_then_five_receiver_checks_wait_for_cleanup(
         RECEIVER_CASES
     )
     output = tmp_path / "output" / ("1" * 32)
-    assert len(list(output.glob("*.png"))) == 6
-    assert all(path.stat().st_mode & 0o077 == 0 for path in output.iterdir())
+    assert len(list(output.rglob("*.png"))) == 6
+    assert all(path.stat().st_mode & 0o077 == 0 for path in output.rglob("*"))
     for row in rows:
         for name, retained in record(row["captures"]).items():
             assert retained == name
             if name.endswith(".png"):
-                assert (output / name).read_bytes() == fixture_png()
+                assert (
+                    output / str(row["artifact_directory"]) / name
+                ).read_bytes() == fixture_png(width=1280, height=720)
             else:
-                assert (output / name).is_file()
+                assert (output / str(row["artifact_directory"]) / name).is_file()
 
 
 @pytest.mark.parametrize(
@@ -3966,8 +4282,8 @@ def test_effective_native_gpu_devices_allow_inspected_input_gate(
     world.devices.append(
         {"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"}
     )
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
-    assert report["status"] == "passed"
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
+    assert report["status"] == "visual review pending"
     row = record(sequence(report["cases"])[0])
     assert row["isolation"] is not None
     actions = [request["action"] for request in world.requests]
@@ -4006,7 +4322,7 @@ def test_effective_unknown_or_mismatched_device_denies_input_and_still_cleans(
             "CgroupPermissions": permissions,
         }
     )
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
     assert row["status"] == "failed"
@@ -4048,7 +4364,7 @@ def test_frontend_rejects_unpinned_or_malformed_final_source(
     """Independent kernel identifiers still require approved live final ancestry."""
     world = World(FakeClock())
     world.final_source[field] = value
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
     assert row["status"] == "failed"
@@ -4064,6 +4380,7 @@ class NativeDisplayWorld(World):
     def __init__(self) -> None:
         """Prepare one fresh producer and distinct service/display/app identities."""
         super().__init__(FakeClock())
+        self.image_selection = ImageSelection("44", "v3", "stock-labwc")
         self.damage: tuple[str, object] | None = None
         self.keyboard_binding: dict[str, object] = {}
         self.transport_binding: dict[str, object] = {}
@@ -4112,6 +4429,8 @@ class NativeDisplayWorld(World):
     def inspection(self, request: dict[str, object]) -> dict[str, object]:
         """Model independently fixed image/source settings and the owned run token."""
         result = super().inspection(request)
+        if self.created_environment:
+            return result
         if request.get("keyboard_diagnostic") is True:
             prefix, mode = "GOW_NATIVE_KEYBOARD", "key-menu-once"
         elif request.get("transport_diagnostic") is True:
@@ -4443,9 +4762,9 @@ class NativeDisplayWorld(World):
         capture = dict(
             record(sequence(report["captures"])[0]),
             mechanism="stock grim/wlr-screencopy",
-            width=1,
-            height=1,
-            producer_refresh=120,
+            width=1280,
+            height=720,
+            producer_refresh=60,
             native_refresh=0,
         )
         if self.damage and self.damage[0] in ("pid", "active_app_id"):
@@ -4495,9 +4814,9 @@ class NativeReceiversWithoutDiagnosticsWorld(NativeDisplayWorld):
             capture = record(row["capture"])
             capture.update(
                 mechanism="stock grim/wlr-screencopy",
-                width=1,
-                height=1,
-                producer_refresh=120,
+                width=1280,
+                height=720,
+                producer_refresh=60,
                 native_refresh=0,
             )
             row["capture"] = capture
@@ -4520,14 +4839,14 @@ def test_native_full_gate_rejects_five_receivers_without_eight_input_diagnostics
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
     _, report = execute(
         tmp_path, NativeReceiversWithoutDiagnosticsWorld(), native_config=settings
     )
     rows = [record(value) for value in sequence(report["cases"])]
     receiver = record(rows[1]["report"])
-    assert rows[0]["status"] == "passed"
+    assert rows[0]["status"] == "visual review pending"
     assert [
         (record(value)["name"], record(value)["status"])
         for value in sequence(receiver["cases"])
@@ -4543,6 +4862,95 @@ def test_native_full_gate_rejects_five_receivers_without_eight_input_diagnostics
     assert report["status"] == "failed"
     assert report["full_frontend_receiver_gate"] is False
     assert report["acceptance_complete"] is False
+
+
+def test_failed_selected_pointer_report_retains_its_pre_release_evidence(
+    tmp_path: Path,
+) -> None:
+    """A verified earlier hop survives through private collection of a failed case."""
+    name = "stock_context_pointer_button"
+    reason = "timeout waiting for receiver stock context button press"
+    trace = {
+        "schema": 1,
+        "status": "finish-unavailable",
+        "preparation": {
+            "route": "private-labwc-virtual-pointer",
+            "status": "owned-receiver-motion",
+            "expected_position": [853, 360],
+            "motion": {
+                "kind": "motion",
+                "x": 853,
+                "y": 360,
+                "at_us": 18,
+                "server_time_ms": 196,
+            },
+        },
+        "x11_after_motion": {
+            "route": "owned-x11-core-query-pointer",
+            "status": "owned-receiver",
+            "observed_ns": 1100,
+        },
+        "before_release": {
+            "pad": {
+                "coverage": "drained",
+                "frames": [{"keys": [[316, 1], [304, 1]], "syn_us": 5}],
+            }
+        },
+    }
+
+    class PointerTimeoutWorld(NativeReceiversWithoutDiagnosticsWorld):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            result = super().evidence(request)
+            files = record(result["files"])
+            if "transport-probe.json" in files:
+                producer = fixture_record(
+                    json.loads(base64.b64decode(text(files["transport-probe.json"])))
+                )
+                producer.update(
+                    status="failed",
+                    selected_case=name,
+                    cases=[
+                        {
+                            "name": name,
+                            "status": "failed",
+                            "error": reason,
+                            "pointer_observation": trace,
+                            "events": [],
+                        }
+                    ],
+                    not_run_cases=[case for case in RECEIVER_CASES if case != name],
+                )
+                files["transport-probe.json"] = base64.b64encode(
+                    json.dumps(producer).encode()
+                ).decode()
+                result["files"] = files
+            return result
+
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    settings = dataclasses.replace(
+        config(("receivers/" + name,)),
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
+    )
+    coordinator, report = execute(
+        tmp_path, PointerTimeoutWorld(), native_config=settings
+    )
+    assert report["status"] == "failed"
+    case = record(sequence(report["cases"])[0])
+    row = record(sequence(record(case["report"])["cases"])[0])
+    retained = (
+        coordinator.artifacts.path
+        / text(case["artifact_directory"])
+        / "receivers-transport-probe.json"
+    )
+    assert row["error"] == reason
+    assert row["pointer_observation"] == trace
+    assert retained.stat().st_mode & 0o077 == 0
+    assert json.loads(retained.read_bytes())["cases"] == [row]
 
 
 @pytest.mark.parametrize(
@@ -4581,16 +4989,16 @@ def test_display_scope_retains_independent_render_and_integrity_gates(
         world.damage = damage
     selection = ImageSelection("44", "v3", "stock-labwc")
     settings = dataclasses.replace(
-        config("frontend-smoke"),
+        config(("frontend/display",)),
         image_selection=selection,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
         frontend_scope="display",
     )
     _, report = execute(tmp_path, world, native_config=settings)
-    assert report["status"] == ("passed" if damage is None else "failed")
+    assert report["status"] == ("visual review pending" if damage is None else "failed")
     assert report["frontend_scope"] == "display"
     assert report["frontend_keyboard"] == "not-run"
     assert report["full_frontend_receiver_gate"] is False
@@ -4604,7 +5012,107 @@ def test_display_scope_retains_independent_render_and_integrity_gates(
 def test_frontend_scope_rejects_invalid_or_legacy_selection(scope: str) -> None:
     """Unsupported API selection fails before any native effect."""
     with pytest.raises(NativeError):
-        dataclasses.replace(config("frontend-smoke"), frontend_scope=scope)
+        dataclasses.replace(config(("frontend/full",)), frontend_scope=scope)
+
+
+@pytest.mark.parametrize("release", ["43.1", "44"])
+@pytest.mark.parametrize("fault", ["none", "withhold_report", "bad_isolation"])
+def test_native_debug_preserves_case_predicates_and_deadlines(
+    tmp_path: Path, release: str, fault: str
+) -> None:
+    """The current caller consumes each policy without relaxing failure or time."""
+    observations: list[tuple[object, ...]] = []
+    for debug in ("0", "1"):
+        world = NativeDisplayWorld() if release == "44" else World(FakeClock())
+        world.debug = debug
+        if fault != "none":
+            setattr(world, fault, True)
+        configuration = config(("frontend/full",))
+        if release == "44":
+            selection = ImageSelection("44", "v3", "stock-labwc")
+            configuration = dataclasses.replace(
+                configuration,
+                image_selection=selection,
+                catalog=load_catalog(
+                    Path("tests/assets/media/stock-es_systems-v44.cfg"),
+                    selection=selection,
+                ),
+                requested_mode=ProducerMode(width=1280, height=720, refresh=60),
+            )
+        coordinator, report = execute(
+            tmp_path / debug,
+            world,
+            native_config=dataclasses.replace(configuration, debug=debug),
+        )
+        assert report["status"] == (
+            "visual review pending" if fault == "none" else "failed"
+        )
+        assert report["cleanup_complete"] is True
+        assert coordinator.config.budgets == configuration.budgets
+        created = next(row for row in world.requests if row["action"] == "create")
+        runner = record(record(created["payload"])["runner"])
+        assert [
+            value
+            for value in sequence(runner["env"])
+            if text(value).startswith("GOW_DEBUG=")
+        ] == ["GOW_DEBUG=" + debug]
+        row = record(sequence(report["cases"])[0])
+        observations.append(
+            (
+                report["status"],
+                row["status"],
+                row["cleanup"],
+                world.effects,
+                [request["action"] for request in world.requests],
+                world.clock.now(),
+            )
+        )
+        if fault == "bad_isolation":
+            assert "input" not in world.effects
+        elif fault == "withhold_report":
+            assert world.clock.now() >= configuration.budgets.scenario
+    assert observations[0] == observations[1]
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+@pytest.mark.parametrize("effective", ["missing", "opposite", "duplicate"])
+def test_native_debug_mismatch_refuses_input_and_retains_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, debug: str, effective: str
+) -> None:
+    """Effective container policy must match the deliberately selected runner policy."""
+    world = World(FakeClock())
+    original = world.inspection
+
+    def inspect(request: dict[str, object]) -> dict[str, object]:
+        result = original(request)
+        container = record(result["container"])
+        configuration = record(container["Config"])
+        environment = sequence(configuration["Env"])
+        if effective == "duplicate":
+            environment = [*environment, "GOW_DEBUG=" + debug]
+        else:
+            environment = [
+                value
+                for value in environment
+                if not text(value).startswith("GOW_DEBUG=")
+            ]
+            if effective == "opposite":
+                environment.append("GOW_DEBUG=" + ("1" if debug == "0" else "0"))
+        configuration["Env"] = environment
+        container["Config"] = configuration
+        result["container"] = container
+        return result
+
+    monkeypatch.setattr(world, "inspection", inspect)
+    _, report = execute(
+        tmp_path,
+        world,
+        native_config=dataclasses.replace(config(("frontend/full",)), debug=debug),
+    )
+    assert report["status"] == "failed"
+    assert report["cleanup_complete"] is True
+    assert "input" not in world.effects
+    assert "remove_state" in world.effects
 
 
 def test_actual_native_producer_reaches_maintained_host_isolation_gate(
@@ -4628,7 +5136,7 @@ def test_actual_native_producer_reaches_maintained_host_isolation_gate(
     world = ProcNativeWorld()
     selection = ImageSelection("44", "v3", "stock-labwc")
     settings = dataclasses.replace(
-        config("frontend-smoke"),
+        config(("frontend/full",)),
         inventory=runtime_files.inventory,
         image_selection=selection,
         catalog=load_catalog(
@@ -4640,6 +5148,7 @@ def test_actual_native_producer_reaches_maintained_host_isolation_gate(
         deadline = world.clock.now() + 2
         coordinator.preflight = coordinator.call("preflight", deadline)
         coordinator.wolf_id = text(coordinator.preflight["wolf_id"])
+        coordinator.active_definition = get_case("frontend/full")
         case = coordinator.make_case("frontend")
         case.pin = record(coordinator.call("allocate", deadline, case)["pin"])
         case.create_dispatched = True
@@ -4819,13 +5328,13 @@ def frontend_lifetime_run(
             release="44", cpu_variant="v3", display_backend="stock-labwc"
         )
         settings = dataclasses.replace(
-            config("frontend-smoke"),
+            config(("frontend/full",)),
             inventory=runtime.inventory,
             image_selection=selection,
             catalog=load_catalog(
                 Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
             ),
-            requested_mode=ProducerMode(width=1, height=1, refresh=120),
+            requested_mode=ProducerMode(width=1280, height=720, refresh=60),
         )
         _, report = execute(root, world, native_config=settings)
     finally:
@@ -4849,7 +5358,7 @@ def test_late_owned_frontend_joins_current_independent_snapshot(
         root=tmp_path, monkeypatch=monkeypatch, fault="none"
     )
     report = record(observed["report"])
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     row = record(sequence(report["cases"])[0])
     isolation = record(row["isolation"])
     initial = record(record(isolation["initial"])["packaged_integrity"])
@@ -4973,22 +5482,26 @@ def test_native_frontend_uses_separate_identity_input_and_capture_contract(
     world.damage = damage
     selection = ImageSelection("44", "v3", "stock-labwc")
     settings = dataclasses.replace(
-        config("frontend-smoke"),
+        config(("frontend/full",)),
         image_selection=selection,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
     _, report = execute(tmp_path, world, native_config=settings)
-    assert report["status"] == ("passed" if damage is None else "failed")
+    assert report["status"] == ("visual review pending" if damage is None else "failed")
     row = record(sequence(report["cases"])[0])
     assert record(row["cleanup"])["status"] == "passed"
     if damage is None:
         created = next(item for item in world.requests if item["action"] == "create")
         payload = record(created["payload"])
         video = record(payload["video_settings"])
-        assert (video["width"], video["height"], video["refresh_rate"]) == (1, 1, 120)
+        assert (video["width"], video["height"], video["refresh_rate"]) == (
+            1280,
+            720,
+            60,
+        )
         observed = record(row["report"])
         frontend = record(observed["frontend"])
         assert frontend["initialization_candidate"] is True
@@ -5065,15 +5578,15 @@ def test_native_capture_order_checks_frontend_return_after_each_overlay(
 
     selection = ImageSelection("44", "v3", "stock-labwc")
     settings = dataclasses.replace(
-        config("frontend-smoke"),
+        config(("frontend/full",)),
         image_selection=selection,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
     _, report = execute(tmp_path, ReorderedWorld(), native_config=settings)
-    assert report["status"] == ("passed" if passed else "failed")
+    assert report["status"] == ("visual review pending" if passed else "failed")
     row = record(sequence(report["cases"])[0])
     assert record(row["cleanup"])["status"] == "passed"
 
@@ -5125,6 +5638,62 @@ def damage_keyboard_ui(report: dict[str, object], fault: str) -> None:
         challenge["visual_review"] = "accepted"
         challenge["shortcut_transition"] = "passed"
     report["keyboard_source"] = challenge
+
+
+def test_native_keyboard_keeps_lease_while_collecting_live_evidence(
+    tmp_path: Path,
+) -> None:
+    """Serial read-only calls cannot consume the whole live keyboard lease."""
+
+    class DelayedKeyboardWorld(NativeDisplayWorld):
+        expires: float | None = None
+        observed_live: bool = False
+        grant_lost: bool = False
+
+        @override
+        def request(
+            self, value: dict[str, object], timeout: float
+        ) -> dict[str, object]:
+            action = value["action"]
+            if self.running and action in ("snapshot", "collect", "lease"):
+                self.clock.sleep(3.5)
+                if self.expires is not None and self.clock.now() >= self.expires:
+                    self.grant_lost = True
+            response = super().request(value, timeout)
+            if action == "lease":
+                self.expires = self.clock.now() + float(str(value["lease_seconds"]))
+            elif action == "revoke":
+                self.expires = None
+            return response
+
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            if self.grant_lost:
+                message = "Keyboard holder lost its renewable lease"
+                raise NativeError(message)
+            if self.leased and not self.observed_live:
+                self.observed_live = True
+                return {"files": {}}
+            return super().evidence(request)
+
+    world = DelayedKeyboardWorld()
+    settings = config(("frontend/full",))
+    settings = dataclasses.replace(
+        settings,
+        image_selection=world.image_selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"),
+            selection=world.image_selection,
+        ),
+        budgets=dataclasses.replace(
+            settings.budgets, call=5, startup=30, scenario=60, lease=10
+        ),
+    )
+    _, report = execute(tmp_path, world, native_config=settings)
+    assert world.observed_live
+    assert not world.grant_lost
+    assert report["status"] == "visual review pending"
+    assert report["cleanup_complete"] is True
 
 
 @pytest.mark.parametrize(
@@ -5179,12 +5748,12 @@ def test_keyboard_protocol_rejects_unbound_or_incomplete_proof_and_keeps_cleanup
     world = DamagedKeyboardWorld()
     selection = ImageSelection("44", "v3", "stock-labwc")
     settings = dataclasses.replace(
-        config("frontend-smoke"),
+        config(("frontend/full",)),
         image_selection=selection,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
     _, report = execute(tmp_path, world, native_config=settings)
     assert report["status"] == "failed"
@@ -5196,13 +5765,78 @@ def test_keyboard_protocol_rejects_unbound_or_incomplete_proof_and_keeps_cleanup
     assert "frontend-frontend-keyboard-before.png" in record(case["captures"])
 
 
+def test_owned_container_departure_ends_startup_without_opening_input(
+    tmp_path: Path,
+) -> None:
+    """A known startup exit is a case failure, not uncertainty about creation."""
+
+    class ExitedDuringStartup(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            if self.running and not self.leased:
+                self.running = self.container = self.lobby = False
+                return {"files": {}}
+            return super().evidence(request)
+
+    world = ExitedDuringStartup(FakeClock())
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
+    row = record(sequence(report["cases"])[0])
+    assert row["status"] == "failed"
+    assert sequence(row["errors"])[0] == (
+        "Owned container exited before startup completed"
+    )
+    assert record(row["cleanup"])["status"] == "passed"
+    assert "input" not in world.effects
+    assert report["cleanup_complete"] is True
+
+
+def test_saved_case_retains_primary_failure_before_late_collection(
+    tmp_path: Path,
+) -> None:
+    """A case-local collection failure does not erase the primary diagnostic."""
+
+    class LateCollectionWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            if request.get("observe_incomplete") is True:
+                self.clock.sleep(30)
+            return super().evidence(request)
+
+    world = LateCollectionWorld(FakeClock())
+    world.invalid_compression = True
+    coordinator, report = execute(tmp_path, world, selectors=("frontend/full",))
+    row = record(sequence(report["cases"])[0])
+    assert report["status"] == "failed"
+    assert record(row["cleanup"])["status"] == "passed"
+    path = coordinator.artifacts.path / "report.json"
+    context = json.loads(path.with_name("run-context.json").read_bytes())
+    assert record(row["original_failure"])["message"] == (
+        "Capture PNG has invalid compressed data"
+    )
+    assert context["original_failure"] == row["original_failure"]
+    assert context["secondary_failures"][0]["operation"] == "collect"
+    assert context["secondary_failures"][0] in sequence(row["diagnostic_failures"])
+    assert validate_saved_run(path) == report
+
+    # A claimed local failure cannot excuse an unmatched original operation.
+    operation = next(
+        value
+        for value in context["operations"]
+        if value["status"] == "entered" and value["operation"] == "collect"
+    )
+    operation["case_id"] = "transport/lifecycle"
+    path.with_name("run-context.json").write_text(json.dumps(context), encoding="utf-8")
+    with pytest.raises(NativeError, match="shared ownership or prerequisite"):
+        validate_saved_run(path)
+
+
 def test_crc_valid_invalid_compression_cannot_suppress_teardown_or_final_report(
     tmp_path: Path,
 ) -> None:
     """Decoder failure during both collection phases preserves independent cleanup."""
     world = World(FakeClock())
     world.invalid_compression = True
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
     assert row["status"] == "failed"
@@ -5227,7 +5861,7 @@ def test_family_activity_is_preserved_without_blocking_owned_cases(
     world = World(FakeClock())
     world.busy = True
     _, report = execute(tmp_path, world)
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     assert world.busy is True
     assert world.effects.count("create") == 2
     assert world.effects.count("remove_state") == 2
@@ -5279,7 +5913,186 @@ def test_unhealthy_native_service_prevents_all_allocation_and_input(
     _, report = execute(tmp_path, world)
     assert report["status"] == "failed"
     assert world.effects == []
-    assert all(record(v)["status"] == "not-run" for v in sequence(report["cases"]))
+    rows = [record(value) for value in sequence(report["cases"])]
+    assert [row["status"] for row in rows] == ["failed", "not-run"]
+    failure = record(rows[0]["original_failure"])
+    assert failure["operation"] == "preflight"
+    assert failure["message"] == "Native Wolf/Pulse health or service identity failed"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-route",
+        "foreign-app",
+        "lingering-route",
+        "measured-latency",
+        "invalid-latency",
+        "protected-change",
+    ],
+)
+def test_live_pulse_preservation_keeps_cleanup_and_private_evidence(
+    tmp_path: Path, fault: str
+) -> None:
+    """Reject unproven ownership and withdrawal without masking real cleanup."""
+
+    class FaultyPulseWorld(World):
+        @override
+        def inspection(self, request: dict[str, object]) -> dict[str, object]:
+            result = super().inspection(request)
+            if fault == "foreign-app":
+                container = record(result["container"])
+                configuration = record(container["Config"])
+                configuration["Env"] = [
+                    value
+                    for value in sequence(configuration["Env"])
+                    if not text(value).startswith("PULSE_SINK=")
+                ] + ["PULSE_SINK=virtual_sink_unrelated"]
+                container["Config"] = configuration
+                result["container"] = container
+            return result
+
+        @override
+        def snapshot(self) -> dict[str, object]:
+            snapshot = super().snapshot()
+            health = record(snapshot["health"])
+            if self.running and fault == "missing-route":
+                health["pulse_audio"] = observe(pulse_response(FIXTURE_PULSE_SERVER))
+            if self.leased and not self.running and fault == "lingering-route":
+                health["pulse_audio"] = observe(pulse_with_lobby())
+            if (
+                self.leased
+                and self.running
+                and fault in ("measured-latency", "invalid-latency", "protected-change")
+            ):
+                response = pulse_with_lobby()
+                rows = fixture_rows(response["sinks"])
+                rows[0]["latency"] = {
+                    "actual": False if fault == "invalid-latency" else 5510.0,
+                    "configured": 5000.0,
+                }
+                fixture_rows(response["sources"])[0]["state"] = "IDLE"
+                fixture_rows(response["modules"])[1]["usage_counter"] = "3"
+                if fault == "protected-change":
+                    rows[0]["description"] = "Changed protected sink"
+                response["sinks"] = rows
+                health["pulse_audio"] = observe(response)
+            snapshot["health"] = health
+            return snapshot
+
+    world = FaultyPulseWorld(FakeClock())
+    coordinator, report = execute(tmp_path, world, selectors=("transport/lifecycle",))
+    path = coordinator.artifacts.path / "report.json"
+    if fault == "measured-latency":
+        assert report["status"] == "passed"
+        assert validate_saved_run(path) == report
+        return
+    assert report["status"] == "failed"
+    with pytest.raises(NativeError, match="Saved shared-run failure is unresolved"):
+        validate_saved_run(path)
+    (row,) = [record(value) for value in sequence(report["cases"])]
+    assert record(row["cleanup"])["status"] == "passed"
+    if fault in ("missing-route", "foreign-app"):
+        assert "input" not in world.effects
+        assert report["interruption"] == (
+            "Running owned lobby has no unique original configured Pulse route"
+            if fault == "missing-route"
+            else "Pulse route is unproven for the inspected owned container"
+        )
+    else:
+        assert row["behavior"] == "passed"
+        assert any(
+            record(failure)["operation"] == "service-preservation"
+            for failure in sequence(row["diagnostic_failures"])
+        )
+    assert all(
+        (coordinator.artifacts.path / text(origin)).is_file()
+        for origin in sequence(report["service_health_observations"])
+    )
+
+
+@pytest.mark.parametrize("selector", ["transport/lifecycle", "transport"])
+def test_live_selected_session_restores_idle_pulse_fallback(
+    tmp_path: Path, selector: str
+) -> None:
+    """A Wolf lobby temporarily replaces the real idle default in both readers."""
+
+    class IdlePulseWorld(World):
+        @override
+        def snapshot(self) -> dict[str, object]:
+            snapshot = super().snapshot()
+            active = self.lobby and self.running
+            response = (
+                pulse_replacing_fallback()
+                if active
+                else pulse_idle_fallback(
+                    owner=34 if self.leased else 12,
+                    rate=48000 if self.leased else 44100,
+                )
+            )
+            snapshot["health"] = {
+                **record(snapshot["health"]),
+                "pulse_audio": observe(response),
+            }
+            return snapshot
+
+    coordinator, report = execute(
+        tmp_path, IdlePulseWorld(FakeClock()), selectors=(selector,)
+    )
+    assert report["status"] == "passed"
+    assert validate_saved_run(coordinator.artifacts.path / "report.json") == report
+
+
+@pytest.mark.parametrize("persistent", [False, True], ids=["delayed", "persistent"])
+def test_live_pulse_withdrawal_shares_cleanup_deadline(
+    tmp_path: Path, *, persistent: bool
+) -> None:
+    """Wolf may remove the sink after Docker and the lobby are already gone."""
+
+    class DelayedPulseWorld(World):
+        first_empty: float | None = None
+
+        @override
+        def snapshot(self) -> dict[str, object]:
+            snapshot = super().snapshot()
+            if not self.leased:
+                return snapshot
+            now = self.clock.now()
+            if not self.lobby and not self.container and self.first_empty is None:
+                self.first_empty = now
+            if persistent or self.first_empty is None or now - self.first_empty < 1.0:
+                response = pulse_with_lobby()
+                if not self.running:
+                    response["routes"] = sequence(response["routes"])[:1]
+                snapshot["health"] = {
+                    **record(snapshot["health"]),
+                    "pulse_audio": observe(response),
+                }
+            return snapshot
+
+    world = DelayedPulseWorld(FakeClock())
+    coordinator, report = execute(tmp_path, world, selectors=("transport/lifecycle",))
+    (row,) = sequence(report["cases"])
+    cleanup = record(record(row)["cleanup"])
+    assert cleanup["status"] == "passed"
+    assert cleanup["state_removed"] is True
+    assert world.effects.count("create") == 1
+    assert world.effects.count("remove_container") == 1
+    assert world.effects.count("remove_state") == 1
+    assert world.first_empty is not None
+    # The first container-removal poll already used 0.5s of the 4s budget.
+    assert world.clock.now() - world.first_empty == (3.5 if persistent else 1.0)
+    path = coordinator.artifacts.path / "report.json"
+    if persistent:
+        assert report["status"] == "failed"
+        assert report["interruption"] == (
+            "Owned Pulse lobby route is still present after teardown"
+        )
+        with pytest.raises(NativeError, match="Saved shared-run failure is unresolved"):
+            validate_saved_run(path)
+    else:
+        assert report["status"] == "passed"
+        assert validate_saved_run(path) == report
 
 
 @pytest.mark.parametrize(
@@ -5317,13 +6130,17 @@ def test_failed_prerequisite_assertion_or_evidence_cannot_pass(
     """Malformed/missing assertions and evidence are not repaired by cleanup."""
     world = World(FakeClock())
     setattr(world, fault, True)
-    _, report = execute(tmp_path, world, tier="receiver-smoke")
+    _, report = execute(tmp_path, world, selectors=("transport/lifecycle",))
     assert report["status"] == "failed"
     assert world.effects.count("create") == 1
     assert "release" in world.effects
     if fault == "bad_isolation":
         assert "input" not in world.effects
     assert "remove_state" in world.effects
+    if fault == "capture_loss":
+        case = record(sequence(report["cases"])[0])
+        assert case["behavior"] == "passed"
+        assert case["diagnostics"] == "failed"
 
 
 def test_lost_create_response_recovers_observed_owned_container_but_never_retries(
@@ -5337,8 +6154,8 @@ def test_lost_create_response_recovers_observed_owned_container_but_never_retrie
     creates = [r for r in world.requests if r["action"] == "create"]
     assert len(creates) == 2
     assert [r["case_id"] for r in creates] == [
-        "1" * 32 + "-frontend",
-        "1" * 32 + "-receivers",
+        "1" * 32 + "-001-frontend",
+        "1" * 32 + "-002-receivers",
     ]
     assert len({text(r["case_id"]) for r in creates}) == 2
     first_cleanup = next(
@@ -5391,8 +6208,9 @@ def test_expired_scenario_has_fresh_finite_cleanup_budgets(tmp_path: Path) -> No
     """Exact boundary expiry cannot suppress release or teardown."""
     world = World(FakeClock())
     world.withhold_report = True
-    coordinator, report = execute(tmp_path, world, tier="frontend-smoke")
+    coordinator, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
+    assert not list(coordinator.artifacts.path.rglob("*resolution-contract.json"))
     assert "remove_state" in world.effects
     cleanup_times = [
         row for row in coordinator.timings if str(row["phase"]).endswith(":cleanup")
@@ -5410,8 +6228,8 @@ def test_missing_or_invalid_ssh_and_unapproved_run_fail_before_transport(
 ) -> None:
     """Configuration rejection needs no real target or credential file."""
     monkeypatch.delenv("BATOCERA_GOW_SSH_TARGET", raising=False)
-    assert main(["run"]) == 2
-    assert main(["run", "--authorize-native"]) == 2
+    assert main(["run", "frontend/full"]) == 2
+    assert main(["run", "frontend/full", "--authorize-native"]) == 2
     for target in (
         "",
         "-oProxyCommand=bad",
@@ -5421,7 +6239,7 @@ def test_missing_or_invalid_ssh_and_unapproved_run_fail_before_transport(
     ):
         with pytest.raises(SettingsError):
             SSHConfig.from_environment({"BATOCERA_GOW_SSH_TARGET": target})
-    assert main(["plan"]) == 0
+    assert main(["list", "frontend/full", "transport/lifecycle"]) == 0
 
 
 def test_alias_agent_and_optional_identity_path_need_no_key_reads() -> None:
@@ -5704,7 +6522,7 @@ def test_packaged_inspection_failure_is_attributed_without_secrets_and_cleans(
             return result
 
     world = InspectionWorld(FakeClock())
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
     assert "Packaged inspection failed: " + category in sequence(row["errors"])
@@ -5720,8 +6538,120 @@ def test_packaged_inspection_failure_is_attributed_without_secrets_and_cleans(
     assert not world.container
     assert not world.lobby
     output = tmp_path / "output" / ("1" * 32)
-    assert secret not in json.dumps(report)
-    assert all(secret.encode() not in path.read_bytes() for path in output.iterdir())
+    assert secret not in json.dumps(public_summary(report))
+    assert all(
+        secret.encode() not in path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    )
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("docker-absent", ("NativeError", "External operation failed: docker", None)),
+        ("init-gone", ("ProcessLookupError", os.strerror(errno.ESRCH), errno.ESRCH)),
+        ("foreign-owner", ("NativeError", "Owned container identity mismatch", None)),
+    ],
+)
+def test_frontend_collection_retains_originals_when_live_keyboard_inspection_refuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    expected: tuple[str, str, int | None],
+) -> None:
+    """Real private files and SSH protocol survive a failing live Docker query."""
+    install_fixture_tools(
+        tmp_path,
+        monkeypatch,
+        {"ssh": "ssh_payload.py", "docker": "inspection_docker.py"},
+    )
+    container_record = tmp_path / "container.json"
+    monkeypatch.setenv("INSPECTION_CONTAINER", str(container_record))
+    container_id = "e" * 64
+    if fault == "docker-absent":
+        monkeypatch.setenv("INSPECTION_ABSENT_CONTAINER", container_id)
+    helper = files("batocera_gow.host").joinpath("native_remote.py")
+    transport = SSHTransport(
+        SSHConfig("fixture-only"), helper.read_text(encoding="utf-8")
+    )
+    uid, gid = os.getuid() or 1000, os.getgid() or 1000
+    selection = ImageSelection("44", "v3", "stock-labwc")
+    definition = get_case("frontend/full@720p120")
+    settings = dataclasses.replace(
+        config((definition.id,)),
+        host_root=str(tmp_path),
+        uid=uid,
+        gid=gid,
+        image_selection=selection,
+        catalog=load_catalog(
+            Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
+        ),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=120),
+    )
+    originals = {
+        "startup.json": b'{ "uid": %d, "gid": %d }\n' % (uid, gid),
+        "frontend-probe.json": (
+            b'{ "status": "passed", "keyboard_source": { "phase": "withdrawn" } }\n'
+        ),
+        "selected.log": b"original frontend observation\n",
+    }
+    run_id = "e" * 32
+    with Artifacts(tmp_path / "evidence", run_id) as artifacts:
+        coordinator = Coordinator(settings, transport, FakeClock(), artifacts, run_id)
+        coordinator.preflight["root_pin"] = identity(tmp_path.stat())
+        case = NativeCase(
+            name="frontend",
+            case_id=run_id + "-frontend",
+            token=uuid4().hex,
+            payload={},
+            runner={},
+            container_id=container_id,
+            canonical_id=definition.id,
+        )
+        coordinator.call("allocate", 10, case)
+        home = tmp_path / "test-runs" / case.case_id
+        assert (home / ".native-owner").read_text(encoding="utf-8") == case.token
+        for name, data in originals.items():
+            source = home / ".native-evidence" / name
+            source.write_bytes(data)
+            source.chmod(0o600)
+            os.chown(source, uid, gid)
+        owner = "foreign-owner" if fault == "foreign-owner" else case.token
+        container_record.write_text(
+            json.dumps(
+                [
+                    {
+                        "Id": container_id,
+                        "Image": settings.image,
+                        "Config": {"Labels": {"io.gow.integration.owner": owner}},
+                        "Mounts": [{"Destination": "/home/retro", "Source": str(home)}],
+                        "State": {"Pid": 2**31 - 1},  # Outside Linux's PID range.
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(
+            NativeError, match=r"^Native keyboard independent root inspection refused$"
+        ):
+            coordinator.collect(case, 10)
+        for name, data in originals.items():
+            assert (artifacts.path / ("frontend-" + name)).read_bytes() == data
+        assert case.report == json.loads(originals["frontend-probe.json"])
+        assert not case.behavior_passed
+        assert case.keyboard_observation is None
+        assert not (artifacts.path / "frontend-keyboard-root.json").exists()
+        (failure,) = case.diagnostic_failures
+        assert failure["operation"] == "inspect-keyboard-source"
+        assert failure["operands"] == {"case_id": case.case_id}
+        error_class, message, error_number = expected
+        assert failure["class"] == error_class
+        assert failure["errno"] == error_number
+        assert message in text(failure["message"])
+        retained = artifacts.path / "frontend-keyboard-inspection-failure.json"
+        assert json.loads(retained.read_bytes()) == failure
+        assert stat.S_IMODE(retained.stat().st_mode) == 0o600
 
 
 def test_operator_interruption_revokes_input_and_still_cleans(tmp_path: Path) -> None:
@@ -5777,7 +6707,7 @@ def test_local_evidence_collision_cannot_suppress_owned_teardown(
     foreign = b"previous owner's evidence"
     artifacts.put("frontend-startup.json", foreign)
     coordinator = Coordinator(
-        config("frontend-smoke"), world, world.clock, artifacts, run_id
+        config(("frontend/full",)), world, world.clock, artifacts, run_id
     )
     try:
         report = coordinator.run()
@@ -5835,7 +6765,7 @@ def test_incomplete_integrity_observation_cannot_open_input(tmp_path: Path) -> N
             return super().request(value, timeout)
 
     world = IncompleteWorld(FakeClock())
-    _, report = execute(tmp_path, world, tier="frontend-smoke")
+    _, report = execute(tmp_path, world, selectors=("frontend/full",))
     assert report["status"] == "failed"
     assert "input" not in world.effects
     assert "remove_state" in world.effects
@@ -5853,16 +6783,16 @@ def retain_mismatched_preservation(
 
 @pytest.mark.parametrize("release", ["43.1", "44"])
 @pytest.mark.parametrize(
-    ("tier", "core", "info"),
+    ("selector", "core", "info"),
     [
-        ("nes-smoke", "fceumm", "fceumm"),
-        ("snes-smoke", "snes9x", "snes9x"),
-        ("megadrive-smoke", "genesisplusgx", "genesis_plus_gx"),
-        ("atari2600-smoke", "stella", "stella"),
+        ("nes/fceumm", "fceumm", "fceumm"),
+        ("snes/snes9x", "snes9x", "snes9x"),
+        ("megadrive/genesisplusgx", "genesisplusgx", "genesis_plus_gx"),
+        ("atari2600/stella", "stella", "stella"),
     ],
 )
 def test_stock_inventory_selection_uses_installed_python_inventory(
-    tmp_path: Path, tier: str, core: str, info: str, release: str
+    tmp_path: Path, selector: str, core: str, info: str, release: str
 ) -> None:
     """Use exact selected ABI, catalog, launcher and regular core metadata."""
     selection = (
@@ -5888,11 +6818,11 @@ def test_stock_inventory_selection_uses_installed_python_inventory(
         *contract.input_sources,
         *emulator_case(
             {
-                "nes-smoke": "nes-fceumm",
-                "snes-smoke": "snes-snes9x",
-                "megadrive-smoke": "megadrive-genesisplusgx",
-                "atari2600-smoke": "atari2600-stella",
-            }[tier]
+                "nes/fceumm": "nes-fceumm",
+                "snes/snes9x": "snes-snes9x",
+                "megadrive/genesisplusgx": "megadrive-genesisplusgx",
+                "atari2600/stella": "atari2600-stella",
+            }[selector]
         ).inventory_paths(selection),
     )
     canonical_info = "/usr/share/libretro/info/genesis_plus_gx_libretro.info"
@@ -5934,7 +6864,7 @@ def test_stock_inventory_selection_uses_installed_python_inventory(
         build.write_text(json.dumps(build_record), encoding="utf-8")
 
     retain_inventory(entries)
-    image, revision, input_sha256, inventory = load_integrity(build, stock, tier)
+    image, revision, input_sha256, inventory = load_integrity(build, stock, (selector,))
     assert (image, revision, input_sha256) == (
         "sha256:" + "a" * 64,
         "worktree",
@@ -5943,14 +6873,14 @@ def test_stock_inventory_selection_uses_installed_python_inventory(
     assert inventory[catalog_name] == entries[catalog_name]
     assert inventory[contract.launcher_source] == entries[contract.launcher_source]
     assert all(inventory[name] == entries[name] for name in names)
-    if tier == "megadrive-smoke":
+    if selector == "megadrive/genesisplusgx":
         assert inventory[canonical_info] == entries[canonical_info]
     else:
         assert canonical_info not in inventory
     assert alias_info not in inventory
     for asset in (wrapper, catalog):
         asset.write_bytes(asset.read_bytes() + b"\n")
-        assert load_integrity(build, stock, tier)[3] == inventory
+        assert load_integrity(build, stock, (selector,))[3] == inventory
     for missing in (
         "/usr/lib/libretro/" + core + "_libretro.so",
         "/usr/share/libretro/info/" + info + "_libretro.info",
@@ -5961,10 +6891,10 @@ def test_stock_inventory_selection_uses_installed_python_inventory(
         del incomplete[missing]
         retain_inventory(incomplete)
         with pytest.raises(NativeError, match="inventory is incomplete"):
-            load_integrity(build, stock, tier)
+            load_integrity(build, stock, (selector,))
     retain_inventory(entries)
     stock.write_text(stock.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    assert load_integrity(build, stock, tier)[3] == inventory
+    assert load_integrity(build, stock, (selector,))[3] == inventory
     retain_inventory(entries)
     other = (
         ImageSelection("44", "v3", "stock-labwc")
@@ -5976,13 +6906,13 @@ def test_stock_inventory_selection_uses_installed_python_inventory(
     )
     retain_mismatched_preservation(build, build_record)
     with pytest.raises(NativeError, match="preservation evidence differs"):
-        load_integrity(build, stock, tier)
+        load_integrity(build, stock, (selector,))
     retain_inventory(entries)
     (runtime / "image-selection.json").write_text(
         json.dumps(selection.record()), encoding="utf-8"
     )
     (runtime / "batocera_gow/runtime/media_catalog.py").write_bytes(source + b"\n")
-    assert load_integrity(build, stock, tier)[3] == inventory
+    assert load_integrity(build, stock, (selector,))[3] == inventory
 
 
 def stage_integrity_runtime(runtime: Path) -> tuple[bytes, Path, Path]:
@@ -6026,18 +6956,23 @@ class EmulatorWorld(World):
         self.reproducing: bool = False
         self.case_name: str = "nes-fceumm"
         self.media_reference: str = uuid4().hex
+        self.negative_control: str = "none"
 
     def inspection(self, request: dict[str, object]) -> dict[str, object]:
         """Observe the emulator command and independently controlled mount access."""
         result = super().inspection(request)
         container = record(result["container"])
         settings = record(container["Config"])
-        settings["Cmd"] = ["/usr/bin/python3", "/opt/gow-full-x86/emulator_probe.py"]
-        settings["Env"] = [
-            *sequence(settings["Env"]),
-            "GOW_EMULATOR_NEGATIVE_CONTROL=none",
+        environment = sequence(settings["Env"])
+        keys = {text(value).partition("=")[0] for value in environment}
+        defaults = [
+            "GOW_EMULATOR_NEGATIVE_CONTROL=" + self.negative_control,
             "GOW_EMULATOR_CASE=" + self.case_name,
             *(["GOW_EMULATOR_REPRODUCE=1"] if self.reproducing else []),
+        ]
+        settings["Env"] = [
+            *environment,
+            *(value for value in defaults if value.partition("=")[0] not in keys),
         ]
         container["Config"] = settings
         result["container"] = container
@@ -6051,6 +6986,10 @@ class EmulatorWorld(World):
             container["Mounts"] = mounts
         return result
 
+    def scenario_finished(self) -> bool:
+        """Model terminal publication after the first input grant by default."""
+        return self.leased
+
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Model selection seeding and independently installed stock metadata."""
         if value["action"] == "seed_selection":
@@ -6060,6 +6999,9 @@ class EmulatorWorld(World):
             self.effects.append("reproduction")
             self.requests.append(dict(value))
             return {"seeded": True}
+        if value["action"] == "lease" and self.scenario_finished():
+            self.requests.append(value)
+            return {"confirmed": False, "completed": True}
         result = super().request(value, timeout)
         if value["action"] == "integrity":
             # Independent installed-file observations, not requested inventory.
@@ -6079,7 +7021,7 @@ class EmulatorWorld(World):
             )
         return result
 
-    def _passing_report(self, captures: list[dict[str, str]]) -> dict[str, object]:
+    def passing_report(self, captures: list[dict[str, str]]) -> dict[str, object]:
         """Construct independent libretro launch, native-input and exit evidence."""
         report: dict[str, object] = {
             "status": "passed",
@@ -6257,8 +7199,11 @@ class EmulatorWorld(World):
         """Publish independent synthetic report and private identity artifacts."""
         files: dict[str, object] = {
             "startup.json": base64.b64encode(b'{"uid":1000,"gid":1000}').decode(),
+            "integration-manifest.json": base64.b64encode(
+                json.dumps(manifest_record(self.image_selection)).encode()
+            ).decode(),
         }
-        if not self.leased:
+        if not self.scenario_finished():
             return {"files": files}
         names = ("emulator-before-exit",)
         captures = [
@@ -6268,7 +7213,7 @@ class EmulatorWorld(World):
             }
             for name in names
         ]
-        report = self._passing_report(captures)
+        report = self.passing_report(captures)
         if self.failure == "absence":
             report = {
                 "case": "nes-fceumm",
@@ -6297,6 +7242,28 @@ class EmulatorWorld(World):
             del files["emulator-probe.json"]
         files["selected.log"] = base64.b64encode(b"bounded owned observations").decode()
         if self.failure != "absence":
+            # Opaque modeled transport evidence, not an actual launched child.
+            files["stock-launcher-operation.json"] = base64.b64encode(
+                json.dumps(
+                    {
+                        "status": "entered",
+                        "role": "stock-launcher",
+                        "output_observation": "ready-before-creation",
+                        "boundary": "modeled independent stock launcher",
+                    }
+                ).encode()
+            ).decode()
+            files["launcher-output-private.json"] = base64.b64encode(
+                json.dumps(
+                    {
+                        "launcher": {"pid": 30, "start": 3000},
+                        "returncode": 0,
+                        "stdout": "",
+                        "stderr": "",
+                        "boundary": "modeled independent stock launcher",
+                    }
+                ).encode()
+            ).decode()
             # This path belongs only in the private selection artifact.
             files["selection.json"] = base64.b64encode(
                 json.dumps(
@@ -6311,8 +7278,70 @@ class EmulatorWorld(World):
             for name in names:
                 if self.failure == "capture-loss" and name == "emulator-before-exit":
                     continue
-                files[name + ".png"] = base64.b64encode(fixture_png()).decode()
+                files[name + ".png"] = base64.b64encode(
+                    fixture_png(width=1280, height=720)
+                ).decode()
         return {"files": files}
+
+
+class SlowEmulatorCollectionWorld(EmulatorWorld):
+    """Model a live emulator with immutable evidence available before completion."""
+
+    def __init__(self) -> None:
+        """Use a controlled clock for a transfer slower than one grant."""
+        super().__init__(FakeClock())
+        self.grants: list[tuple[float, float]] = []
+        self.capture = b'{"original":"' + b"x" * (512 * 1024) + b'"}\n'
+
+    @override
+    def scenario_finished(self) -> bool:
+        """Finish after the first grant would have expired without a renewal."""
+        return bool(self.grants) and self.clock.now() >= self.grants[0][0] + 12
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        """Refuse a grant gap independently of evidence collection."""
+        started = self.clock.now()
+        if value["action"] == "lease" and self.grants:
+            assert started < self.grants[-1][1], "Input lease expired before renewal"
+        result = super().request(value, timeout)
+        if value["action"] == "lease" and result.get("confirmed") is True:
+            seconds = float(str(value["lease_seconds"]))
+            self.grants.append((started, started + seconds))
+        return result
+
+    @override
+    def evidence(self, request: dict[str, object]) -> dict[str, object]:
+        """Charge the legal bulk transfer time whenever the evidence is collected."""
+        result = super().evidence(request)
+        if self.leased:
+            self.clock.sleep(10.25)
+            files = record(result["files"])
+            files["retroarch-metadata-private.json"] = base64.b64encode(
+                self.capture
+            ).decode()
+            result["files"] = files
+        return result
+
+
+def test_live_emulator_renews_before_large_immutable_evidence_transfer(
+    tmp_path: Path,
+) -> None:
+    """A legal bulk delay cannot expire the live grant or lose original evidence."""
+    world = SlowEmulatorCollectionWorld()
+    selected = dataclasses.replace(
+        config(("nes/fceumm",)),
+        budgets=Budgets(poll=6, scenario=25),
+    )
+    coordinator, report = execute(tmp_path, world, native_config=selected)
+    assert report["status"] == "passed"
+    assert report["cleanup_complete"] is True
+    assert world.grants == [(0, 10), (6, 16)]
+    case = record(sequence(report["cases"])[0])
+    output = coordinator.artifacts.path / text(case["artifact_directory"])
+    assert (output / "nes-fceumm-retroarch-metadata-private.json").read_bytes() == (
+        world.capture
+    )
 
 
 @pytest.mark.parametrize(
@@ -6331,8 +7360,8 @@ def test_private_media_reference_is_refused_without_public_disclosure(
 
     class PrivateReferenceWorld(EmulatorWorld):
         @override
-        def _passing_report(self, captures: list[dict[str, str]]) -> dict[str, object]:
-            report = super()._passing_report(captures)
+        def passing_report(self, captures: list[dict[str, str]]) -> dict[str, object]:
+            report = super().passing_report(captures)
             media = record(report["media"])
             media["identity"] = media_identity
             report["media"] = media
@@ -6347,17 +7376,28 @@ def test_private_media_reference_is_refused_without_public_disclosure(
             return report
 
     coordinator, report = execute(
-        tmp_path, PrivateReferenceWorld(FakeClock()), tier="nes-smoke"
+        tmp_path, PrivateReferenceWorld(FakeClock()), selectors=("nes/fceumm",)
     )
     assert report["status"] == "failed"
     assert report["cleanup_complete"] is True
     row = record(sequence(report["cases"])[0])
     assert record(row["cleanup"])["status"] == "passed"
-    public_probe = coordinator.artifacts.path / "nes-fceumm-emulator-probe.json"
-    assert "private-title" not in json.dumps(report)
-    assert "private-title" not in public_probe.read_text(encoding="utf-8")
-    assert media_identity not in json.dumps(record(row["report"])["media"])
-    private = coordinator.artifacts.path / "nes-fceumm-selection.json"
+    public_probe = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "nes-fceumm-emulator-probe.json"
+    )
+    assert "private-title" not in json.dumps(public_summary(report))
+    assert public_probe.stat().st_mode & 0o777 == 0o600
+    assert (
+        record(record(json.loads(public_probe.read_bytes()))["media"])["identity"]
+        == media_identity
+    )
+    private = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "nes-fceumm-selection.json"
+    )
     assert "private-title" in private.read_text(encoding="utf-8")
 
 
@@ -6467,12 +7507,12 @@ class RemainingLibretroWorld(EmulatorWorld):
         return result
 
 
-def remaining_libretro_config(tier: str) -> NativeConfig:
+def remaining_libretro_config(selector: str) -> NativeConfig:
     """Pin distinct core inventories so another core's evidence cannot pass."""
-    nes = config("nes-smoke")
+    nes = config(("nes/fceumm",))
     return dataclasses.replace(
         nes,
-        tier=tier,
+        selectors=(selector,),
         inventory={
             **nes.inventory,
             **fixture_inventory(
@@ -6485,6 +7525,20 @@ def remaining_libretro_config(tier: str) -> NativeConfig:
             ),
         },
     )
+
+
+def missing_provider_fixture() -> dict[str, object]:
+    """Model the private-safe response for an absent declared render node."""
+    return {
+        "status": "unavailable",
+        "reason": "render-device-missing",
+        "failure": {
+            "operation": "provider-prerequisites",
+            "class": "FileNotFoundError",
+            "errno": errno.ENOENT,
+            "filename": "/dev/dri/fixture-missing",
+        },
+    }
 
 
 class DuckstationWorld(EmulatorWorld):
@@ -6500,8 +7554,33 @@ class DuckstationWorld(EmulatorWorld):
             "-vulkan" if renderer == "Vulkan" else ""
         )
 
+    @override
+    def inspection(self, request: dict[str, object]) -> dict[str, object]:
+        """Observe the modeled backend's private finite source-log filesystem."""
+        result = super().inspection(request)
+        container = record(result["container"])
+        host = record(container["HostConfig"])
+        host["Tmpfs"] = {
+            "/home/retro/.native-source-logs": (
+                "rw,noexec,nosuid,nodev,size=67108864,uid=1000,gid=1000,mode=0700"
+            )
+        }
+        container["HostConfig"] = host
+        result["container"] = container
+        return result
+
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Replace libretro inventory with the independent Qt backend inventory."""
+        if value["action"] == "provider-preflight":
+            self.requests.append(value)
+            # /dev/null models only the wire operands here. The separate child
+            # returns missed coverage, never GPU or renderer-provider proof.
+            devt = Path("/dev/null").stat().st_rdev
+            return {
+                "status": "available",
+                "device": {"major": os.major(devt), "minor": os.minor(devt)},
+                "sources": [{"source": str(FIXTURES), "kind": "fixture-only"}],
+            }
         result = super().request(value, timeout)
         if value["action"] == "integrity":
             inventory = record(result["inventory"])
@@ -6526,6 +7605,18 @@ class DuckstationWorld(EmulatorWorld):
         """Publish Qt-specific controller, renderer and BIOS observations."""
         result = super().evidence(request)
         files = record(result["files"])
+        files["source-log-containment.json"] = base64.b64encode(
+            json.dumps(
+                {
+                    "filesystem": "tmpfs",
+                    "capacity_bytes": 64 * 1024**2,
+                    "writer_directory": "/userdata/system/configs/duckstation",
+                    "resolved_directory": "/home/retro/.native-source-logs/duckstation",
+                    "rotated_logs": "same-filesystem",
+                }
+            ).encode()
+        ).decode()
+        result["files"] = files
         if "emulator-probe.json" not in files:
             return result
         report = record(
@@ -6537,8 +7628,38 @@ class DuckstationWorld(EmulatorWorld):
             backend="duckstation",
             core="duckstation",
         )
+        if self.failure == "missing-bios":
+            report = self._missing_bios_report(report)
+            for name in (
+                "stock-launcher-operation.json",
+                "launcher-output-private.json",
+                "emulator-before-exit.png",
+            ):
+                files.pop(name, None)
+        elif self.failure != "absence":
+            self.configure_duckstation(report)
+            termination = report.get("termination_observation")
+            if termination is not None:
+                files["emulator-launcher-exit.json"] = base64.b64encode(
+                    json.dumps(
+                        {
+                            "schema": 1,
+                            "case": self.case_name,
+                            "boundary": "launcher-exit",
+                            "observations": {"termination_observation": termination},
+                        }
+                    ).encode()
+                ).decode()
+                files["duckstation-source-log-private.json"] = base64.b64encode(
+                    json.dumps(
+                        {
+                            "schema": 1,
+                            **record(record(report["transition"])["emulator"]),
+                            "settlement": report["source_log_settlement"],
+                        }
+                    ).encode()
+                ).decode()
         if self.failure != "absence":
-            self._configure_duckstation(report)
             files["selection.json"] = base64.b64encode(
                 json.dumps(
                     {
@@ -6549,17 +7670,83 @@ class DuckstationWorld(EmulatorWorld):
                     }
                 ).encode(),
             ).decode()
+        if self.failure not in ("absence", "missing-bios"):
             self._damage_duckstation(report)
-            if self.failure == "missing-bios":
-                del files["emulator-before-exit.png"]
         files["emulator-probe.json"] = base64.b64encode(
             json.dumps(report).encode(),
         ).decode()
         result["files"] = files
         return result
 
-    def _configure_duckstation(self, report: dict[str, object]) -> None:
+    @staticmethod
+    def _missing_bios_report(report: dict[str, object]) -> dict[str, object]:
+        """Retain the prepared disc and an early refusal, with no launched actor."""
+        return {
+            **{
+                key: report[key]
+                for key in (
+                    "case",
+                    "system",
+                    "backend",
+                    "core",
+                    "assertions",
+                    "negative_control",
+                    "image_selection",
+                    "media",
+                    "stock_integrity",
+                    "cleanup",
+                )
+            },
+            "status": "failed",
+            "errors": ["Eligible disc requires operator PS1 BIOS"],
+            "prerequisites": {"bios": {"status": "missing"}},
+            "native_device_consumption": {"status": "untested"},
+        }
+
+    def configure_duckstation(self, report: dict[str, object]) -> None:
         """Replace libretro assumptions with independent standalone observations."""
+        termination = record(report["termination_observation"])
+        launcher = record(termination["launcher"])
+        supervisor = {"pid": 45, "start": 1}
+        proof = {
+            "mechanism": "linux-child-subreaper-waitid-echild",
+            "status": "natural",
+            "kernel_empty": True,
+            "report_eof": True,
+            "errno": None,
+            "observed_monotonic": 20.0,
+            "supervisor": {**supervisor, "code": 0},
+            "launcher": launcher,
+        }
+        termination.update(observed_monotonic=20.05, source_log_supervision=proof)
+        report["termination_observation"] = termination
+        mount = {"mount_id": "20", "capacity_bytes": 64 * 1024**2}
+        report["source_log_containment"] = mount
+        report["source_log_supervision"] = proof
+        report["launcher_operation"] = {
+            "pid": launcher["pid"],
+            "start": launcher["start"],
+            "supervisor": supervisor,
+            "status": "returned",
+            "process_coverage": "observed",
+        }
+        report["source_log_settlement"] = {
+            "status": "passed",
+            "writer_settled": True,
+            "read_eof": True,
+            **mount,
+            "initial_supervision": proof,
+            "supervision": proof,
+            "coverage": "observed",
+            "truncated": False,
+            "stream_kind": "regular-file",
+            "rotated_logs": "same-filesystem",
+            "completed_monotonic": 20.1,
+            "exit_deadline": 21.0,
+            "available_bytes": len(b"bounded owned observations"),
+            "writer_directory": "/userdata/system/configs/duckstation",
+            "resolved_directory": "/home/retro/.native-source-logs/duckstation",
+        }
         report["backend_identity"] = {
             "variant": "duckstation-qt",
             "reported_version": {
@@ -6636,6 +7823,7 @@ class DuckstationWorld(EmulatorWorld):
         display["exact_backend_loaded"] = True
         display.update(selected_disc_open=True, render_window=True, non_dialog=True)
         transition["stock_launch_display"] = display
+        transition["exit_deadline"] = 21.0
         report["transition"] = transition
 
     def _damage_duckstation(self, report: dict[str, object]) -> None:
@@ -6696,26 +7884,16 @@ class DuckstationWorld(EmulatorWorld):
                 ("transition", "stock_launch_display", "live"): False,
                 ("transition", "live_before_chord_seconds"): 0,
             },
-            "missing-bios": {
-                ("status",): "failed",
-                ("prerequisites",): {"bios": {"status": "missing"}},
-                ("native_device_consumption",): {"status": "untested"},
-                ("profile", "stock_controller_config_consumed"): False,
-                ("backend_identity",): MISSING_OBSERVATION,
-                ("chord",): MISSING_OBSERVATION,
-                ("transition",): MISSING_OBSERVATION,
-                ("termination_observation",): MISSING_OBSERVATION,
-            },
         }
         alter_observations(report, changes.get(self.failure, {}))
 
 
 def duckstation_config() -> NativeConfig:
     """Require the inventoried Qt executable and actual stock generator."""
-    nes = config("nes-smoke")
+    nes = config(("nes/fceumm",))
     return dataclasses.replace(
         nes,
-        tier="psx-smoke",
+        selectors=("duckstation/opengl",),
         inventory={
             path: metadata
             for path, metadata in {
@@ -6731,20 +7909,26 @@ def duckstation_config() -> NativeConfig:
 
 
 @pytest.mark.parametrize("diagnostic", ["none", "no-stream"])
-def test_duckstation_observed_exit_accepts_standalone_evidence(
+def test_duckstation_exit_observations_do_not_replace_provider_evidence(
     tmp_path: Path, diagnostic: str
 ) -> None:
-    """Qt/SDL evidence can pass without a libretro core or native keyboard FD."""
+    """Retain Qt/SDL exit observations without mistaking them for provider proof."""
     world = DuckstationWorld(FakeClock(), diagnostic)
     coordinator, report = execute(tmp_path, world, native_config=duckstation_config())
-    assert report["status"] == "passed"
+    assert report["status"] == "failed"
     assert report["full_frontend_receiver_gate"] is False
     rows = [record(row) for row in sequence(report["cases"])]
     assert len(rows) == 1
-    assert rows[0]["name"] == "psx-duckstation"
-    assert rows[0]["status"] == "passed"
-    assert record(report["counts"])["passed"] == 1
-    assert report["emulator_exit_coverage"] != "No emulator exit coverage"
+    assert rows[0]["case_id"] == "duckstation/opengl"
+    assert rows[0]["status"] == "failed"
+    assert rows[0]["behavior"] == "passed"
+    assert rows[0]["diagnostics"] == "failed"
+    assert record(report["counts"])["passed"] == 0
+    assert report["emulator_exit_coverage"] == "No emulator exit coverage"
+    assert any(
+        record(failure)["operation"] == "acquire-renderer-provider"
+        for failure in sequence(rows[0]["diagnostic_failures"])
+    )
     observed = record(rows[0]["report"])
     backend = record(observed["backend_identity"])
     assert backend["variant"] == "duckstation-qt"
@@ -6757,11 +7941,19 @@ def test_duckstation_observed_exit_accepts_standalone_evidence(
     }
     assert record(backend["package_source"])["version"] == "v0.1-7294"
     assert record(observed["native_device_consumption"])["pad_device"] == [13, 78]
-    private = coordinator.artifacts.path / "psx-duckstation-selection.json"
+    private = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "psx-duckstation-selection.json"
+    )
     assert private.stat().st_mode & 0o777 == 0o600
-    capture = coordinator.artifacts.path / "psx-duckstation-emulator-before-exit.png"
+    capture = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "psx-duckstation-emulator-before-exit.png"
+    )
     assert capture.is_file()
-    assert "private-title" not in json.dumps(report)
+    assert "private-title" not in json.dumps(public_summary(report))
     assert world.effects.index("release") < world.effects.index("stop_lobby")
     assert record(rows[0]["cleanup"])["state_removed"] is True
     assert world.effects[-1] == "remove_state"
@@ -6775,20 +7967,85 @@ def test_duckstation_only_media_absence_is_a_nonblocking_skip(
     world = DuckstationWorld(FakeClock(), condition)
     _, report = execute(tmp_path, world, native_config=duckstation_config())
     row = record(sequence(report["cases"])[0])
-    assert row["name"] == "psx-duckstation"
-    assert report["status"] == ("passed" if condition == "absence" else "failed")
-    assert row["status"] == ("skipped-no-media" if condition == "absence" else "failed")
+    assert row["case_id"] == "duckstation/opengl"
+    assert row["behavior"] == ("blocked" if condition == "absence" else "failed")
+    assert report["status"] == ("incomplete" if condition == "absence" else "failed")
+    assert row["status"] == ("blocked" if condition == "absence" else "failed")
     assert record(report["counts"])["passed"] == 0
-    assert record(report["counts"])["skipped-no-media"] == (
-        1 if condition == "absence" else 0
-    )
+    assert record(report["counts"])["blocked"] == (1 if condition == "absence" else 0)
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
     observed = record(row["report"])
     assert record(observed["native_device_consumption"])["status"] == "untested"
+    assert "launcher" not in sequence(row["reached_stages"])
+    assert "rendered" not in sequence(row["reached_stages"])
+    files = record(record(row["evidence"])["files"])
+    assert "provider-prerequisites.json" in files
+    assert "duckstation-provider-actor.json" not in files
+    assert "emulator-before-chord.json" not in files
     if condition == "missing-bios":
         assert record(record(observed["prerequisites"])["bios"])["status"] == "missing"
+        assert observed["status"] == "failed"
+        assert "selection.json" in files
+    else:
+        assert observed["status"] == "skipped-no-media"
+        assert "selection.json" not in files
     assert record(row["cleanup"])["state_removed"] is True
     assert world.effects[-1] == "remove_state"
+
+
+@pytest.mark.parametrize("damage", ["none", "untyped", "incomplete"])
+def test_duckstation_unavailable_provider_blocks_before_owned_actions(
+    tmp_path: Path, damage: str
+) -> None:
+    """Only a typed missing prerequisite blocks, and a later case still runs."""
+
+    class ProviderWorld(MatrixWorld):
+        """Alter only the original provider reply at the outer transport boundary."""
+
+        @override
+        def request(
+            self, value: dict[str, object], timeout: float
+        ) -> dict[str, object]:
+            """Model malformed data without altering the reservation or sibling."""
+            result = super().request(value, timeout)
+            if value["action"] != "provider-preflight":
+                return result
+            if damage == "untyped":
+                result["failure"] = {"class": "PermissionError", "errno": errno.EACCES}
+            elif damage == "incomplete":
+                return {"status": "available"}
+            return result
+
+    world = ProviderWorld(absent=True)
+    configuration = matrix_config(("duckstation/opengl", "xemu/stock"))
+    coordinator, report = execute(tmp_path, world, native_config=configuration)
+    duck, sibling = (record(row) for row in sequence(report["cases"]))
+    assert (duck["case_id"], sibling["case_id"]) == ("duckstation/opengl", "xemu/stock")
+    assert duck["status"] == ("blocked" if damage == "none" else "failed")
+    assert report["status"] == ("incomplete" if damage == "none" else "failed")
+    assert duck["report"] is None
+    assert duck["child_action_attempted"] is False
+    assert duck["cleanup"] == {"status": "passed", "allocation": "not-started"}
+    assert report["cleanup_complete"] is True
+    assert sibling["status"] == "blocked"
+    assert record(sibling["report"])["status"] == "skipped-no-media"
+    assert world.allocations == world.removals == ["xbox-xemu"]
+    assert world.requests.index(
+        next(item for item in world.requests if item["action"] == "provider-preflight")
+    ) < world.requests.index(
+        next(item for item in world.requests if item["action"] == "allocate")
+    )
+    if damage == "none":
+        failure = record(duck["original_failure"])
+        assert failure["message"] == (
+            "Required renderer-provider host view is unavailable: render-device-missing"
+        )
+        evidence = (
+            coordinator.artifacts.path
+            / text(duck["artifact_directory"])
+            / "psx-duckstation-provider-prerequisites.json"
+        )
+        assert json.loads(evidence.read_bytes()) == missing_provider_fixture()
 
 
 @pytest.mark.parametrize(
@@ -6815,8 +8072,9 @@ def test_duckstation_missing_or_mismatched_backend_evidence_fails(
     _, report = execute(tmp_path, world, native_config=duckstation_config())
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
-    assert row["name"] == "psx-duckstation"
+    assert row["case_id"] == "duckstation/opengl"
     assert row["status"] == "failed"
+    assert row["behavior"] == "failed"
     assert row["report"] is not None
     assert row["isolation"] is not None
     assert record(report["counts"])["passed"] == 0
@@ -6867,6 +8125,7 @@ class XemuWorld(EmulatorWorld):
                 del inventory[path]
             inventory.update(
                 fixture_inventory(
+                    "/usr/bin/emulatorlauncher",
                     "/usr/bin/xemu",
                     "/usr/lib/libSDL3.so.0.4.2",
                     "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuGenerator.py",
@@ -6889,8 +8148,7 @@ class XemuWorld(EmulatorWorld):
         )
         report.update(case="xbox-xemu", system="xbox", backend="xemu", core="xemu")
         if self.failure != "absence":
-            self._configure_xemu_inputs(report)
-            self._configure_xemu_transition(report)
+            self.configure_xemu(report)
             files["selection.json"] = base64.b64encode(
                 json.dumps(
                     {
@@ -6907,6 +8165,11 @@ class XemuWorld(EmulatorWorld):
         ).decode()
         result["files"] = files
         return result
+
+    def configure_xemu(self, report: dict[str, object]) -> None:
+        """Add the Xbox-specific input and lifecycle observations to a probe."""
+        self._configure_xemu_inputs(report)
+        self._configure_xemu_transition(report)
 
     def _configure_xemu_inputs(self, report: dict[str, object]) -> None:
         """Provide independently pinned executable, firmware and SDL3 inputs."""
@@ -7118,25 +8381,23 @@ class XemuWorld(EmulatorWorld):
 
 
 def xemu_config() -> NativeConfig:
-    """Pin an independent stock inventory, retaining common pad-discovery SDL2."""
-    nes = config("nes-smoke")
+    """Pin xemu and shared input sources without constructing an unrelated NES case."""
+    stock = StockContract(LEGACY_SELECTION)
+    base = config(("xemu/stock",))
     return dataclasses.replace(
-        nes,
-        tier="xbox-smoke",
+        base,
         inventory={
-            path: metadata
-            for path, metadata in {
-                **nes.inventory,
-                **fixture_inventory(
-                    "/usr/bin/xemu",
-                    "/usr/lib/libSDL3.so.0.4.2",
-                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuGenerator.py",
-                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuConfig.py",
-                    "/usr/lib/python3.12/site-packages/configgen/generators/xemu/xemuPaths.py",
-                    "/usr/share/xemu/data/xbox_hdd.qcow2",
-                ),
-            }.items()
-            if path != "/usr/bin/retroarch" and "/libretro/" not in path
+            **base.inventory,
+            **fixture_inventory(
+                "/opt/gow-full-x86/suite-gamepad.json",
+                "/opt/gow-full-x86/suite-es-input.cfg",
+                stock.launcher,
+                stock.launcher_source,
+                "/usr/bin/udevadm",
+                stock.sdl2,
+                "/lib/libudev.so.1.6.3",
+                *emulator_case("xbox-xemu").inventory_paths(LEGACY_SELECTION),
+            ),
         },
     )
 
@@ -7152,7 +8413,7 @@ def test_xemu_observed_exit_retains_its_own_standalone_evidence(
     assert report["full_frontend_receiver_gate"] is False
     rows = [record(row) for row in sequence(report["cases"])]
     assert len(rows) == 1
-    assert rows[0]["name"] == "xbox-xemu"
+    assert rows[0]["case_id"] == "xemu/stock"
     assert rows[0]["status"] == "passed"
     assert record(report["counts"])["passed"] == 1
     observed = record(rows[0]["report"])
@@ -7179,11 +8440,19 @@ def test_xemu_observed_exit_retains_its_own_standalone_evidence(
         == media_reference
     )
     assert report["emulator_exit_coverage"] != "No emulator exit coverage"
-    assert (coordinator.artifacts.path / "xbox-xemu-emulator-before-exit.png").is_file()
-    private = coordinator.artifacts.path / "xbox-xemu-selection.json"
+    assert (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "xbox-xemu-emulator-before-exit.png"
+    ).is_file()
+    private = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "xbox-xemu-selection.json"
+    )
     assert private.stat().st_mode & 0o777 == 0o600
     assert json.loads(private.read_text())["identity"] == media_reference
-    assert "private-xbox-disc" not in json.dumps(report)
+    assert "private-xbox-disc" not in json.dumps(public_summary(report))
     assert world.effects.index("release") < world.effects.index("stop_lobby")
     assert record(rows[0]["cleanup"])["state_removed"] is True
 
@@ -7248,13 +8517,15 @@ def test_xemu_media_absence_is_nonblocking_and_never_exit_coverage(
     world = XemuWorld(FakeClock(), "absence")
     _, report = execute(tmp_path, world, native_config=xemu_config())
     row = record(sequence(report["cases"])[0])
-    assert report["status"] == "passed"
-    assert row["name"] == "xbox-xemu"
-    assert row["status"] == "skipped-no-media"
+    assert report["status"] == "incomplete"
+    assert row["case_id"] == "xemu/stock"
+    assert row["status"] == "blocked"
     assert record(report["counts"])["passed"] == 0
-    assert record(report["counts"])["skipped-no-media"] == 1
+    assert record(report["counts"])["blocked"] == 1
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
-    consumption = record(record(row["report"])["native_device_consumption"])
+    probe = record(row["report"])
+    assert probe["status"] == "skipped-no-media"
+    consumption = record(probe["native_device_consumption"])
     assert consumption["status"] == "untested"
     assert record(row["cleanup"])["state_removed"] is True
 
@@ -7301,9 +8572,13 @@ def test_xemu_xiso_structure_accepts_supported_extents_on_stock_media_routes(
         record(record(row["report"])["transition"])["stock_launch_display"]
     )
     assert display["disc_format"] == world.disc_format
-    private = coordinator.artifacts.path / "xbox-xemu-selection.json"
+    private = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "xbox-xemu-selection.json"
+    )
     assert json.loads(private.read_text())["entry"] == world.selection_entry
-    assert "private-xbox-disc" not in json.dumps(report)
+    assert "private-xbox-disc" not in json.dumps(public_summary(report))
     assert record(row["cleanup"])["state_removed"] is True
 
 
@@ -7456,7 +8731,7 @@ def test_xemu_eligible_backend_or_prerequisite_failure_cannot_pass_or_skip(
     _, report = execute(tmp_path, world, native_config=xemu_config())
     row = record(sequence(report["cases"])[0])
     assert report["status"] == "failed"
-    assert row["name"] == "xbox-xemu"
+    assert row["case_id"] == "xemu/stock"
     assert row["status"] == "failed"
     assert row["report"] is not None
     assert row["isolation"] is not None
@@ -7468,33 +8743,35 @@ def test_xemu_eligible_backend_or_prerequisite_failure_cannot_pass_or_skip(
 
 
 @pytest.mark.parametrize(
-    ("tier", "system", "core"),
+    ("selector", "system", "core"),
     [
-        ("snes-smoke", "snes", "snes9x"),
-        ("megadrive-smoke", "megadrive", "genesisplusgx"),
-        ("atari2600-smoke", "atari2600", "stella"),
+        ("snes/snes9x", "snes", "snes9x"),
+        ("megadrive/genesisplusgx", "megadrive", "genesisplusgx"),
+        ("atari2600/stella", "atari2600", "stella"),
     ],
 )
 def test_remaining_libretro_smoke_retains_only_selected_observed_exit(
-    tmp_path: Path, tier: str, system: str, core: str
+    tmp_path: Path, selector: str, system: str, core: str
 ) -> None:
     """A selected backend gets its own accepted evidence, never NES coverage."""
     world = RemainingLibretroWorld(FakeClock(), system, core)
-    _, report = execute(tmp_path, world, native_config=remaining_libretro_config(tier))
+    _, report = execute(
+        tmp_path, world, native_config=remaining_libretro_config(selector)
+    )
     assert report["status"] == "passed"
     assert report["full_frontend_receiver_gate"] is False
     rows = [record(row) for row in sequence(report["cases"])]
     assert len(rows) == 1
     row = rows[0]
-    assert row["name"] == system + "-" + core
+    assert row["case_id"] == selector
     assert row["status"] == "passed"
     assert record(row["report"])["core"] == core
     assert record(report["counts"])["passed"] == 1
     assert report["emulator_exit_coverage"] != "No emulator exit coverage"
-    output = tmp_path / "output" / ("1" * 32)
+    output = tmp_path / "output" / ("1" * 32) / str(row["artifact_directory"])
     assert (output / (system + "-" + core + "-emulator-before-exit.png")).is_file()
     assert not (output / "nes-fceumm-emulator-before-exit.png").exists()
-    assert "private-title" not in json.dumps(report)
+    assert "private-title" not in json.dumps(public_summary(report))
     assert world.effects.index("release") < world.effects.index("stop_lobby")
     assert record(row["cleanup"])["state_removed"] is True
     assert world.effects.count("create") == 1
@@ -7502,24 +8779,26 @@ def test_remaining_libretro_smoke_retains_only_selected_observed_exit(
 
 
 @pytest.mark.parametrize(
-    ("tier", "system", "core"),
+    ("selector", "system", "core"),
     [
-        ("snes-smoke", "snes", "snes9x"),
-        ("megadrive-smoke", "megadrive", "genesisplusgx"),
-        ("atari2600-smoke", "atari2600", "stella"),
+        ("snes/snes9x", "snes", "snes9x"),
+        ("megadrive/genesisplusgx", "megadrive", "genesisplusgx"),
+        ("atari2600/stella", "atari2600", "stella"),
     ],
 )
 def test_remaining_libretro_absence_never_claims_exit_or_native_consumption(
-    tmp_path: Path, tier: str, system: str, core: str
+    tmp_path: Path, selector: str, system: str, core: str
 ) -> None:
     """Only the selected row skips, without borrowing another core's success."""
     world = RemainingLibretroWorld(FakeClock(), system, core, "absence")
-    _, report = execute(tmp_path, world, native_config=remaining_libretro_config(tier))
-    assert report["status"] == "passed"
+    _, report = execute(
+        tmp_path, world, native_config=remaining_libretro_config(selector)
+    )
+    assert report["status"] == "incomplete"
     rows = [record(row) for row in sequence(report["cases"])]
     assert len(rows) == 1
-    assert rows[0]["name"] == system + "-" + core
-    assert rows[0]["status"] == "skipped-no-media"
+    assert rows[0]["case_id"] == selector
+    assert rows[0]["status"] == "blocked"
     assert record(report["counts"])["passed"] == 0
     assert record(report["counts"])["skipped-no-media"] == 1
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
@@ -7530,29 +8809,31 @@ def test_remaining_libretro_absence_never_claims_exit_or_native_consumption(
 
 
 @pytest.mark.parametrize(
-    ("tier", "system", "core", "failure"),
+    ("selector", "system", "core", "failure"),
     [
-        ("snes-smoke", "snes", "snes9x", "other-system"),
-        ("snes-smoke", "snes", "snes9x", "wrong-case-absence"),
-        ("snes-smoke", "snes", "snes9x", "other-backend-core"),
-        ("megadrive-smoke", "megadrive", "genesisplusgx", "other-core"),
-        ("megadrive-smoke", "megadrive", "genesisplusgx", "other-backend-info"),
-        ("atari2600-smoke", "atari2600", "stella", "other-case"),
-        ("atari2600-smoke", "atari2600", "stella", "unopened-final"),
-        ("snes-smoke", "snes", "snes9x", "launcher-error"),
-        ("megadrive-smoke", "megadrive", "genesisplusgx", "cleanup-forced"),
-        ("atari2600-smoke", "atari2600", "stella", "no-chord"),
+        ("snes/snes9x", "snes", "snes9x", "other-system"),
+        ("snes/snes9x", "snes", "snes9x", "wrong-case-absence"),
+        ("snes/snes9x", "snes", "snes9x", "other-backend-core"),
+        ("megadrive/genesisplusgx", "megadrive", "genesisplusgx", "other-core"),
+        ("megadrive/genesisplusgx", "megadrive", "genesisplusgx", "other-backend-info"),
+        ("atari2600/stella", "atari2600", "stella", "other-case"),
+        ("atari2600/stella", "atari2600", "stella", "unopened-final"),
+        ("snes/snes9x", "snes", "snes9x", "launcher-error"),
+        ("megadrive/genesisplusgx", "megadrive", "genesisplusgx", "cleanup-forced"),
+        ("atari2600/stella", "atari2600", "stella", "no-chord"),
     ],
 )
 def test_remaining_libretro_eligible_failure_cannot_pass_or_become_media_skip(
-    tmp_path: Path, tier: str, system: str, core: str, failure: str
+    tmp_path: Path, selector: str, system: str, core: str, failure: str
 ) -> None:
     """Valid receiver/profile evidence cannot repair wrong consumers or exit."""
     world = RemainingLibretroWorld(FakeClock(), system, core, failure)
-    _, report = execute(tmp_path, world, native_config=remaining_libretro_config(tier))
+    _, report = execute(
+        tmp_path, world, native_config=remaining_libretro_config(selector)
+    )
     assert report["status"] == "failed"
     row = record(sequence(report["cases"])[0])
-    assert row["name"] == system + "-" + core
+    assert row["case_id"] == selector
     assert row["status"] == "failed"
     assert row["report"] is not None
     assert row["isolation"] is not None
@@ -7566,25 +8847,27 @@ def test_remaining_libretro_eligible_failure_cannot_pass_or_become_media_skip(
 
 
 @pytest.mark.parametrize(
-    ("tier", "case"),
+    ("selector", "case"),
     [
-        ("snes-smoke", "snes-snes9x"),
-        ("megadrive-smoke", "megadrive-genesisplusgx"),
-        ("atari2600-smoke", "atari2600-stella"),
+        ("snes/snes9x", "snes-snes9x"),
+        ("megadrive/genesisplusgx", "megadrive-genesisplusgx"),
+        ("atari2600/stella", "atari2600-stella"),
     ],
 )
 def test_remaining_libretro_plan_is_separate_and_target_independent(
-    tier: str,
+    selector: str,
     case: str,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The real CLI advertises one implemented subset without remote permission."""
     monkeypatch.delenv("BATOCERA_GOW_SSH_TARGET", raising=False)
-    assert main(["plan", "--tier", tier]) == 0
+    assert main(["list", selector]) == 0
     plan = record(json.loads(capsys.readouterr().out))
-    assert plan["requested_cases"] == [case]
-    assert plan["receiver_checks"] == []
+    declarations = sequence(plan["cases"])
+    assert len(declarations) == 1
+    assert record(declarations[0])["id"] == selector
+    assert record(declarations[0])["legacy_name"] == case
     assert plan["native_effects"] is False
 
 
@@ -7592,7 +8875,7 @@ def test_remaining_libretro_refuses_another_system_reproduction_before_run() -> 
     """A NES selection cannot start a SNES lifecycle or be treated as absence."""
     with pytest.raises(NativeError, match="Reproduction system"):
         dataclasses.replace(
-            remaining_libretro_config("snes-smoke"),
+            remaining_libretro_config("snes/snes9x"),
             selection={"schema": 1, "system": "nes", "entry": "nes/private-title.nes"},
         )
 
@@ -7603,11 +8886,12 @@ def test_nes_smoke_keeps_native_evidence_and_cleanup_separate(
 ) -> None:
     """Observed exit passes without log classification or a replacement frontend."""
     world = EmulatorWorld(FakeClock(), diagnostic)
-    _, report = execute(tmp_path, world, tier="nes-smoke")
+    _, report = execute(tmp_path, world, selectors=("nes/fceumm",))
     assert report["status"] == "passed"
     assert report["full_frontend_receiver_gate"] is False
     assert record(report["counts"])["passed"] == 1
-    assert "private-title" not in json.dumps(report)
+    assert "private-title" not in json.dumps(public_summary(report))
+    assert world.effects.count("input") == 1
     assert world.effects.index("release") < world.effects.index("stop_lobby")
     assert world.effects[-1] == "remove_state"
 
@@ -7617,8 +8901,8 @@ def test_nes_media_absence_is_nonblocking_but_never_exit_coverage(
 ) -> None:
     """NES absence cannot contribute emulator exit coverage."""
     world = EmulatorWorld(FakeClock(), "absence")
-    _, report = execute(tmp_path, world, tier="nes-smoke")
-    assert report["status"] == "passed"
+    _, report = execute(tmp_path, world, selectors=("nes/fceumm",))
+    assert report["status"] == "incomplete"
     assert record(report["counts"])["passed"] == 0
     assert record(report["counts"])["skipped-no-media"] == 1
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
@@ -7626,9 +8910,9 @@ def test_nes_media_absence_is_nonblocking_but_never_exit_coverage(
 
 
 @pytest.mark.parametrize(
-    ("tier", "failure"),
+    ("selector", "failure"),
     [
-        ("nes-smoke", failure)
+        ("nes/fceumm", failure)
         for failure in (
             "wrong-process",
             "forced",
@@ -7658,7 +8942,7 @@ def test_nes_media_absence_is_nonblocking_but_never_exit_coverage(
         )
     ]
     + [
-        (tier, failure)
+        (selector, failure)
         for failure in (
             "no-chord",
             "unreleased-chord",
@@ -7669,18 +8953,18 @@ def test_nes_media_absence_is_nonblocking_but_never_exit_coverage(
             "cleanup-forced",
             "capture-loss",
         )
-        for tier in ("psx-smoke", "xbox-smoke")
+        for selector in ("duckstation/opengl", "xemu/stock")
     ],
 )
 def test_incomplete_emulator_evidence_fails_and_still_cleans_owned_state(
-    tmp_path: Path, tier: str, failure: str
+    tmp_path: Path, selector: str, failure: str
 ) -> None:
     """Each backend rejects incomplete evidence while retaining owned cleanup."""
     world: EmulatorWorld
-    if tier == "nes-smoke":
+    if selector == "nes/fceumm":
         world = EmulatorWorld(FakeClock(), failure)
-        selected_config = config("nes-smoke")
-    elif tier == "psx-smoke":
+        selected_config = config(("nes/fceumm",))
+    elif selector == "duckstation/opengl":
         world = DuckstationWorld(FakeClock(), failure)
         selected_config = duckstation_config()
     else:
@@ -7707,7 +8991,7 @@ def test_nes_integrity_mismatch_prevents_selection_seed_and_input(
     """Independent file observations must reject incompatible expected inventory."""
     world = EmulatorWorld(FakeClock())
     world.reproducing = True
-    configuration = config("nes-smoke")
+    configuration = config(("nes/fceumm",))
     inventory = dict(configuration.inventory)
     if mismatch == "changed":
         inventory["/usr/bin/retroarch"] = {"size": 999}
@@ -7733,7 +9017,7 @@ def test_nes_integrity_mismatch_prevents_selection_seed_and_input(
 def test_media_mount_failure_prevents_eligibility_and_input(tmp_path: Path) -> None:
     """Writable content mounts prevent eligibility checks and native input."""
     world = EmulatorWorld(FakeClock(), "writable-media")
-    _, report = execute(tmp_path, world, tier="nes-smoke")
+    _, report = execute(tmp_path, world, selectors=("nes/fceumm",))
     assert report["status"] == "failed"
     assert "input" not in world.effects
     assert world.effects[-1] == "remove_state"
@@ -7746,7 +9030,7 @@ def test_reproduction_is_seeded_only_after_inspection_and_before_input(
     world = EmulatorWorld(FakeClock())
     world.reproducing = True
     configuration = dataclasses.replace(
-        config("nes-smoke"),
+        config(("nes/fceumm",)),
         selection={"schema": 1, "system": "nes", "entry": "nes/private-title.nes"},
     )
     _, report = execute(tmp_path, world, native_config=configuration)
@@ -7799,13 +9083,35 @@ def test_private_reproduction_reader_refuses_unsafe_files(
 def test_failed_probe_keeps_already_published_private_selection(tmp_path: Path) -> None:
     """Final probe loss does not discard the already published private selection."""
     world = EmulatorWorld(FakeClock(), "report-loss")
-    coordinator, report = execute(tmp_path, world, tier="nes-smoke")
+    coordinator, report = execute(tmp_path, world, selectors=("nes/fceumm",))
     assert report["status"] == "failed"
     assert world.effects[-1] == "remove_state"
-    private = coordinator.artifacts.path / "nes-fceumm-selection.json"
+    private = (
+        coordinator.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / "nes-fceumm-selection.json"
+    )
     assert record(json.loads(private.read_text()))["entry"] == "nes/private-title.nes"
     assert private.stat().st_mode & 0o777 == 0o600
-    assert "private-title" not in json.dumps(report)
+    assert "private-title" not in json.dumps(public_summary(report))
+
+
+class InterruptedEmulatorTeardown(EmulatorProbe):
+    """Inject distinct startup and teardown failures around real publication."""
+
+    @override
+    def run(self) -> None:
+        """Fail before an emulator is pinned, with an original private operand."""
+        self.boundary = "emulator-startup"
+        message = "Original startup test failure"
+        raise OSError(errno.EIO, message, "private-startup-operand")
+
+    @override
+    def close(self) -> list[str]:
+        """Interrupt teardown and make the final report's exclusive write fail."""
+        (self.directory / "emulator-probe.json.partial").touch(mode=0o600)
+        message = "Secondary teardown test failure"
+        raise OSError(errno.EBUSY, message)
 
 
 class FilesystemEmulatorWorld(EmulatorWorld):
@@ -7819,6 +9125,28 @@ class FilesystemEmulatorWorld(EmulatorWorld):
         self.root, self.report_failure = root, report_failure
         self.state: OwnedState | None = None
         self.published: bool = False
+
+    def _publish_damaged_evidence(self, directory: Path) -> None:
+        """Publish the selected bad report or replace the failure capture."""
+        if self.report_failure == "malformed":
+            resources.publish_bytes(directory / "emulator-probe.json", b"{broken")
+        elif self.report_failure == "unsafe-report":
+            (directory / "emulator-probe.json").symlink_to("absent-target")
+        elif self.report_failure in ("symlink", "hardlink", "public", "fifo"):
+            capture = directory / "emulator-failure.png"
+            capture.unlink()
+            foreign = self.root / "foreign.png"
+            foreign.write_bytes(fixture_png())
+            foreign.chmod(0o600)
+            if self.report_failure == "symlink":
+                capture.symlink_to(foreign)
+            elif self.report_failure == "hardlink":
+                os.link(foreign, capture)
+            elif self.report_failure == "fifo":
+                os.mkfifo(capture, 0o600)
+            else:
+                capture.write_bytes(fixture_png())
+                capture.chmod(0o644)
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Use actual helper collection and owned removal around modeled input."""
@@ -7839,10 +9167,14 @@ class FilesystemEmulatorWorld(EmulatorWorld):
                 os.getgid(),
             )
             pin = self.state.allocate()
-            resources.publish_json(
-                self.state.path / ".native-evidence/startup.json",
-                {"uid": 1000, "gid": 1000},
-            )
+            directory = self.state.path / ".native-evidence"
+            if self.report_failure == "missing":
+                assert execute_probe(InterruptedEmulatorTeardown(directory)) == 1
+                assert not (directory / "emulator-probe.json").exists()
+            else:
+                resources.publish_json(
+                    directory / "startup.json", {"uid": 1000, "gid": 1000}
+                )
             return {"pin": pin}
         if action == "lease" and not self.published:
             assert self.state is not None
@@ -7851,7 +9183,10 @@ class FilesystemEmulatorWorld(EmulatorWorld):
                 directory / "emulator-before-exit.png", fixture_png()
             )
             resources.publish_bytes(directory / "emulator-failure.png", fixture_png())
-            diagnostics.publish_selected_log(directory, ["owned failure observation"])
+            if self.report_failure != "missing":
+                diagnostics.publish_selected_log(
+                    directory, ["owned failure observation"]
+                )
             resources.publish_json(
                 directory / "emulator-chord-released.json",
                 {
@@ -7868,23 +9203,7 @@ class FilesystemEmulatorWorld(EmulatorWorld):
             # owned files are not selected evidence, even if they are valid PNGs.
             (directory / "emulator-failure.png.partial").write_bytes(fixture_png()[:30])
             (directory / "render-sample.png").write_bytes(fixture_png())
-            if self.report_failure == "malformed":
-                resources.publish_bytes(directory / "emulator-probe.json", b"{broken")
-            elif self.report_failure in ("symlink", "hardlink", "public", "fifo"):
-                capture = directory / "emulator-failure.png"
-                capture.unlink()
-                foreign = self.root / "foreign.png"
-                foreign.write_bytes(fixture_png())
-                foreign.chmod(0o600)
-                if self.report_failure == "symlink":
-                    capture.symlink_to(foreign)
-                elif self.report_failure == "hardlink":
-                    os.link(foreign, capture)
-                elif self.report_failure == "fifo":
-                    os.mkfifo(capture, 0o600)
-                else:
-                    capture.write_bytes(fixture_png())
-                    capture.chmod(0o644)
+            self._publish_damaged_evidence(directory)
             self.published = True
         elif action == "remove_state":
             assert self.state is not None
@@ -7892,13 +9211,13 @@ class FilesystemEmulatorWorld(EmulatorWorld):
         return result
 
 
-@pytest.mark.parametrize("report_failure", ["missing", "malformed"])
+@pytest.mark.parametrize("report_failure", ["missing", "malformed", "unsafe-report"])
 def test_complete_failure_captures_survive_missing_report_and_real_owned_cleanup(
     tmp_path: Path, report_failure: str
 ) -> None:
-    """Neither report loss nor JSON failure discards other complete evidence."""
+    """Missing, corrupt or unsafe final proof cannot discard safe sibling bytes."""
     world = FilesystemEmulatorWorld(tmp_path, report_failure)
-    coordinator, report = execute(tmp_path, world, tier="nes-smoke")
+    coordinator, report = execute(tmp_path, world, selectors=("nes/fceumm",))
     assert report["status"] == "failed"
     assert record(report["counts"])["passed"] == 0
     case = record(sequence(report["cases"])[0])
@@ -7907,8 +9226,9 @@ def test_complete_failure_captures_survive_missing_report_and_real_owned_cleanup
     assert record(case["cleanup"])["status"] == "passed"
     assert world.state is not None
     assert not world.state.path.exists()
+    assert world.effects.count("input") == 1
     assert world.effects[-1] == "remove_state"
-    output = coordinator.artifacts.path
+    output = coordinator.artifacts.path / str(case["artifact_directory"])
     for name in ("emulator-before-exit.png", "emulator-failure.png"):
         path = output / ("nes-fceumm-" + name)
         assert path.read_bytes() == fixture_png()
@@ -7919,6 +9239,28 @@ def test_complete_failure_captures_survive_missing_report_and_real_owned_cleanup
         "incomplete"
     )
     assert boundary.stat().st_mode & 0o777 == 0o600
+    if report_failure == "missing":
+        assert "Completed owned container lacks its final report" in sequence(
+            case["errors"]
+        )
+        for name in ("failure", "cleanup-start"):
+            checkpoint_path = output / f"nes-fceumm-emulator-{name}.json"
+            checkpoint = record(json.loads(checkpoint_path.read_bytes()))
+            assert checkpoint["status"] == "incomplete"
+            assert checkpoint["boundary"] == name
+            assert record(checkpoint["observations"])["original_failure"] == {
+                "operation": "emulator-startup",
+                "class": "OSError",
+                "errno": errno.EIO,
+                "message": "[Errno 5] Original startup test failure: "
+                "'private-startup-operand'",
+            }
+            assert checkpoint_path.stat().st_mode & 0o777 == 0o600
+        assert not (output / "nes-fceumm-emulator-cleanup-returned.json").exists()
+        assert "private-startup-operand" not in json.dumps(public_summary(report))
+        selected_log = (output / "nes-fceumm-selected.log").read_text(encoding="utf-8")
+        assert "Owned emulator cleanup did not complete" in selected_log
+        assert "private-startup-operand" not in selected_log
     assert not any(
         ".partial" in path.name or "render-sample" in path.name
         for path in output.iterdir()
@@ -7931,7 +9273,7 @@ def test_unsafe_capture_is_not_read_and_does_not_discard_safe_owned_evidence(
 ) -> None:
     """An unsafe capture is refused without losing other complete owned evidence."""
     world = FilesystemEmulatorWorld(tmp_path, unsafe)
-    coordinator, report = execute(tmp_path, world, tier="nes-smoke")
+    coordinator, report = execute(tmp_path, world, selectors=("nes/fceumm",))
     assert report["status"] == "failed"
     case = record(sequence(report["cases"])[0])
     assert any(
@@ -7942,7 +9284,7 @@ def test_unsafe_capture_is_not_read_and_does_not_discard_safe_owned_evidence(
     assert world.state is not None
     assert not world.state.path.exists()
     assert (tmp_path / "foreign.png").read_bytes() == fixture_png()
-    output = coordinator.artifacts.path
+    output = coordinator.artifacts.path / str(case["artifact_directory"])
     assert (
         output / "nes-fceumm-emulator-before-exit.png"
     ).read_bytes() == fixture_png()
@@ -7968,22 +9310,33 @@ def test_duckstation_variants_require_their_own_active_mode_and_correction(
     failure: str,
 ) -> None:
     """Each renderer needs its own active mode and applicable visual correction."""
-    world = DuckstationWorld(FakeClock(), failure, renderer)
+    world = DuckstationWorld(clock=FakeClock(), failure=failure, renderer=renderer)
     native_config = dataclasses.replace(
         duckstation_config(),
-        tier="psx-vulkan-smoke" if renderer == "Vulkan" else "psx-smoke",
+        selectors=(
+            "duckstation/vulkan" if renderer == "Vulkan" else "duckstation/opengl",
+        ),
     )
     coordinator, report = execute(tmp_path, world, native_config=native_config)
     row = record(sequence(report["cases"])[0])
-    assert report["status"] == ("passed" if failure == "none" else "failed")
-    assert row["name"] == (
-        "psx-duckstation-vulkan" if renderer == "Vulkan" else "psx-duckstation"
+    assert report["status"] == "failed"
+    assert row["case_id"] == (
+        "duckstation/vulkan" if renderer == "Vulkan" else "duckstation/opengl"
     )
-    assert row["status"] == ("passed" if failure == "none" else "failed")
+    assert row["status"] == "failed"
+    assert row["behavior"] == ("passed" if failure == "none" else "failed")
+    assert row["diagnostics"] == "failed"
+    if failure != "none":
+        assert any(
+            "selected/active renderer or Qt correction evidence differs" in text(error)
+            for error in sequence(row["errors"])
+        )
     assert record(row["cleanup"])["status"] == "passed"
     assert world.effects[-1] == "remove_state"
     assert (
-        coordinator.artifacts.path / (str(row["name"]) + "-selection.json")
+        coordinator.artifacts.path
+        / str(row["artifact_directory"])
+        / (str(row["legacy_name"]) + "-selection.json")
     ).is_file()
 
 
@@ -8010,15 +9363,9 @@ def test_native_duckstation_renderer_requires_its_actual_wayland_contract(
     selected = "Vulkan" if active == "Vulkan" else "OpenGL"
     clock = FakeClock()
     world = DuckstationWorld(clock, renderer=selected)
-    probe: dict[str, object] = {
-        "case": world.case_name,
-        "profile": {"guid": "03" * 16},
-        "transition": {
-            "emulator": {"pid": 123, "start": 100},
-            "stock_launch_display": {"exact_core_loaded": True},
-        },
-    }
-    world._configure_duckstation(probe)  # noqa: SLF001 - create fixture wire evidence before public renderer refusal controls.
+    probe = world.passing_report([])
+    probe["case"] = world.case_name
+    world.configure_duckstation(probe)
     backend = record(probe["backend_identity"])
     backend["package_source"] = None
     probe["backend_identity"] = backend
@@ -8130,13 +9477,27 @@ def test_full_matrix_keeps_absent_media_separate_from_failed_run_evidence() -> N
     assert record(result["counts"])["passed"] == 2
 
 
-def matrix_config(tier: str = "regression") -> NativeConfig:
+def matrix_config(
+    selectors: tuple[str, ...] = (
+        "frontend/full",
+        "transport/lifecycle",
+        "nes/fceumm",
+        "snes/snes9x",
+        "megadrive/genesisplusgx",
+        "atari2600/stella",
+        "duckstation/opengl",
+        "duckstation/vulkan",
+        "xemu/stock",
+        "mrboom/x11",
+        "xenia/canary",
+    ),
+) -> NativeConfig:
     """Combine independent installed-inventory fixtures without native claims."""
     return dataclasses.replace(
-        config("nes-smoke"),
-        tier=tier,
+        config(("nes/fceumm",)),
+        selectors=selectors,
         inventory={
-            **remaining_libretro_config("snes-smoke").inventory,
+            **remaining_libretro_config("snes/snes9x").inventory,
             **duckstation_config().inventory,
             **xemu_config().inventory,
             **fixture_inventory(
@@ -8172,12 +9533,24 @@ class MatrixWorld(World):
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Dispatch sequential modeled owners without sharing owned case state."""
         action = text(value["action"])
+        if action == "provider-preflight":
+            self.requests.append(value)
+            return missing_provider_fixture()
         if action == "allocate":
             self._allocate_case(value)
         if action == "create" and isinstance(self.current, EmulatorWorld):
             runner = record(record(value["payload"])["runner"])
             self.current.reproducing = "GOW_EMULATOR_REPRODUCE=1" in sequence(
                 runner["env"]
+            )
+            self.current.negative_control = next(
+                (
+                    item.removeprefix("GOW_EMULATOR_NEGATIVE_CONTROL=")
+                    for item in sequence(runner["env"])
+                    if isinstance(item, str)
+                    and item.startswith("GOW_EMULATOR_NEGATIVE_CONTROL=")
+                ),
+                "none",
             )
         if action == "verify_qualified":
             assert self.current is not None
@@ -8216,7 +9589,7 @@ class MatrixWorld(World):
         assert len(self.allocations) == len(self.removals), (
             "previous owner still exists"
         )
-        name = text(value["case_id"])[33:]
+        name = text(value["case_id"]).split("-", 2)[2]
         self.allocations.append(name)
         failure = (
             "wrong-process"
@@ -8240,6 +9613,7 @@ class MatrixWorld(World):
             self.current = XemuWorld(self.clock, failure)
         else:
             self.current = World(self.clock)
+        self.current.debug = self.debug
         self.current.effects = self.effects
         self.current.requests = self.requests
         if self.unsafe_cleanup or name == self.cleanup_failure_case:
@@ -8377,17 +9751,27 @@ def test_full_regression_runs_all_owners_and_honest_zero_media_coverage(
     _, report = execute(tmp_path, world, native_config=matrix_config())
     assert report["status"] == "failed"
     assert report["full_regression_gate"] is False
-    rows = {record(row)["name"]: record(row) for row in sequence(report["cases"])}
-    assert rows["frontend"]["status"] == "passed"
-    assert rows["receivers"]["status"] == "passed"
+    rows = {record(row)["case_id"]: record(row) for row in sequence(report["cases"])}
+    assert rows["frontend/full"]["status"] == "visual review pending"
+    assert rows["transport/lifecycle"]["status"] == "passed"
     assert report["full_frontend_receiver_gate"] is False
     assert all(
-        rows[case.identifier]["status"] == "skipped-no-media"
-        for case in LEGACY_CASES
-        if case.system not in ("mrboom", "xbox360")
+        rows[identifier]["status"] == "blocked"
+        for identifier in (
+            "nes/fceumm",
+            "snes/snes9x",
+            "megadrive/genesisplusgx",
+            "atari2600/stella",
+            "duckstation/opengl",
+            "duckstation/vulkan",
+            "xemu/stock",
+        )
     )
-    assert rows["mrboom-mrboom"]["status"] != "skipped-no-media"
-    assert rows["xbox360-xenia-canary"]["status"] != "passed"
+    assert rows["mrboom/x11"]["status"] != "blocked"
+    assert rows["xenia/canary"]["status"] != "passed"
+    for identifier in ("duckstation/opengl", "duckstation/vulkan"):
+        assert rows[identifier]["report"] is None
+        assert rows[identifier]["child_action_attempted"] is False
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
     assert (
         world.allocations
@@ -8395,7 +9779,11 @@ def test_full_regression_runs_all_owners_and_honest_zero_media_coverage(
         == [
             "frontend",
             "receivers",
-            *(case.identifier for case in LEGACY_CASES if case.system != "xbox360"),
+            *(
+                case.identifier
+                for case in LEGACY_CASES
+                if case.system not in ("psx", "xbox360")
+            ),
         ]
     )
     assert len(sequence(report["receiver_checks"])) == 5
@@ -8412,32 +9800,25 @@ def test_full_regression_cleanup_barrier_preserves_all_unrun_rows(
     assert report["cleanup_complete"] is False
     assert world.allocations == ["frontend"]
     assert record(report["counts"])["not-run"] == 10
-    assert len(sequence(report["regression_matrix"])) == 8
+    cases = [record(row) for row in sequence(report["cases"])]
+    assert [(row["case_id"], row["status"]) for row in cases[1:]] == [
+        (selector, "not-run") for selector in matrix_config().selectors[1:]
+    ]
 
 
-def test_expanded_exposes_all_advertised_gaps_without_promoting_templates(
+def test_explicit_non_emulator_selectors_refuse_unknown_rpcs3_without_allocation(
     tmp_path: Path,
 ) -> None:
-    """No exact proof means no emulator allocation, including requested RPCS3."""
-    configuration = dataclasses.replace(
-        matrix_config("expanded"), expanded_selection=("ps3-rpcs3",)
-    )
+    """Explicit non-emulator selection allocates no emulator and rejects RPCS3."""
+    configuration = matrix_config(("frontend/full", "transport/lifecycle"))
+    with pytest.raises(ValueError, match="Unknown integration selector"):
+        dataclasses.replace(configuration, selectors=("ps3/rpcs3",))
     world = MatrixWorld()
     _, report = execute(tmp_path, world, native_config=configuration)
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     assert report["full_regression_gate"] is False
     assert world.allocations == ["frontend", "receivers"]
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
-    coverage = record(report["coverage"])
-    assert len(sequence(coverage["systems"])) == 253
-    mappings = [record(row) for row in sequence(coverage["mappings"])]
-    assert len(mappings) == 477
-    assert all(
-        row["status"] in ("unqualified", "no-executable-definition") for row in mappings
-    )
-    assert {
-        row["backend"] for row in mappings if row["system"] in ("ps3", "xbox360")
-    } >= {"rpcs3", "xenia", "xenia-canary"}
 
 
 @pytest.mark.parametrize(
@@ -8458,12 +9839,16 @@ def test_expanded_qualification_revalidates_retained_exact_inputs(
 ) -> None:
     """Real coordinator artifacts are required, not a hand-written qualified flag."""
     world = MatrixWorld()
-    configuration = dataclasses.replace(matrix_config(), tier="nes-smoke")
+    configuration = dataclasses.replace(matrix_config(), selectors=("nes/fceumm",))
     first, report = execute(tmp_path / "first", world, native_config=configuration)
     assert report["status"] == "passed"
     proof_path = first.artifacts.path / "nes-fceumm-qualification.json"
     if change == "evidence":
-        (first.artifacts.path / "nes-fceumm-emulator-before-exit.png").unlink()
+        (
+            first.artifacts.path
+            / str(record(sequence(report["cases"])[0])["artifact_directory"])
+            / "nes-fceumm-emulator-before-exit.png"
+        ).unlink()
     elif change != "none":
         proof = json.loads(proof_path.read_text(encoding="utf-8"))
         proof["qualification"]["identity"][change] = {
@@ -8474,7 +9859,16 @@ def test_expanded_qualification_revalidates_retained_exact_inputs(
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     try:
         target = Coordinator(
-            matrix_config("expanded"), MatrixWorld(), FakeClock(), artifacts, "2" * 32
+            matrix_config(
+                (
+                    "frontend/full",
+                    "transport/lifecycle",
+                )
+            ),
+            MatrixWorld(),
+            FakeClock(),
+            artifacts,
+            "2" * 32,
         )
         if change != "none":
             with pytest.raises((NativeError, OSError, ValueError)):
@@ -8487,6 +9881,84 @@ def test_expanded_qualification_revalidates_retained_exact_inputs(
             assert qualified.identity.build_id == "e" * 32
     finally:
         artifacts.close()
+
+
+@pytest.mark.parametrize(
+    "damage", ["health", "invalid-health", "context", "under-lock"]
+)
+def test_current_qualification_requires_original_shared_proof_before_effects(
+    tmp_path: Path,
+    damage: str,
+) -> None:
+    """Real producer qualifications cannot bypass saved-run shared admission."""
+    first, report = execute(
+        tmp_path / "first",
+        MatrixWorld(),
+        native_config=dataclasses.replace(matrix_config(), selectors=("nes/fceumm",)),
+    )
+    assert report["status"] == "passed"
+    proof = first.artifacts.path / "nes-fceumm-qualification.json"
+    world = MatrixWorld()
+    with Artifacts(tmp_path / "next", "2" * 32) as artifacts:
+        target = Coordinator(
+            matrix_config(("nes/fceumm",)),
+            FixtureTransport(world),
+            world.clock,
+            artifacts,
+            "2" * 32,
+        )
+        qualified = target.load_qualification(proof)
+        if damage == "context":
+            (proof.parent / "run-context.json").unlink()
+        else:
+            health = sequence(report["service_health_observations"])
+            assert len(health) >= 2
+            health_path = proof.parent / text(health[0])
+            if damage == "invalid-health":
+                health_path.write_bytes(b'{"pulse_audio":{"status":"unavailable"}}')
+            else:
+                health_path.unlink()
+        if damage == "under-lock":
+            target.config = dataclasses.replace(
+                target.config,
+                qualified_inputs={"nes-fceumm": qualified},
+            )
+            with pytest.raises((NativeError, OSError)):
+                target.run()
+        else:
+            with pytest.raises((NativeError, OSError)):
+                target.load_qualification(proof)
+    assert world.effects == []
+    assert world.allocations == []
+
+
+def test_qualified_complete_case_from_behavior_failed_run_keeps_valid_shared_proof(
+    tmp_path: Path,
+) -> None:
+    """An unrelated behavioral failure is not an aggregate-pass prerequisite."""
+    first, report = execute(
+        tmp_path / "first",
+        MatrixWorld(fail_case="snes-snes9x"),
+        native_config=matrix_config(("nes/fceumm", "snes/snes9x")),
+    )
+    assert report["status"] == "failed"
+    assert report["cleanup_complete"] is True
+    original = (first.artifacts.path / "report.json").read_bytes()
+    with Artifacts(tmp_path / "next", "2" * 32) as artifacts:
+        world = MatrixWorld()
+        target = Coordinator(
+            matrix_config(("nes/fceumm",)),
+            FixtureTransport(world),
+            world.clock,
+            artifacts,
+            "2" * 32,
+        )
+        qualified = target.load_qualification(
+            first.artifacts.path / "nes-fceumm-qualification.json",
+        )
+        assert qualified.identity.case == "nes-fceumm"
+        assert world.effects == []
+    assert (first.artifacts.path / "report.json").read_bytes() == original
 
 
 class SelectedEnvironmentWorld(MatrixWorld):
@@ -8519,35 +9991,41 @@ class SelectedEnvironmentWorld(MatrixWorld):
 
 
 @pytest.mark.parametrize(
-    ("case_name", "tier"),
+    ("case_name", "selector"),
     [
-        ("psx-duckstation", "psx-smoke"),
-        ("psx-duckstation-vulkan", "psx-vulkan-smoke"),
-        ("xbox-xemu", "xbox-smoke"),
+        ("psx-duckstation", "duckstation/opengl"),
+        ("psx-duckstation-vulkan", "duckstation/vulkan"),
+        ("xbox-xemu", "xemu/stock"),
     ],
 )
 def test_expanded_standalone_round_trip_preserves_selected_environment(
-    tmp_path: Path, case_name: str, tier: str
+    tmp_path: Path, case_name: str, selector: str
 ) -> None:
     """Serialized private proof replays real SDL fields without retaining secrets."""
     first, report = execute(
         tmp_path / "first",
         SelectedEnvironmentWorld(),
-        native_config=matrix_config(tier),
+        native_config=matrix_config((selector,)),
     )
     assert report["status"] == "passed"
     proof_path = first.artifacts.path / (case_name + "-qualification.json")
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     world = MatrixWorld()
     target = Coordinator(
-        matrix_config("expanded"), world, world.clock, artifacts, "2" * 32
+        matrix_config(("frontend/full", "transport/lifecycle", selector)),
+        FixtureTransport(world),
+        world.clock,
+        artifacts,
+        "2" * 32,
     )
     try:
         qualified = target.load_qualification(proof_path)
-        summary = record(sequence(report["cases"])[0])["report"]
-        assert "environment" not in record(record(summary)["native_device_consumption"])
+        assert "synthetic-replay-private-marker" not in json.dumps(
+            public_summary(report)
+        )
         selected = record(qualified.probe["native_device_consumption"])
         environment = record(selected["environment"])
+        assert "UNSELECTED_PRIVATE_VALUE" not in environment
         assert environment["sdl_mapping_guid"] == "03" * 16
         assert environment["suite_mapping_consumed"] is True
         assert environment["XDG_CONFIG_HOME"] == "/userdata/system/configs"
@@ -8561,23 +10039,30 @@ def test_expanded_standalone_round_trip_preserves_selected_environment(
             == record(proof["qualification"])["identity"]
         )
         assert qualified.selection["identity"] == qualified.identity.media
-        for path in first.artifacts.path.iterdir():
-            assert b"synthetic-replay-private-marker" not in path.read_bytes()
+        private_probe = (
+            first.artifacts.path
+            / str(record(sequence(report["cases"])[0])["artifact_directory"])
+            / (case_name + "-emulator-probe.json")
+        )
+        assert b"synthetic-replay-private-marker" in private_probe.read_bytes()
+        assert private_probe.stat().st_mode & 0o777 == 0o600
         target.config = dataclasses.replace(
             target.config, qualified_inputs={case_name: qualified}
         )
         result = target.run()
     finally:
         artifacts.close()
-    assert result["status"] == "passed"
+    assert result["status"] == "visual review pending"
     assert world.allocations == world.removals == ["frontend", "receivers", case_name]
     assert world.effects.count("qualified-input-check") == 1
     assert record(result["counts"])["passed"] == 3
 
 
-@pytest.mark.parametrize("tier", ["psx-smoke", "psx-vulkan-smoke", "xbox-smoke"])
+@pytest.mark.parametrize(
+    "selector", ["duckstation/opengl", "duckstation/vulkan", "xemu/stock"]
+)
 def test_standalone_invalid_selected_environment_is_not_persisted_as_private_data(
-    tmp_path: Path, tier: str
+    tmp_path: Path, selector: str
 ) -> None:
     """Known field names do not permit arbitrary values into retained evidence."""
 
@@ -8604,21 +10089,30 @@ def test_standalone_invalid_selected_environment_is_not_persisted_as_private_dat
             return result
 
     first, report = execute(
-        tmp_path, InvalidEnvironmentWorld(), native_config=matrix_config(tier)
+        tmp_path, InvalidEnvironmentWorld(), native_config=matrix_config((selector,))
     )
     assert report["status"] == "failed"
     assert record(sequence(report["cases"])[0])["status"] == "failed"
     assert not list(first.artifacts.path.glob("*-qualification.json"))
-    for path in first.artifacts.path.iterdir():
-        assert b"synthetic-replay-private-marker" not in path.read_bytes()
+    private_probe = (
+        first.artifacts.path
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / (
+            str(record(sequence(report["cases"])[0])["legacy_name"])
+            + "-emulator-probe.json"
+        )
+    )
+    assert b"synthetic-replay-private-marker" in private_probe.read_bytes()
+    assert private_probe.stat().st_mode & 0o777 == 0o600
+    assert "synthetic-replay-private-marker" not in json.dumps(public_summary(report))
 
 
 @pytest.mark.parametrize(
-    ("case_name", "tier"),
+    ("case_name", "selector"),
     [
-        ("psx-duckstation", "psx-smoke"),
-        ("psx-duckstation-vulkan", "psx-vulkan-smoke"),
-        ("xbox-xemu", "xbox-smoke"),
+        ("psx-duckstation", "duckstation/opengl"),
+        ("psx-duckstation-vulkan", "duckstation/vulkan"),
+        ("xbox-xemu", "xemu/stock"),
     ],
 )
 @pytest.mark.parametrize(
@@ -8636,18 +10130,22 @@ def test_standalone_invalid_selected_environment_is_not_persisted_as_private_dat
     ],
 )
 def test_expanded_standalone_incomplete_or_inconsistent_proof_refuses_before_transport(
-    tmp_path: Path, case_name: str, tier: str, damage: str
+    tmp_path: Path, case_name: str, selector: str, damage: str
 ) -> None:
     """Even rehashed synthetic proof cannot replace missing native observations."""
     first, report = execute(
-        tmp_path / "first", MatrixWorld(), native_config=matrix_config(tier)
+        tmp_path / "first", MatrixWorld(), native_config=matrix_config((selector,))
     )
     assert report["status"] == "passed"
     directory = first.artifacts.path
     proof_path = directory / (case_name + "-qualification.json")
     report_path = directory / "report.json"
     capture_name = case_name + "-emulator-probe.json"
-    capture_path = directory / capture_name
+    capture_path = (
+        directory
+        / str(record(sequence(report["cases"])[0])["artifact_directory"])
+        / capture_name
+    )
     persisted = record(json.loads(report_path.read_bytes()))
     row = record(sequence(persisted["cases"])[0])
     damage_replay_evidence(row, capture_path, damage)
@@ -8657,7 +10155,16 @@ def test_expanded_standalone_incomplete_or_inconsistent_proof_refuses_before_tra
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     world = MatrixWorld()
     target = Coordinator(
-        matrix_config("expanded"), world, world.clock, artifacts, "2" * 32
+        matrix_config(
+            (
+                "frontend/full",
+                "transport/lifecycle",
+            )
+        ),
+        world,
+        world.clock,
+        artifacts,
+        "2" * 32,
     )
     try:
         with pytest.raises((NativeError, OSError, ValueError)) as failure:
@@ -8727,13 +10234,17 @@ def test_expanded_changed_current_input_never_opens_emulator_lease(
     first, report = execute(
         tmp_path / "first",
         MatrixWorld(),
-        native_config=dataclasses.replace(matrix_config(), tier="nes-smoke"),
+        native_config=dataclasses.replace(matrix_config(), selectors=("nes/fceumm",)),
     )
     assert report["status"] == "passed"
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     world = MatrixWorld(changed_qualified_input=True)
     target = Coordinator(
-        matrix_config("expanded"), world, world.clock, artifacts, "2" * 32
+        matrix_config(("frontend/full", "transport/lifecycle", "nes/fceumm")),
+        FixtureTransport(world),
+        world.clock,
+        artifacts,
+        "2" * 32,
     )
     try:
         qualified = target.load_qualification(
@@ -8765,7 +10276,7 @@ def test_full_regression_failed_eligible_case_is_not_an_absence_skip(
     nes = next(
         record(row)
         for row in sequence(report["cases"])
-        if record(row)["name"] == "nes-fceumm"
+        if record(row)["case_id"] == "nes/fceumm"
     )
     assert nes["status"] == "failed"
     assert record(nes["report"])["status"] == "passed"
@@ -8809,13 +10320,17 @@ def test_expanded_executes_only_current_qualified_replay_and_retains_gaps(
     first, report = execute(
         tmp_path / "first",
         MatrixWorld(),
-        native_config=dataclasses.replace(matrix_config(), tier="nes-smoke"),
+        native_config=dataclasses.replace(matrix_config(), selectors=("nes/fceumm",)),
     )
     assert report["status"] == "passed"
     artifacts = Artifacts(tmp_path / "next", "2" * 32)
     world = MatrixWorld()
     target = Coordinator(
-        matrix_config("expanded"), world, world.clock, artifacts, "2" * 32
+        matrix_config(("frontend/full", "transport/lifecycle", "nes/fceumm")),
+        FixtureTransport(world),
+        world.clock,
+        artifacts,
+        "2" * 32,
     )
     try:
         qualified = target.load_qualification(
@@ -8827,14 +10342,13 @@ def test_expanded_executes_only_current_qualified_replay_and_retains_gaps(
         result = target.run()
     finally:
         artifacts.close()
-    assert result["status"] == "passed"
+    assert result["status"] == "visual review pending"
     assert result["full_regression_gate"] is False
     assert (
         world.allocations == world.removals == ["frontend", "receivers", "nes-fceumm"]
     )
     assert world.effects.count("qualified-input-check") == 1
     assert record(result["counts"])["passed"] == 3
-    assert record(result["coverage"])["qualified_definition_count"] == 1
 
 
 def test_matrix_inventory_missing_backend_refuses_before_allocation() -> None:
@@ -8868,29 +10382,32 @@ def test_regression_mixed_pass_and_actual_absence_counts_remain_separate() -> No
     assert "megadrive-genesisplusgx" not in sequence(result["emulator_exit_cases"])
 
 
-@pytest.mark.parametrize("tier", ["nes-smoke", "regression"])
+@pytest.mark.parametrize("selector", ["nes/fceumm", "all"])
 def test_emulator_cleanup_failure_cannot_publish_qualification(
-    tmp_path: Path, tier: str
+    tmp_path: Path, selector: str
 ) -> None:
     """Validated emulator behavior is not reusable proof before owned cleanup passes."""
     world = MatrixWorld(cleanup_failure_case="nes-fceumm")
-    coordinator, report = execute(tmp_path, world, native_config=matrix_config(tier))
+    coordinator, report = execute(
+        tmp_path, world, native_config=matrix_config((selector,))
+    )
     row = next(
         record(value)
         for value in sequence(report["cases"])
-        if record(value)["name"] == "nes-fceumm"
+        if record(value)["case_id"] == "nes/fceumm"
     )
-    assert row["status"] == "passed"
+    assert row["status"] == "failed"
+    assert row["behavior"] == "passed"
     assert record(row["cleanup"])["status"] == "incomplete"
     assert report["status"] == "failed"
     assert not (coordinator.artifacts.path / "nes-fceumm-qualification.json").exists()
     assert report["emulator_exit_coverage"] == "No emulator exit coverage"
-    if tier == "regression":
-        assert record(report["coverage"])["qualified_definition_count"] == 0
+    if selector == "all":
         unallocated = [
             record(row)
             for row in sequence(report["cases"])
-            if record(row)["name"] not in world.allocations
+            if record(row).get("legacy_name") not in world.allocations
+            and record(row)["status"] != "inapplicable"
         ]
         assert unallocated
         assert all(row["status"] == "not-run" for row in unallocated)
@@ -8907,7 +10424,11 @@ def test_failed_qualification_publication_cannot_be_reused(
     artifacts.put(collision, original)
     world = MatrixWorld()
     coordinator = Coordinator(
-        matrix_config("nes-smoke"), world, world.clock, artifacts, run_id
+        matrix_config(("nes/fceumm",)),
+        FixtureTransport(world),
+        world.clock,
+        artifacts,
+        run_id,
     )
     try:
         report = coordinator.run()
@@ -8934,13 +10455,14 @@ def test_failed_full_run_does_not_qualify_an_earlier_passing_emulator(
     rows = [record(row) for row in sequence(report["cases"])]
     assert report["status"] == "failed"
     assert (
-        next(row for row in rows if row["name"] == "nes-fceumm")["status"] == "passed"
+        next(row for row in rows if row["case_id"] == "nes/fceumm")["status"]
+        == "passed"
     )
     assert (
-        next(row for row in rows if row["name"] == "snes-snes9x")["status"] == "failed"
+        next(row for row in rows if row["case_id"] == "snes/snes9x")["status"]
+        == "failed"
     )
     assert "nes-fceumm" in sequence(report["emulator_exit_cases"])
-    assert record(report["coverage"])["qualified_definition_count"] == 0
     assert not (coordinator.artifacts.path / "nes-fceumm-qualification.json").exists()
 
 
@@ -8960,7 +10482,7 @@ def test_report_sync_failure_leaves_no_reusable_passing_report(
 
     monkeypatch.setattr(os, "fsync", fail_report_sync)
     coordinator, report = execute(
-        tmp_path, MatrixWorld(), native_config=matrix_config("nes-smoke")
+        tmp_path, MatrixWorld(), native_config=matrix_config(("nes/fceumm",))
     )
     assert report["status"] == "failed"
     assert report["publication_error"]
@@ -9408,9 +10930,9 @@ def transport_consumer_snapshot(
             "no_new_privileges": True,
         },
         "identity": identity,
-        "producer": {"width": 1, "height": 1, "refresh": 120},
-        "window_dimensions": [1, 1],
-        "drawable_dimensions": [1, 1],
+        "producer": {"width": 1280, "height": 720, "refresh": 60},
+        "window_dimensions": [1280, 720],
+        "drawable_dimensions": [1280, 720],
         "color_rgba": [26, 179, 51, 255] if role == "wayland" else [179, 26, 153, 255],
         "readback_rgba": [29, 176, 51, 0] if role == "wayland" else [182, 23, 153, 0],
         "readback_gl_error": 0,
@@ -9681,7 +11203,7 @@ def damage_transport_render(
         "geometry": {"window_dimensions": [2, 1]},
         "drawable": {"drawable_dimensions": [2, 1]},
         "geometry-bool": {"window_dimensions": [True, 1]},
-        "producer-bool": {"producer": {"width": True, "height": 1, "refresh": 120}},
+        "producer-bool": {"producer": {"width": True, "height": 720, "refresh": 60}},
         "software": {
             "gl": {
                 "vendor": "fixture vendor",
@@ -9999,7 +11521,7 @@ def test_public_native_gate_reduces_independent_eight_kernel_and_consumer_observ
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
     world = NativeTransportWorld(fault)
     _, report = execute(tmp_path, world, native_config=settings)
@@ -10007,7 +11529,7 @@ def test_public_native_gate_reduces_independent_eight_kernel_and_consumer_observ
     expected_consumers = transport_consumers_fixture(expected_root)
     damage_transport_evidence(expected_root, expected_consumers, fault)
     passed = fault in ("none", "exact-complete-bound", "single-creator")
-    assert report["status"] == ("passed" if passed else "failed")
+    assert report["status"] == ("visual review pending" if passed else "failed")
     assert report["cleanup_complete"] is True
     assert report["full_frontend_receiver_gate"] is passed
     rows = [record(value) for value in sequence(report["cases"])]
@@ -10018,7 +11540,13 @@ def test_public_native_gate_reduces_independent_eight_kernel_and_consumer_observ
         name for name in retained if name.startswith("receivers-native-transport-root-")
     ]
     assert len(roots) == 1
-    raw = (tmp_path / "output" / ("1" * 32) / roots[0]).read_bytes()
+    raw = (
+        tmp_path
+        / "output"
+        / ("1" * 32)
+        / str(receiver["artifact_directory"])
+        / roots[0]
+    ).read_bytes()
     assert retained[roots[0]] == roots[0]
     assert roots[0] == "receivers-native-transport-root-0-raw.json"
     assert raw == (
@@ -10031,11 +11559,17 @@ def test_public_native_gate_reduces_independent_eight_kernel_and_consumer_observ
             record(value)["status"]
             for value in sequence(report["native_transport_checks"])
         ] == ["passed"] * 8
-        assert report["acceptance_complete"] is True
+        assert report["acceptance_complete"] is False
     elif fault == "malformed-root":
         assert raw == b"not-json"
     consumer_key = "receivers-native-transport-consumers-raw.json"
-    consumer_raw = (tmp_path / "output" / ("1" * 32) / consumer_key).read_bytes()
+    consumer_raw = (
+        tmp_path
+        / "output"
+        / ("1" * 32)
+        / str(receiver["artifact_directory"])
+        / consumer_key
+    ).read_bytes()
     assert retained[consumer_key] == consumer_key
     assert consumer_raw == (
         b"not-json"
@@ -10058,10 +11592,10 @@ def test_native_matrix_reduces_retained_eight_not_five_or_carried_pass_flags(
             Path("tests/assets/media/stock-es_systems-v44.cfg"),
             selection=selection,
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
     _, report = execute(tmp_path, NativeTransportWorld("none"), native_config=settings)
-    assert report["status"] == "passed"
+    assert report["status"] == "visual review pending"
     for fault in (
         "none",
         "missing",
@@ -10573,6 +12107,52 @@ def test_xenia_failure_pair_collection_is_private_and_legacy_only(
             assert leaf.stat().st_mode & 0o777 == 0o600
 
 
+def test_xenia_canary_retains_required_original_winebus_receipts(
+    tmp_path: Path,
+) -> None:
+    """The host requests and keeps the three declared reached-stage objects."""
+    clock = FakeClock()
+    originals = {
+        f"winebus-{phase}-private.json": json.dumps({"phase": phase}).encode() + b"\n"
+        for phase in ("fresh-warm", "cold-warm", "settled-cold")
+    }
+
+    class WinebusWorld(World):
+        @override
+        def evidence(self, request: dict[str, object]) -> dict[str, object]:
+            return {
+                "files": {
+                    name: base64.b64encode(data).decode()
+                    for name, data in originals.items()
+                    if name in sequence(request["files"])
+                }
+            }
+
+    with closing(Artifacts(tmp_path / "artifacts", "2" * 32)) as artifacts:
+        coordinator = Coordinator(
+            config=config(),
+            transport=WinebusWorld(clock),
+            clock=clock,
+            artifacts=artifacts,
+            run_id="2" * 32,
+        )
+        case = NativeCase(
+            name="xbox360-xenia-canary",
+            case_id="3" * 32,
+            token=uuid4().hex,
+            payload={},
+            runner={},
+            canonical_id="xenia/canary",
+        )
+        assert not coordinator.collect(case, 10)
+        for name, data in originals.items():
+            key = case.name + "-" + name
+            assert case.captures[key] == key
+            artifact = artifacts.path / key
+            assert artifact.read_bytes() == data
+            assert stat.S_IMODE(artifact.stat().st_mode) == 0o600
+
+
 @pytest.mark.parametrize("oversize", [False, True])
 def test_private_transport_stderr_is_retained_exactly_with_its_original_byte_bound(
     tmp_path: Path, *, oversize: bool
@@ -10597,13 +12177,15 @@ def test_private_transport_stderr_is_retained_exactly_with_its_original_byte_bou
 
     coordinator, result = execute(tmp_path, StderrWorld(FakeClock()))
     private = (
-        coordinator.artifacts.path / "receivers-native-transport-foreground-stderr.log"
+        coordinator.artifacts.path
+        / str(record(sequence(result["cases"])[-1])["artifact_directory"])
+        / "receivers-native-transport-foreground-stderr.log"
     )
     if oversize:
         assert result["status"] == "failed"
         assert not private.exists()
     else:
-        assert result["status"] == "passed"
+        assert result["status"] == "visual review pending"
         assert private.read_bytes() == payload
         assert private.stat().st_mode & 0o777 == 0o600
 
@@ -10757,7 +12339,7 @@ def test_legacy_receiver_authorization_uses_independent_receiver_not_worker_grou
     world = LegacyReceiverGroupsWorld(groups, fault)
     _coordinator, result = execute(tmp_path, world)
     passed = fault == "none"
-    assert result["status"] == ("passed" if passed else "failed")
+    assert result["status"] == ("visual review pending" if passed else "failed")
     assert result["full_frontend_receiver_gate"] is passed
     assert result["cleanup_complete"] is True
     assert world.container is False
@@ -10769,7 +12351,7 @@ def test_legacy_receiver_authorization_uses_independent_receiver_not_worker_grou
             fixture_record(row)["status"]
             for row in sequence(result["native_transport_checks"])
         ] == ["passed"] * 8
-        assert result["acceptance_complete"] is True
+        assert result["acceptance_complete"] is False
     else:
         assert result["acceptance_complete"] is False
         assert receiver["errors"]
@@ -10805,9 +12387,9 @@ def test_public_legacy_terminal_requires_independent_live_role_and_actor_associa
     world = RoleWorld(FakeClock())
     _coordinator, result = execute(tmp_path, world)
     passed = damage is None
-    assert result["status"] == ("passed" if passed else "failed")
+    assert result["status"] == ("visual review pending" if passed else "failed")
     assert result["full_frontend_receiver_gate"] is passed
-    assert result["acceptance_complete"] is passed
+    assert result["acceptance_complete"] is False
     assert result["cleanup_complete"] is True
     assert world.container is False
     assert world.lobby is False

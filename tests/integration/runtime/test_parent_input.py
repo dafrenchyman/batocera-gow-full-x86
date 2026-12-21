@@ -7,6 +7,7 @@ import select
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -23,25 +24,15 @@ from batocera_gow.host.parent_input_remote import (
     RESOURCE_GATE,
     admit_resources,
     await_resource_gate,
+    parent_development_arguments,
     resource_arguments,
+    strings,
+    validate_parent_development,
 )
+from batocera_gow.runtime.integration_cases import MANIFEST_VERSION
 
 FIXTURES = Path(__file__).with_name("executable_fixtures").resolve()
 COMPILE = (
-    "wayland-scanner client-header "
-    "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "
-    "/shared/xdg-shell-client-protocol.h && "
-    "wayland-scanner private-code "
-    "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "
-    "/shared/xdg-shell-protocol.c && "
-    "for name in relative-pointer pointer-constraints; do "
-    "xml=/usr/share/wayland-protocols/unstable/$name/$name-unstable-v1.xml; "
-    "wayland-scanner client-header $xml /shared/$name-client-protocol.h && "
-    "wayland-scanner private-code $xml /shared/$name-protocol.c || exit; done && "
-    "gcc -I/shared /fixtures/parent_input_receiver.c "
-    "/shared/xdg-shell-protocol.c /shared/relative-pointer-protocol.c "
-    "/shared/pointer-constraints-protocol.c -o /shared/native-receiver "
-    "$(pkg-config --cflags --libs wayland-client) && "
     "gcc /fixtures/parent_input_producer.c -o /shared/producer "
     "$(pkg-config --cflags --libs gstreamer-1.0) && exec /shared/producer"
 )
@@ -332,16 +323,48 @@ def _admit_receiver(receiver: Receiver, name: str, *, deadline: float) -> None:
     """Hold input until effective resources and the actual app identity are proven."""
     child = receiver.consumer
     assert child is not None
-    assert child.stdin is not None
-    assert child.stdout is not None
-    await_resource_gate(child.stdout, deadline=deadline)
+    deadline_left = deadline - time.monotonic()
+    while not (receiver.root / "parent-ready.json").exists():
+        assert child.poll() is None, (
+            "Installed parent dispatcher exited before readiness"
+        )
+        assert time.monotonic() < deadline, "Normal parent initialization deadline"
+        time.sleep(min(0.05, deadline_left))
+    inspection = object_record(json.loads(docker(["inspect", name]).stdout)[0])
+    validate_parent_development(inspection, os.environ)
+    configuration = object_record(inspection["Config"])
+    assert configuration["Entrypoint"] == [
+        "/usr/bin/python3",
+        "/opt/gow-full-x86/startup.py",
+        "--",
+        "/opt/gow-full-x86/entrypoint.sh",
+    ]
+    assert "/opt/gow-full-x86/integration.py" in strings(configuration["Cmd"])
     proof = admit_resources(
         docker=docker_command(os.environ),
         name=name,
         image=receiver.image,
-        gate=child.stdin,
+        gate=receiver.root / "resource-admitted",
         deadline=deadline,
     )
+    proof["execution_mode"] = os.environ.get("GOW_PARENT_INPUT_MODE", "packaged")
+    proof["development_snapshot"] = (
+        os.environ.get("GOW_PARENT_INPUT_DEVELOPMENT_SNAPSHOT") or None
+    )
+    proof["development_mounts"] = json.loads(
+        os.environ.get("GOW_PARENT_INPUT_DEVELOPMENT_MOUNTS", "[]")
+    )
+    actual_mounts = inspection.get("Mounts")
+    assert isinstance(actual_mounts, list)
+    proof["actual_development_mounts"] = [
+        object_record(value)
+        for value in actual_mounts
+        if str(object_record(value).get("Destination", "")).startswith(
+            "/opt/gow-full-x86"
+        )
+    ]
+    proof["normal_entrypoint"] = configuration["Entrypoint"]
+    proof["installed_command"] = configuration["Cmd"]
     (receiver.root / "consumer-resources.json").write_text(
         json.dumps(proof), encoding="utf-8"
     )
@@ -356,176 +379,193 @@ def _admit_receiver(receiver: Receiver, name: str, *, deadline: float) -> None:
 def parent_receiver(
     request: pytest.FixtureRequest, tmp_path: Path
 ) -> Iterator[Receiver]:
-    """Own the actual stock display boundary, real receiver and finite cleanup."""
+    """Exercise installed consumers through unchanged startup with short sockets."""
     image, build_id = selected_candidate()
     stock = request.node.name.startswith("test_parent_and_stock_gamepad_")
-    stock_arguments = (
-        [
-            "--device",
-            "/dev/uinput",
-            "--cap-add",
-            "NET_ADMIN",
-            "--cap-add",
-            "SYS_NICE",
-            "--cap-add",
-            "SYS_PTRACE",
-            "--device-cgroup-rule",
-            "c 13:* rwm",
-            *native_arguments(),
-        ]
-        if stock
-        else []
-    )
     backend = str(request.param)
-    # Only owned producer/consumer containers share this child bind. Stock cases
-    # explicitly admit uinput/GPU resources, never host event nodes or session sockets.
-    tmp_path.chmod(0o777)
-    source = os.environ.get("GOW_PARENT_INPUT_SOURCE")
-    stock_evidence: list[str] = []
-    if stock:
-        evidence = tmp_path / "stock-evidence"
+    identifier = "parent-input/" + request.node.name
+    with tempfile.TemporaryDirectory(
+        prefix="gp-",
+        dir=os.environ.get("GOW_PARENT_INPUT_SHORT_ROOT"),
+    ) as temporary:
+        root = Path(temporary) / "s"
+        root.mkdir(mode=0o777)
+        root.chmod(0o777)
+        if len(os.fsencode(root / "held-source" / "wayland-parent")) >= 108:
+            message = "Parent fixture UNIX socket path exceeds its public bound"
+            raise ValueError(message)
+        evidence = root / "stock-evidence"
         evidence.mkdir(mode=0o700)
         os.chown(evidence, 1000, 1000)
-        stock_evidence = [
-            "--mount",
-            f"type=bind,src={evidence},dst=/home/retro/.native-evidence",
-        ]
-    source_mount: list[str] = []
-    if source:
-        package = Path(source).resolve(strict=True)
-        assert package.is_dir()
-        source_mount = [
-            "--mount",
-            f"type=bind,src={package},dst=/opt/gow-full-x86/batocera_gow,readonly",
-        ]
-    name = "gow-parent-consumer-" + uuid.uuid4().hex
-    shim = os.environ.get("GOW_PARENT_INPUT_SHIM")
-    shim_mount: list[str] = []
-    if shim:
-        artifact = Path(shim).resolve(strict=True)
-        assert artifact.is_file()
-        shim_mount = [
-            "--mount",
-            (
-                f"type=bind,src={artifact},"
-                "dst=/opt/gow-full-x86/native-parent-input/parent-pointer.so,readonly"
+        (root / "candidate.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "nodeid": request.node.nodeid,
+                    "image": image,
+                    "build_id": build_id,
+                    "mode": os.environ.get("GOW_PARENT_INPUT_MODE", "packaged"),
+                    "development_snapshot": os.environ.get(
+                        "GOW_PARENT_INPUT_DEVELOPMENT_SNAPSHOT"
+                    )
+                    or None,
+                    "source_overlay": os.environ.get(
+                        "GOW_PARENT_INPUT_MODE", "packaged"
+                    )
+                    == "development",
+                    "helper_overlay": False,
+                    "helper_path": (
+                        "/opt/gow-full-x86/native-parent-input/parent-pointer.so"
+                    ),
+                    "installed_receiver": (
+                        "/opt/gow-full-x86/parent-input/native-receiver"
+                    ),
+                }
             ),
-        ]
-    (tmp_path / "candidate.json").write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "nodeid": request.node.nodeid,
-                "image": image,
-                "build_id": build_id,
-                "source_overlay": bool(source),
-                "helper_overlay": bool(shim),
-                "helper_path": (
-                    "/opt/gow-full-x86/native-parent-input/parent-pointer.so"
-                ),
-            }
-        ),
-        encoding="utf-8",
-    )
-    with producer(tmp_path, stock=stock) as (parent, display):
-        deadline = time.monotonic() + (60 if stock else 8)
-        child = subprocess.Popen(  # noqa: S603 - authorized image and project-only overlay.
-            [
-                *docker_command(os.environ),
-                "run",
-                *resource_arguments("consumer"),
-                "--rm",
-                "-i",
-                "--name",
-                name,
-                "--label",
-                "io.gow.parent-input.owner=" + name,
-                *stock_arguments,
-                "--network",
-                "none",
-                *stock_evidence,
-                *shim_mount,
-                "--mount",
-                f"type=bind,src={tmp_path},dst=/shared",
-                "--mount",
-                f"type=bind,src={FIXTURES},dst=/fixtures,readonly",
-                *source_mount,
-                "-e",
-                "PYTHONPATH=/opt/gow-full-x86",
-                *(
-                    [
-                        "-e",
-                        "PULSE_SERVER=unix:/shared/pulse-server",
-                        "-e",
-                        "PULSE_SINK=parent_fixture",
-                        "-e",
-                        "PULSE_SOURCE=parent_fixture.monitor",
-                    ]
-                    if stock
-                    else []
-                ),
-                *(
-                    []
-                    if stock
-                    else [
-                        "-e",
-                        "LIBGL_ALWAYS_SOFTWARE=true",
-                        "-e",
-                        "GALLIUM_DRIVER=llvmpipe",
-                    ]
-                ),
-                "--entrypoint",
-                "/bin/sh",
-                image,
-                "-c",
-                RESOURCE_GATE,
-                "parent-resource-gate",
-                "/usr/bin/python3",
-                "/fixtures/parent_input.py",
-                "display",
-                "--backend",
-                backend,
-                "--display",
-                display,
-                *(["--stock"] if stock else []),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
         )
-        try:
-            receiver = Receiver(
-                root=tmp_path,
-                parent=parent,
-                backend=backend,
-                consumer=child,
-                image=image,
-                display=display,
+        name = "gow-parent-consumer-" + uuid.uuid4().hex
+        with (
+            _capture_parent_case(root, tmp_path, stock=stock),
+            producer(root, stock=True) as (parent, display),
+        ):
+            deadline = time.monotonic() + 60
+            # Fixed Docker argv uses the admitted exact image and owned mounts.
+            child = subprocess.Popen(  # noqa: S603
+                [
+                    *docker_command(os.environ),
+                    "run",
+                    *resource_arguments("consumer"),
+                    "--rm",
+                    "-i",
+                    "--name",
+                    name,
+                    "--label",
+                    "io.gow.parent-input.owner=" + name,
+                    "--device",
+                    "/dev/uinput",
+                    "--cap-add",
+                    "NET_ADMIN",
+                    "--cap-add",
+                    "SYS_NICE",
+                    "--cap-add",
+                    "SYS_PTRACE",
+                    "--device-cgroup-rule",
+                    "c 13:* rwm",
+                    *native_arguments(),
+                    *parent_development_arguments(os.environ),
+                    "--network",
+                    "none",
+                    "--mount",
+                    f"type=bind,src={root},dst=/shared",
+                    "--mount",
+                    f"type=bind,src={evidence},dst=/home/retro/.native-evidence",
+                    "-e",
+                    "GOW_NATIVE_RESULTS=/home/retro/.native-evidence",
+                    "-e",
+                    "GOW_DEBUG=" + os.environ.get("GOW_PARENT_INPUT_DEBUG", "1"),
+                    "-e",
+                    "XDG_RUNTIME_DIR=/shared",
+                    "-e",
+                    "WAYLAND_DISPLAY=" + display,
+                    "-e",
+                    "GAMESCOPE_WIDTH=640",
+                    "-e",
+                    "GAMESCOPE_HEIGHT=480",
+                    "-e",
+                    "GAMESCOPE_REFRESH=30",
+                    "-e",
+                    "PULSE_SERVER=unix:/shared/pulse-server",
+                    "-e",
+                    "PULSE_SINK=parent_fixture",
+                    "-e",
+                    "PULSE_SOURCE=parent_fixture.monitor",
+                    image,
+                    "/usr/bin/python3",
+                    "/opt/gow-full-x86/integration.py",
+                    "run",
+                    identifier,
+                    "--manifest-version",
+                    str(MANIFEST_VERSION),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                umask=0o022,
             )
-            _admit_receiver(receiver=receiver, name=name, deadline=deadline)
-            yield receiver
-        finally:
-            (tmp_path / "stop").touch()
             try:
-                stdout, stderr = child.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                docker(["stop", "--time", "2", name])
-                stdout, stderr = child.communicate(timeout=5)
-            (tmp_path / "consumer.stdout").write_text(stdout, encoding="utf-8")
-            (tmp_path / "consumer.stderr").write_text(stderr, encoding="utf-8")
-            if (tmp_path / "receiver.json").exists():
-                shutil.copyfile(tmp_path / "receiver.json", tmp_path / "outcome.json")
-            # Retain independent resource cleanup even when the owned child failed.
-            absent(name)
-            (tmp_path / "consumer-cleanup.json").write_text(
-                json.dumps(
-                    {"name": name, "returncode": child.returncode, "absent": True}
-                ),
-                encoding="utf-8",
+                receiver = Receiver(
+                    root=root,
+                    parent=parent,
+                    backend=backend,
+                    consumer=child,
+                    image=image,
+                    display=display,
+                )
+                _admit_receiver(receiver=receiver, name=name, deadline=deadline)
+                yield receiver
+            finally:
+                (root / "stop").touch()
+                try:
+                    stdout, stderr = child.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    docker(["stop", "--time", "2", name])
+                    stdout, stderr = child.communicate(timeout=5)
+                (root / "consumer.stdout").write_text(stdout, encoding="utf-8")
+                (root / "consumer.stderr").write_text(stderr, encoding="utf-8")
+                if (root / "receiver.json").exists():
+                    shutil.copyfile(root / "receiver.json", root / "outcome.json")
+                absent(name)
+                (root / "consumer-cleanup.json").write_text(
+                    json.dumps(
+                        {
+                            "name": name,
+                            "returncode": child.returncode,
+                            "absent": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                assert child.returncode == 0, stderr
+
+
+@contextmanager
+def _capture_parent_case(
+    root: Path, destination: Path, *, stock: bool
+) -> Iterator[None]:
+    """Retain the original case files after either normal or failed teardown."""
+    try:
+        yield
+    except BaseException as original:
+        if not all(
+            (root / name).is_file()
+            for name in ("producer-cleanup.json", "consumer-cleanup.json")
+        ):
+            raise
+        try:
+            _publish_parent_case(root, destination, stock=False)
+        except (OSError, ValueError, RuntimeError, AssertionError) as error:
+            original.add_note(
+                f"Parent failure evidence unavailable: {type(error).__name__}"
             )
-            assert child.returncode == 0, stderr
-    retain_private_case(tmp_path, stock=stock)
+        raise
+    else:
+        _publish_parent_case(root, destination, stock=stock)
+
+
+def _publish_parent_case(root: Path, destination: Path, *, stock: bool) -> None:
+    retain_private_case(root, stock=stock)
+    for path in root.rglob("*"):
+        if (
+            path.is_file()
+            and not path.is_symlink()
+            and path.suffix in (".json", ".png", ".log", ".stdout", ".stderr")
+        ):
+            target = destination / path.relative_to(root)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            target.chmod(0o600)
 
 
 def retain_private_case(root: Path, *, stock: bool) -> None:
@@ -558,37 +598,22 @@ def retain_private_case(root: Path, *, stock: bool) -> None:
 
 @contextmanager
 def held_source_receiver(original: Receiver) -> Iterator[Receiver]:
-    """Use a second existing stock probe for an explicit source-owner-loss control."""
+    """Repeat the compound's explicit owner-loss substep through normal startup."""
     root = original.root / "held-source"
     root.mkdir(mode=0o777)
     root.chmod(0o777)
     evidence = root / "stock-evidence"
     evidence.mkdir(mode=0o700)
     os.chown(evidence, 1000, 1000)
-    shutil.copyfile(original.root / "native-receiver", root / "native-receiver")
-    (root / "native-receiver").chmod(0o755)
-    mounts: list[str] = []
-    for variable, target in (
-        ("GOW_PARENT_INPUT_SOURCE", "/opt/gow-full-x86/batocera_gow"),
-        (
-            "GOW_PARENT_INPUT_SHIM",
-            "/opt/gow-full-x86/native-parent-input/parent-pointer.so",
-        ),
-    ):
-        value = os.environ.get(variable)
-        if value:
-            mounts.extend(
-                [
-                    "--mount",
-                    (
-                        f"type=bind,src={Path(value).resolve(strict=True)},"
-                        f"dst={target},readonly"
-                    ),
-                ]
-            )
     name = "gow-parent-consumer-" + uuid.uuid4().hex
+    identifier = (
+        "parent-input/test_parent_and_stock_gamepad_menu_exit_without_reflection["
+        + original.backend
+        + "]"
+    )
     deadline = time.monotonic() + 60
-    child = subprocess.Popen(  # noqa: S603 - same exact candidate and owned mounts.
+    # Fixed Docker argv repeats the admitted compound consumer recipe.
+    child = subprocess.Popen(  # noqa: S603
         [
             *docker_command(os.environ),
             "run",
@@ -612,58 +637,50 @@ def held_source_receiver(original: Receiver) -> Iterator[Receiver]:
             *native_arguments(),
             "--network",
             "none",
+            *parent_development_arguments(os.environ),
             "--mount",
             f"type=bind,src={root},dst=/shared",
             "--mount",
             f"type=bind,src={original.root},dst=/parent,readonly",
             "--mount",
             f"type=bind,src={evidence},dst=/home/retro/.native-evidence",
-            "--mount",
-            f"type=bind,src={FIXTURES},dst=/fixtures,readonly",
-            *mounts,
             "-e",
-            "PYTHONPATH=/opt/gow-full-x86",
+            "GOW_NATIVE_RESULTS=/home/retro/.native-evidence",
+            "-e",
+            "GOW_DEBUG=" + os.environ.get("GOW_PARENT_INPUT_DEBUG", "1"),
+            "-e",
+            "XDG_RUNTIME_DIR=/parent",
+            "-e",
+            "WAYLAND_DISPLAY=" + original.display,
+            "-e",
+            "GAMESCOPE_WIDTH=640",
+            "-e",
+            "GAMESCOPE_HEIGHT=480",
+            "-e",
+            "GAMESCOPE_REFRESH=30",
+            "-e",
+            "GOW_PARENT_INPUT_DISCONNECT=1",
             "-e",
             "PULSE_SERVER=unix:/parent/pulse-server",
             "-e",
             "PULSE_SINK=parent_fixture",
             "-e",
             "PULSE_SOURCE=parent_fixture.monitor",
-            "--entrypoint",
-            "/bin/sh",
             original.image,
-            "-c",
-            RESOURCE_GATE,
-            "parent-resource-gate",
             "/usr/bin/python3",
-            "/fixtures/parent_input.py",
-            "display",
-            "--backend",
-            original.backend,
-            "--display",
-            "/parent/" + original.display,
-            "--stock",
-            "--disconnect",
+            "/opt/gow-full-x86/integration.py",
+            "run",
+            identifier,
+            "--manifest-version",
+            str(MANIFEST_VERSION),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        umask=0o022,
     )
     try:
-        assert child.stdin is not None
-        assert child.stdout is not None
-        await_resource_gate(child.stdout, deadline=deadline)
-        proof = admit_resources(
-            docker=docker_command(os.environ),
-            name=name,
-            image=original.image,
-            gate=child.stdin,
-            deadline=deadline,
-        )
-        (root / "consumer-resources.json").write_text(
-            json.dumps(proof), encoding="utf-8"
-        )
         receiver = Receiver(
             root=root,
             parent=original.parent,
@@ -672,10 +689,7 @@ def held_source_receiver(original: Receiver) -> Iterator[Receiver]:
             image=original.image,
             display=original.display,
         )
-        receiver.observed(
-            lambda value: value.get("backend") == original.backend,
-            seconds=max(0, deadline - time.monotonic()),
-        )
+        _admit_receiver(receiver=receiver, name=name, deadline=deadline)
         yield receiver
     finally:
         forced = child.poll() is None

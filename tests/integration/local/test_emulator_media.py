@@ -13,6 +13,8 @@ from uuid import UUID
 import pytest
 
 from batocera_gow.host.native_remote import record, sequence
+from batocera_gow.runtime.selection import profile_selection
+from batocera_gow.runtime.stock_contract import StockContract
 
 FAILURE_EXIT = 2
 PREREQUISITE_SKIP_EXIT = 77
@@ -53,6 +55,7 @@ def select(  # noqa: PLR0913
     catalog: Path,
     required: bool = False,
     case: str = "nes-fceumm",
+    profile: str = "batocera-v43.1-generic",
 ) -> tuple[int, dict[str, object]]:
     """Select media through an installed probe in an isolated subprocess.
 
@@ -63,6 +66,7 @@ def select(  # noqa: PLR0913
         catalog: Pinned stock system and extension declarations.
         required: Whether absence of a reproduction record must fail.
         case: Public emulator case identifier.
+        profile: Explicit image selection whose stock catalog is admitted.
 
     Returns:
         Process status and its public JSON selection or failure result.
@@ -79,6 +83,7 @@ def select(  # noqa: PLR0913
             str(reproduction),
             "yes" if required else "no",
             case,
+            profile,
         ],
         cwd=output,
         capture_output=True,
@@ -87,6 +92,67 @@ def select(  # noqa: PLR0913
         timeout=5,
     )
     return completed.returncode, record(json.loads(completed.stdout))
+
+
+@pytest.mark.parametrize("profile", ["batocera-v43.1-generic", "batocera-v44-v3"])
+def test_selected_release_catalog_reaches_real_isolated_probe_and_exact_replay(
+    tmp_path: Path, pytestconfig: pytest.Config, profile: str
+) -> None:
+    """Both complete stock inputs compose with the actual selection subprocess."""
+    selection = profile_selection(profile)
+    contract = StockContract(selection)
+    catalog = pytestconfig.rootpath / "tests/assets/media" / contract.catalog_asset
+    library = tmp_path / "library"
+    (library / "nes").mkdir(parents=True)
+    media = library / "nes/private-title.nes"
+    original = b"Synthetic selection bytes, not a playable ROM"
+    media.write_bytes(original)
+    media.chmod(0o444)
+    before = media.stat()
+    code, value = select(
+        output=tmp_path / "first",
+        library=library,
+        reproduction=tmp_path / "absent",
+        catalog=catalog,
+        profile=profile,
+    )
+    assert code == 0
+    assert value["selected"] is True
+    report = record(value["report"])
+    assert report["image_selection"] == selection.record()
+    assert record(report["media"])["catalog_id"] == contract.catalog_id
+    assert "private-title" not in json.dumps(report)
+    assert str(library) not in json.dumps(report)
+    saved = tmp_path / "first/selection.json"
+    assert saved.stat().st_mode & 0o777 == PRIVATE_FILE_MODE
+    code, replayed = select(
+        output=tmp_path / "replayed",
+        library=library,
+        reproduction=saved,
+        catalog=catalog,
+        required=True,
+        profile=profile,
+    )
+    assert code == 0
+    assert replayed["selected"] is True
+    assert (tmp_path / "replayed/selection.json").read_bytes() == saved.read_bytes()
+    assert media.read_bytes() == original
+    assert_media_metadata_preserved((media,), {media.name: before})
+    # A compatible alternative cannot replace a changed recorded selection.
+    media.unlink()
+    media.write_bytes(b"Changed identity")
+    (library / "nes/alternative.nes").write_bytes(b"Never reroll to this entry")
+    code, refused = select(
+        output=tmp_path / "refused",
+        library=library,
+        reproduction=saved,
+        catalog=catalog,
+        required=True,
+        profile=profile,
+    )
+    assert code == FAILURE_EXIT
+    assert refused == {"failure": "MediaError"}
+    assert not (tmp_path / "refused/selection.json").exists()
 
 
 @pytest.mark.parametrize("contents", ["absent", "empty", "unsupported"])

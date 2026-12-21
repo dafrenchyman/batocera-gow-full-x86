@@ -37,12 +37,13 @@ from .input_transport import (
 )
 from .native_diagnostics import (
     DiagnosticError,
-    _native_init_identity,
-    _require_lease,
     bus_connection_identity,
     frontend_ready_flag,
+    native_init_identity,
     native_keyboard_inspection,
     native_keyboard_observation,
+    read_root_control_file,
+    require_input_lease,
 )
 from .native_frontend import (
     KEYBOARD_MAX_MESSAGE,
@@ -50,8 +51,8 @@ from .native_frontend import (
     KEYBOARD_PHASES,
     STOCK_KEYBOARD,
     USER_KEYBOARD,
-    _frontend_identity,
     active_frontend,
+    find_frontend_identity,
     inspect_keyboard_configuration,
     keyboard_control_pairs,
     parse_phase,
@@ -130,28 +131,6 @@ def process_receipt(process: OwnedProcess) -> dict[str, object]:
     return value
 
 
-def _root_file(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
-    descriptor = os.open(
-        path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    )
-    with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != 0
-            or info.st_nlink != 1
-            or info.st_mode & 0o022
-            or info.st_size > limit
-        ):
-            message = "Unsafe root keyboard control file"
-            raise DiagnosticError(message)
-        data = stream.read(limit + 1)
-        if len(data) > limit:
-            message = "Oversized keyboard control file"
-            raise DiagnosticError(message)
-        return data, info
-
-
 def load_keyboard_request(
     env: Mapping[str, str], home: Path = HOME
 ) -> dict[str, object]:
@@ -186,7 +165,9 @@ def load_native_request(
             raise DiagnosticError(message)
         # Resolve through the pinned directory descriptors, not a second path walk.
         control_path = Path(f"/proc/self/fd/{control}")
-        raw, request_info = _root_file(control_path / filename, KEYBOARD_MAX_MESSAGE)
+        raw, request_info = read_root_control_file(
+            control_path / filename, KEYBOARD_MAX_MESSAGE
+        )
         if stat.S_IMODE(request_info.st_mode) != CONTROL_FILE_MODE:
             message = "Keyboard request must be root-only"
             raise DiagnosticError(message)
@@ -209,11 +190,11 @@ def load_native_request(
             or not re.fullmatch(r"[0-9a-f]{32}", str(value.get("build_id")))
             or value.get("home") != filesystem_identity(os.fstat(directory))
             or value.get("control") != filesystem_identity(info)
-            or value.get("init") != _native_init_identity()
+            or value.get("init") != native_init_identity()
         ):
             message = "Keyboard request binding differs from owned native session"
             raise DiagnosticError(message)
-        marker, _ = _root_file(
+        marker, _ = read_root_control_file(
             Path(f"/proc/self/fd/{directory}/.native-owner"), KEYBOARD_MAX_MESSAGE
         )
         if marker != str(value["token"]).encode():
@@ -402,7 +383,7 @@ def _holder_cycle(
                 message = "Fixed keyboard holder lifetime expired"
                 raise InterruptedError(message)
             if not select.select([connection], [], [], 0.2)[0]:
-                _require_lease(lease)
+                require_input_lease(lease)
                 continue
             request = _receive(connection)
             if set(request) != {"phase"}:
@@ -418,7 +399,7 @@ def _holder_cycle(
                     message = "Invalid holder destruction acknowledgement"
                     raise DiagnosticError(message)
                 return
-            _require_lease(lease)
+            require_input_lease(lease)
             if stage >= len(HOLDER_EDGES) or phase != HOLDER_EDGES[stage]:
                 message = "Holder input cycle already consumed"
                 raise DiagnosticError(message)
@@ -555,7 +536,8 @@ class MonitorFactory(Protocol):
         ...
 
 
-def _monitor() -> UdevMonitor:
+def open_udev_monitor() -> UdevMonitor:
+    """Start and return an input-filtered monitor on the stock udev netlink."""
     module = importlib.import_module("pyudev")
     context: object = module.Context
     monitor: object = module.Monitor.from_netlink
@@ -570,7 +552,11 @@ def _monitor() -> UdevMonitor:
     return result
 
 
-def _bits(descriptor: int, request: int, size: int) -> list[int]:
+def read_ioctl_bits(descriptor: int, request: int, size: int) -> list[int]:
+    """Read set bit numbers in ascending order from an evdev ioctl response.
+
+    ``size`` is the response length in bytes and must match the ioctl request.
+    """
     data = bytearray(size)
     fcntl.ioctl(descriptor, request, data, True)  # noqa: FBT003 - ioctl's mutation flag is positional-only.
     return [index for index in range(size * 8) if data[index // 8] & (1 << (index % 8))]
@@ -726,7 +712,9 @@ class KeyboardDiagnostic:
             "node_identity": list(source.node.identity or ()),
             "metadata": _metadata(source),
             "input_fds": descriptors,
-            "relative_capabilities": _bits(source.reader, 0x80804522, 128),
+            "relative_capabilities": read_ioctl_bits(
+                descriptor=source.reader, request=0x80804522, size=128
+            ),
             "compositor_pid": self.compositor.pid,
             "compositor_start": self.compositor.start,
         }
@@ -881,7 +869,7 @@ class KeyboardDiagnostic:
             # The root native session is the allowed boundary for app descendants.
             if pid == self.supervisor.pid:
                 break
-        if self.binding is None or self.binding.get("init") != _native_init_identity():
+        if self.binding is None or self.binding.get("init") != native_init_identity():
             message = "Keyboard owned init binding changed"
             raise DiagnosticError(message)
 
@@ -914,7 +902,7 @@ class KeyboardDiagnostic:
         if load_keyboard_request(self.env) != self.binding:
             message = "Keyboard request changed"
             raise DiagnosticError(message)
-        _require_lease(HOME / ".native-control/lease")
+        require_input_lease(HOME / ".native-control/lease")
         if self._display_receipt() != self.display:
             message = "Keyboard pinned Wayland listener changed"
             raise DiagnosticError(message)
@@ -949,7 +937,7 @@ class KeyboardDiagnostic:
         if self.binding is None:
             message = "Keyboard source has no request binding"
             raise DiagnosticError(message)
-        self.monitor = _monitor()
+        self.monitor = open_udev_monitor()
         upstream, downstream = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.channel = upstream
         upstream.settimeout(3)
@@ -1023,8 +1011,8 @@ class KeyboardDiagnostic:
             raise DiagnosticError(message)
         self.final_reader = self.final.node.open()
         capabilities = {
-            "0": _bits(self.reader, 0x80804520, 128),
-            "1": _bits(self.reader, 0x80804521, 128),
+            "0": read_ioctl_bits(descriptor=self.reader, request=0x80804520, size=128),
+            "1": read_ioctl_bits(descriptor=self.reader, request=0x80804521, size=128),
         }
         if capabilities != {"0": [0, 1], "1": [139]}:
             message = "Keyboard source has unexpected kernel capabilities"
@@ -1181,7 +1169,11 @@ class KeyboardDiagnostic:
 
     @staticmethod
     def _active(descriptor: int | None) -> list[int]:
-        return [] if descriptor is None else _bits(descriptor, 0x80604518, 96)
+        return (
+            []
+            if descriptor is None
+            else read_ioctl_bits(descriptor=descriptor, request=0x80604518, size=96)
+        )
 
     def _read_events(self, descriptor: int) -> bytes:
         try:
@@ -1685,7 +1677,7 @@ def _focus_observation() -> dict[str, object]:
     if type(compositor) is not int:
         message = "Actual native compositor PID absent"
         raise DiagnosticError(message)
-    frontend = _frontend_identity(compositor)
+    frontend = find_frontend_identity(compositor)
     flag = frontend_ready_flag(Path("/tmp/emulationstation.ready"), os.getuid())  # noqa: S108 - stock ES private-container ready flag.
     configuration = inspect_keyboard_configuration(
         user=USER_KEYBOARD, stock=STOCK_KEYBOARD

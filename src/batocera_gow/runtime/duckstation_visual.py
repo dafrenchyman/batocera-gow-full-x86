@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, Self
 if TYPE_CHECKING:
     # The stubs expose the inherited ctypes field contract only through this alias.
     from collections.abc import Sequence
-    from ctypes import _CDataType
+    from ctypes import _CDataType  # pyright: ignore[reportPrivateUsage]
 
 RGBA_BITS = 8
 TRUE_COLOR = 4

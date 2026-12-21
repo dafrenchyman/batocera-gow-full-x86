@@ -24,8 +24,13 @@ from types import FrameType
 from batocera_gow.runtime import resources
 from batocera_gow.runtime.emulator_lifecycle import PrivateOutput
 from batocera_gow.runtime.input_transport import OwnedProcess
+from batocera_gow.runtime.integration_cases import RECEIVER_CASES
 from batocera_gow.runtime.labwc_session import reject_raw_input_access
-from batocera_gow.runtime.native_diagnostics import Desktop
+from batocera_gow.runtime.native_diagnostics import (
+    Desktop,
+    DiagnosticError,
+    input_permitted,
+)
 from batocera_gow.runtime.native_frontend import (
     NATIVE_SELECTION,
     capture_native,
@@ -38,14 +43,21 @@ from batocera_gow.runtime.native_transport_diagnostic import TRANSPORT_CASES
 from batocera_gow.runtime.resolution_adapter import ProducerMode, load_producer_mode
 from batocera_gow.runtime.resources import publish_bytes, publish_json
 from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.stock_shortcut_service import (
+    POINTER_CASE,
+    POINTER_FINISH_SECONDS,
+    packet,
+    send_packet,
+)
 from batocera_gow.runtime.stock_shortcut_service import client as native_client
-from batocera_gow.runtime.stock_shortcut_service import packet, send_packet
 from batocera_gow.runtime.stock_shortcut_service import request as native_request
 
+from .labwc_pointer import prepare_labwc_pointer
 from .transport_probe import (
     EVMAPY,
-    RECEIVER_CASES,
     STATUS,
+    CaseRow,
+    Event,
     Probe,
     ProbeError,
     Receiver,
@@ -66,6 +78,8 @@ PIXEL_TOLERANCE = 3
 MAX_SDL_EVENTS = 256
 FILE_MODE_MASK = 0o7777
 INODE_IDENTITY_PARTS = 2
+POINTER_PREPARATION_SECONDS = 0.05
+POINTER_POSITION_TOLERANCE = 2  # wl_fixed and Xwayland root-coordinate rounding.
 
 
 def request(value: Mapping[str, object]) -> dict[str, object]:
@@ -90,6 +104,74 @@ def integer(value: object) -> int:
     return int(str(value))
 
 
+def _pointer_context(state: dict[str, object], name: str) -> dict[str, object]:
+    """Project only the selected menu route from the already reached GetDetails."""
+    live = state.get("context")
+    keys = live.get("keys") if isinstance(live, dict) else None
+    shortcut = state.get("shortcut")
+    node = shortcut.get("event") if isinstance(shortcut, dict) else None
+    mappings = state.get("mappings")
+    association: bool | None = None
+    if isinstance(node, str) and isinstance(mappings, list):
+        matches: list[object] = []
+        for mapping in mappings:
+            match mapping:
+                case [[str(path), *_], [_, dict(actions)]] if path == node:
+                    matches.append(actions.get("139"))
+        association = matches == ["menu"]
+    return {
+        "observed_ns": time.monotonic_ns(),
+        "trial_context": live.get("name") == name if isinstance(live, dict) else None,
+        "menu_is_btn_left": (
+            keys.get("menu") in (272, [272]) if isinstance(keys, dict) else None
+        ),
+        "key_menu_maps_to_menu": association,
+    }
+
+
+def _check_motion_only(
+    *, receiver: Receiver, preparation: dict[str, object], events: list[Event]
+) -> None:
+    if receiver.unknown or any(event["kind"] != "motion" for event in events):
+        preparation["status"] = "unexpected-preparation-input"
+        message = "Unexpected key or button during LabWC pointer preparation"
+        raise ProbeError(message)
+
+
+def _pointer_preparation_failure(
+    result: dict[str, object], error: DiagnosticError | OSError
+) -> None:
+    result["status"] = "timeout" if isinstance(error, TimeoutError) else "unavailable"
+    result["error_class"] = type(error).__name__
+    result["error"] = error.errno if isinstance(error, OSError) else str(error)
+
+
+def _confirm_x11_pointer(
+    *, desktop: Desktop, receiver: Receiver, trace: dict[str, object], deadline: float
+) -> None:
+    target: dict[str, object] = {"route": "owned-x11-core-query-pointer"}
+    trace["x11_after_motion"] = target
+    try:
+        child = desktop.native_pointer_child(deadline=deadline)
+    except InterruptedError:
+        raise
+    except (DiagnosticError, OSError) as error:
+        _pointer_preparation_failure(target, error)
+    else:
+        target["observed_ns"] = time.monotonic_ns()
+        target["status"] = (
+            "owned-receiver"
+            if child and child == receiver.window
+            else "other-x11-window"
+            if child
+            else "root-or-other-screen"
+        )
+    require(
+        target["status"] == "owned-receiver",
+        "X11 pointer target was not proven to be the owned receiver",
+    )
+
+
 class ConsumerProcess:
     """Own a real installed SDL child and a read-only fresh snapshot channel."""
 
@@ -109,6 +191,12 @@ class ConsumerProcess:
         self.backend, self.role = backend, role
         self.mode = mode
         self.selection = selection
+        selected_output = os.environ.get("GOW_NATIVE_RESULTS")
+        self.output_directory = (
+            Path(selected_output)
+            if selected_output == "/home/retro/.native-evidence"
+            else None
+        )
         self.frames_submitted = 0
         self.channel, child_channel = socket.socketpair(
             socket.AF_UNIX, socket.SOCK_SEQPACKET
@@ -338,6 +426,7 @@ class ConsumerProcess:
         """Reap normally within three seconds; forced cleanup cannot count as pass."""
         process, pin = self.process, self.pin
         started = time.monotonic_ns()
+        output_directory = output_directory or self.output_directory
         result: dict[str, object] = {}
         try:
             if process is not None:
@@ -364,6 +453,7 @@ class ConsumerProcess:
                         else None
                     )
                     observation = self.stderr.observation()
+                    original, original_state = self.stderr.snapshot_original()
                     match = (
                         re.fullmatch(
                             rb"XIO:  fatal IO error [0-9]+ \([^\n]+\)"
@@ -385,17 +475,22 @@ class ConsumerProcess:
                         "source": "owned-child-stderr",
                         "expected_display": self.display,
                     }
+                    if original_state.get("original_failure") is not None:
+                        stderr_record["original_read_failure"] = original_state[
+                            "original_failure"
+                        ]
                     result["stderr"] = stderr_record
-                    if raw and match is None and output_directory is not None:
+                    if original and output_directory is not None:
                         name = (
                             f"native-transport-{self.role or self.backend}-stderr.log"
                         )
-                        retained = raw[:MAX_CONSUMER_STDERR_BYTES]
+                        retained = original[:MAX_CONSUMER_STDERR_BYTES]
                         publish_bytes(output_directory / name, retained)
                         stderr_record.update(
                             private_path=name,
                             private_bytes=len(retained),
-                            private_truncated=len(raw) > len(retained),
+                            private_truncated=original_state["truncated"] is True
+                            or len(original) > len(retained),
                         )
         finally:
             with ExitStack() as cleanup:
@@ -1155,6 +1250,9 @@ class NativeProbe(Probe):
         self.initial_context: dict[str, object] | None = None
         self.original_include_common = True
         self.generation_running = False
+        self.pointer_trace: dict[str, object] | None = None
+        self.pointer_arm_pending = False
+        self.pointer_context: dict[str, object] | None = None
         self.result["requirements"] = [
             "Bound installed non-root cap-free/NNP receiver and renewable host lease",
             (
@@ -1268,7 +1366,7 @@ class NativeProbe(Probe):
         """Create the fixed root source and an app-owned stock-derived mapping."""
         require(self.pad is None, "Cannot replace live native pad")
         reply = request({"command": "suite-pad", "operation": "create"})
-        self.pad = SessionPad(request=native_request)
+        self.pad = SessionPad(request=self._pad_request)
         source = object_record(reply["source"])
         self.source_records.append(source)
         node = source.get("node")
@@ -1278,6 +1376,142 @@ class NativeProbe(Probe):
         )
         self.pad_node = str(node)
         self.write_pad_configuration(Path(self.pad_node).name)
+
+    def _pad_request(self, value: Mapping[str, object]) -> dict[str, object]:
+        # Arm inside the existing Guide write request. No separate readiness
+        # handshake or observed input is required to send the original chord.
+        trace = self.pointer_trace
+        if trace is None:
+            return native_request(value)
+        if self.pointer_arm_pending and value.get("operation") == "edge":
+            self.pointer_arm_pending = False
+            value = {**value, "observe_pointer": True}
+        result = native_request(value)
+        if "pointer_before_release" in result:
+            trace["before_release"] = result["pointer_before_release"]
+            trace["armed"] = result.get("pointer_armed")
+        return result
+
+    def _prepare_pointer_button(self) -> None:
+        trace = self.pointer_trace
+        if trace is None:
+            super()._prepare_pointer_button()
+            return
+        preparation: dict[str, object] = {
+            "route": "private-labwc-virtual-pointer",
+            "status": "unavailable",
+        }
+        trace["preparation"] = preparation
+        desktop, compositor, mode = self.desktop, self.compositor, self.mode
+        if desktop is None or compositor is None or mode is None:
+            message = "Owned LabWC, X11 display or producer mode is missing"
+            raise ProbeError(message)
+        receiver = self.active_receiver()
+        deadline = time.monotonic() + POINTER_PREPARATION_SECONDS
+        try:
+            require(
+                desktop.dimensions() == (mode.width, mode.height),
+                "Owned X11 dimensions differ from the pointer preparation mode",
+            )
+            _check_motion_only(
+                receiver=receiver, preparation=preparation, events=receiver.read()
+            )
+            x, y = prepare_labwc_pointer(
+                compositor=compositor, mode=mode, deadline=deadline
+            )
+        except InterruptedError:
+            raise
+        except (DiagnosticError, OSError) as error:
+            _pointer_preparation_failure(preparation, error)
+            message = "LabWC pointer preparation did not complete"
+            raise ProbeError(message) from error
+        preparation["status"] = "motion-not-observed"
+        preparation["expected_position"] = [x, y]
+        self._observe_prepared_motion(
+            receiver=receiver,
+            preparation=preparation,
+            position=(x, y),
+            deadline=deadline,
+        )
+        _confirm_x11_pointer(
+            desktop=desktop, receiver=receiver, trace=trace, deadline=deadline
+        )
+        _check_motion_only(
+            receiver=receiver,
+            preparation=preparation,
+            events=receiver.collect(max(0.0, deadline - time.monotonic())),
+        )
+
+    @staticmethod
+    def _observe_prepared_motion(
+        *,
+        receiver: Receiver,
+        preparation: dict[str, object],
+        position: tuple[int, int],
+        deadline: float,
+    ) -> None:
+        x, y = position
+        while (remaining := deadline - time.monotonic()) > 0:
+            input_permitted()
+            events = receiver.read()
+            _check_motion_only(
+                receiver=receiver, preparation=preparation, events=events
+            )
+            for event in events:
+                if (
+                    event["kind"] == "motion"
+                    and max(abs(event["x"] - x), abs(event["y"] - y))
+                    <= POINTER_POSITION_TOLERANCE
+                    and time.monotonic() < deadline
+                ):
+                    preparation["status"] = "owned-receiver-motion"
+                    preparation["motion"] = event
+                    return
+            time.sleep(min(0.005, remaining))
+        message = "Owned X11 receiver did not observe LabWC pointer motion"
+        raise ProbeError(message)
+
+    def pointer_button(self, row: CaseRow) -> None:
+        """Establish the pointer with motion before the unchanged stock click."""
+        if self.selected_case != POINTER_CASE:
+            super().pointer_button(row)
+            return
+        trace: dict[str, object] = {"schema": 1, "status": "not-armed"}
+        if self.pointer_context is not None:
+            trace["context_before_canary"] = self.pointer_context
+        row["pointer_observation"] = trace
+        self.pointer_trace = trace
+        self.pointer_arm_pending = True
+        try:
+            super().pointer_button(row)
+        finally:
+            try:
+                if not self.pointer_arm_pending:
+                    self._finish_pointer_observation(trace)
+            finally:
+                self.pointer_trace = None
+                self.pointer_arm_pending = False
+
+    @staticmethod
+    def _finish_pointer_observation(trace: dict[str, object]) -> None:
+        try:
+            result = native_request(
+                {"command": "suite-pad", "operation": "pointer-finish"},
+                timeout=POINTER_FINISH_SECONDS,
+            )
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            trace["status"] = "finish-unavailable"
+            trace["error_class"] = type(error).__name__
+            if isinstance(error, OSError):
+                trace["errno"] = error.errno
+        else:
+            trace.update(
+                (key, result[key])
+                for key in ("status", "armed", "after_action")
+                if key in result
+            )
 
     def start_evmapy(self) -> None:
         """Start existing root stock generation and qualify its real source/config."""
@@ -1424,7 +1658,8 @@ class NativeProbe(Probe):
         self, name: str, mappings: Mapping[str, str | list[str]]
     ) -> None:
         """Pin root-observed persisted bytes only after actual stock shortcuts agree."""
-        observation = self.context_file(self.stock_state())
+        state = self.stock_state()
+        observation = self.context_file(state)
         require(observation is not None, "Stock context file observation missing")
         if observation is None:
             return
@@ -1436,6 +1671,8 @@ class NativeProbe(Probe):
             "Stock command did not leave the requested owned native context",
         )
         self.context_observation = observation
+        if self.selected_case == POINTER_CASE and name == "trial-chord-one":
+            self.pointer_context = _pointer_context(state, name)
 
     def restore_context(self) -> None:
         """Restore through the app stock API and independently observe actual reset."""

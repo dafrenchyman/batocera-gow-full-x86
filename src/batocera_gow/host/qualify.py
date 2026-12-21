@@ -48,6 +48,7 @@ class Arguments(argparse.Namespace):
     native_authorized_root: str | None = None
     resume_review: Path | None = None
     reviewed_native: list[Path] | None = None
+    from_run: list[Path] | None = None
 
 
 def _interrupt(_number: int, _frame: FrameType | None) -> NoReturn:
@@ -93,10 +94,21 @@ def parse_arguments(argv: Sequence[str] | None = None) -> Arguments:
         action="append",
         help="Accepted native review report.json; repeat for each reviewed case",
     )
+    parser.add_argument(
+        "--from-run",
+        type=Path,
+        action="append",
+        help=(
+            "Explicit compatible saved packaged native run; repeat to compose all, "
+            "without SSH/native execution"
+        ),
+    )
     args = Arguments(project_root=Path.cwd())
     _ = parser.parse_args(args=argv, namespace=args)
     if (args.resume_review is None) != (args.reviewed_native is None):
         parser.error("--resume-review and --reviewed-native are required together")
+    if args.resume_review is not None and args.from_run:
+        parser.error("--from-run and --resume-review are distinct qualification modes")
     return args
 
 
@@ -161,17 +173,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 + "\n"
             )
             return int(report["full_qualification"] is not True)
-        ssh = settings.ssh()
-        require_authorization(
-            enabled=args.authorize_native,
-            target=ssh.target,
-            authorized_target=args.native_authorized_target,
-            host_root=settings.get("BATOCERA_GOW_HOST_ROOT", "/etc/wolf")
-            or "/etc/wolf",
-            authorized_root=args.native_authorized_root,
-            workers=None,
-            worker_environment=settings.values,
-        )
+        if not args.from_run:
+            ssh = settings.ssh()
+            require_authorization(
+                enabled=args.authorize_native,
+                target=ssh.target,
+                authorized_target=args.native_authorized_target,
+                host_root=settings.get("BATOCERA_GOW_HOST_ROOT", "/etc/wolf")
+                or "/etc/wolf",
+                authorized_root=args.native_authorized_root,
+                workers=None,
+                worker_environment=settings.values,
+            )
         # Derive only evidence/artifact selections, never reread configuration.
         native_settings = HostSettings(
             {
@@ -187,7 +200,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             snapshot,
             lambda: preservation_evidence(snapshot, build, stock),
             LocalChecks(root, processes, settings.values),
-            PackagedChecks(snapshot.image, docker, processes, settings.values),
+            PackagedChecks(
+                image=snapshot.image,
+                docker=docker,
+                processes=processes,
+                environment=settings.values,
+                selectors=() if args.from_run else ("all",),
+            ),
             lambda: open_native_session(
                 native_settings,
                 project_root=root,
@@ -197,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 worker_environment=settings.values,
             ),
             artifacts=artifacts,
+            saved_runs=args.from_run or (),
         )
         with _signals():
             report = qualification.run()

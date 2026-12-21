@@ -206,7 +206,11 @@ def test_ssh_transport_keeps_request_private_and_uses_owned_destination(
     arguments, stdin = boundary.calls[0]
     assert "private-request-value" not in " ".join(arguments)
     assert stdin is not None
-    request = record(decode(stdin))
+    source, separator, payload = stdin.partition("\n")
+    assert separator
+    assert source
+    assert len(arguments[-1].encode()) < 131072
+    request = record(decode(payload))
     assert request["config"] == "private-request-value"
     assert request["deployment_root"] == "/srv/fixture-owned"
     assert arguments[0] == "ssh"

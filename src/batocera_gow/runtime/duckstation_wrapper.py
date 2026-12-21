@@ -28,7 +28,10 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from .duckstation_visual import VisualError, discover_visual
+from . import duckstation_visual
+from .duckstation_visual import VisualError
+from .integration_logs import source_log_mount, validate_duckstation_logs
+from .project_debug import DebugPolicyError, ProjectEvents, debug_value
 
 SETTINGS = Path("/userdata/system/configs/duckstation/settings.ini")
 STOCK_EXECUTABLE = "/usr/bin/duckstation-qt"
@@ -71,6 +74,13 @@ def renderer(path: Path) -> str:
     return value
 
 
+def _validate_visual(visual: int) -> None:
+    """Refuse non-integer or out-of-range native X11 visual identifiers."""
+    if type(visual) is not int or visual <= 0 or visual > MAX_VISUAL_ID:
+        message = "Discovery returned an invalid native X11 visual"
+        raise VisualError(message)
+
+
 def launch(
     arguments: Sequence[str], settings: Path, discover: Callable[[], int]
 ) -> None:
@@ -87,27 +97,81 @@ def launch(
             renderers on failure; OpenGL failures must remain visible failures.
         OSError: If the stock executable or generated settings are unavailable.
         ValueError: If the generated renderer or discovery result is invalid.
+        RuntimeError: If an integration writer escaped its bounded source mount.
     """
-    forwarded = list(arguments)
-    # Stock44 explicitly chooses native Wayland after generation. X11 visuals
-    # cannot describe that surface. Legacy stock still selects xcb.
-    if (
-        renderer(settings) == "OpenGL"
-        and os.environ.get("QT_QPA_PLATFORM") != "wayland"
-    ):
-        try:
-            visual = discover()
-        except OSError as error:
-            # Loader/connection exceptions may contain private environment paths.
-            message = "Cannot load or query live EGL/X11 for automatic visual discovery"
-            raise VisualError(message) from error
-        if type(visual) is not int or visual <= 0 or visual > MAX_VISUAL_ID:
-            message = "Discovery returned an invalid native X11 visual"
-            raise VisualError(message)
-        forwarded = ["-visual", hex(visual), *forwarded]
-    # Absolute exec avoids PATH recursion and retains the real stock executable,
-    # PID/exit chain, generated environment and every remaining argument.
-    os.execv(STOCK_EXECUTABLE, [STOCK_EXECUTABLE, *forwarded])  # noqa: S606
+    os.environ["GOW_DEBUG"] = debug_value(os.environ)
+    events = ProjectEvents(
+        component="duckstation", environment=os.environ, stream=sys.stderr
+    )
+    operation = "settings"
+    reason = "settings"
+    try:
+        selected = renderer(settings)
+        platform = os.environ.get("QT_QPA_PLATFORM")
+        events.emit(
+            operation=operation,
+            outcome="selected",
+            facts={
+                "renderer": (
+                    selected
+                    if selected in {"OpenGL", "Vulkan", "Software", "Automatic"}
+                    else "other"
+                ),
+                "platform": (
+                    platform
+                    if platform in {"wayland", "xcb"}
+                    else "unset"
+                    if platform is None
+                    else "other"
+                ),
+            },
+        )
+        forwarded = list(arguments)
+        operation = "correction"
+        # Stock44's native Wayland surface cannot use an X11 visual.
+        if selected == "OpenGL" and platform != "wayland":
+            events.emit(operation, "entered")
+            reason = "visual-discovery"
+            try:
+                visual = discover()
+            except OSError as error:
+                # Loader/connection exceptions may contain private environment paths.
+                message = (
+                    "Cannot load or query live EGL/X11 for automatic visual discovery"
+                )
+                raise VisualError(message) from error
+            try:
+                _validate_visual(visual)
+            except VisualError:
+                reason = "invalid-visual"
+                raise
+            forwarded = ["-visual", hex(visual), *forwarded]
+            events.emit(operation, "applied")
+        else:
+            events.emit(
+                operation=operation,
+                outcome="skipped",
+                facts={
+                    "reason": "native-wayland"
+                    if platform == "wayland"
+                    else "not-opengl"
+                },
+            )
+        operation = "exec"
+        reason = "exec"
+        if os.environ.get("GOW_NATIVE_RESULTS") == "/home/retro/.native-evidence":
+            # Configgen has finished and may have changed the generated path.
+            # Refuse before the actual writer starts, not after copying its log.
+            validate_duckstation_logs(
+                settings.parent,
+                expected_mount=source_log_mount(),
+            )
+        events.emit(operation, "entered")
+        # Absolute exec preserves PID/exit chain, generated environment and argv.
+        os.execv(STOCK_EXECUTABLE, [STOCK_EXECUTABLE, *forwarded])  # noqa: S606
+    except (VisualError, OSError, ValueError, configparser.Error) as error:
+        events.refused(operation=operation, error=error, reason=reason)
+        raise
 
 
 def main() -> int:
@@ -125,7 +189,10 @@ def main() -> int:
     exec failures return 1 without a renderer fallback.
     """
     try:
-        launch(sys.argv[1:], SETTINGS, discover_visual)
+        launch(sys.argv[1:], SETTINGS, duckstation_visual.discover_visual)
+    except DebugPolicyError as error:
+        sys.stderr.write("DuckStation compatibility wrapper: " + str(error) + ".\n")
+        return 1
     except VisualError as error:
         sys.stderr.write(
             "DuckStation compatibility wrapper: OpenGL launch refused: "

@@ -4,6 +4,7 @@ import ctypes as c
 import json
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -23,8 +24,8 @@ from batocera_gow.runtime.input_transport import OwnedProcess
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    # ctypes exposes no public generic pointer annotation.
-    from ctypes import _CDataType, _Pointer
+    # ctypes has no public aliases for its inherited field and pointer types.
+    from ctypes import _CDataType, _Pointer  # pyright: ignore[reportPrivateUsage]
 
 
 # Independent public Xlib ABI, not the implementation's error-event definition.
@@ -335,8 +336,8 @@ def failure_pair(x: c.CDLL, desktop: native.Desktop, window: int, mode: str) -> 
             if mode.startswith("failure-bootstrap"):
                 result = bootstrap_checkpoint(path, (process.pid, start, window))
             else:
-                result = native._capture_failure_pair(  # noqa: SLF001 - Exercise the exact private capture seam.
-                    desktop, path, (process.pid, start, window)
+                result = native.capture_failure_pair(
+                    desktop=desktop, path=path, selected=(process.pid, start, window)
                 )
             expected = {
                 "failure-pair": "complete",
@@ -355,6 +356,69 @@ def failure_pair(x: c.CDLL, desktop: native.Desktop, window: int, mode: str) -> 
         if mode == "failure-pair-loss":
             setattr(x, operation, original)
     return destroyed
+
+
+def stalled_pointer_query(desktop: native.Desktop) -> None:
+    """A silent owned X server cannot extend the existing drain budget."""
+    server = desktop.native_compositor
+    assert server is not None
+    proc_status = Path(f"/proc/{server.pid}/status")
+    server.send(signal.SIGSTOP)
+    try:
+        limit = time.monotonic() + 0.5
+        while "State:\tT" not in proc_status.read_text(encoding="ascii"):
+            assert time.monotonic() < limit
+            time.sleep(0.001)
+        started = time.monotonic()
+        try:
+            desktop.native_pointer_child(deadline=started + 0.05)
+        except TimeoutError:
+            assert time.monotonic() - started < 0.5
+        else:
+            message = "Stopped X server must not return an admitted pointer target"
+            raise AssertionError(message)
+    finally:
+        server.send(signal.SIGCONT)
+
+
+def pointer_targets(
+    x: c.CDLL, *, desktop: native.Desktop, focused: int, covering: int
+) -> None:
+    """Distinguish real core pointer targeting from unchanged keyboard focus."""
+    x.XDisableAccessControl.argtypes = [c.c_void_p]
+    x.XEnableAccessControl.argtypes = [c.c_void_p]
+    x.XMapRaised.argtypes = [c.c_void_p, c.c_ulong]
+    x.XWarpPointer.argtypes = [
+        c.c_void_p,
+        c.c_ulong,
+        c.c_ulong,
+        c.c_int,
+        c.c_int,
+        c.c_uint,
+        c.c_uint,
+        c.c_int,
+        c.c_int,
+    ]
+    d = desktop.display
+    # This private Xvfb has no TCP listener. Relax its cookie requirement
+    # only while exercising the enrolled local listener's native setup shape.
+    x.XDisableAccessControl(d)
+    try:
+        x.XWarpPointer(d, 0, focused, 0, 0, 0, 0, 10, 10)
+        x.XSync(d, 0)
+        assert desktop.native_pointer_child(deadline=time.monotonic() + 0.05) == focused
+        x.XMapRaised(d, covering)
+        x.XSync(d, 0)
+        assert (
+            desktop.native_pointer_child(deadline=time.monotonic() + 0.05) == covering
+        )
+        window, revert = c.c_ulong(), c.c_int()
+        x.XGetInputFocus(d, c.byref(window), c.byref(revert))
+        assert window.value == focused
+        stalled_pointer_query(desktop)
+    finally:
+        x.XEnableAccessControl(d)
+        x.XSync(d, 0)
 
 
 # Keep ordered real-Xlib scenarios in their owned child.
@@ -516,7 +580,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
             "receiver-legacy",
         }:
             managed_receiver(x, desktop, other, mode)
-        elif mode == "native-listener":
+        elif mode in ("native-listener", "native-pointer-target"):
             descriptor = int(x.XConnectionNumber(d))
             with socket.fromfd(descriptor, socket.AF_UNIX, socket.SOCK_STREAM) as wire:
                 peer = struct.unpack(
@@ -564,6 +628,13 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
                             "executable": "/usr/bin/labwc",
                             "authentication": "SO_PEERCRED-owned-compositor-listener",
                         }
+                        if mode == "native-pointer-target":
+                            pointer_targets(
+                                x=x,
+                                desktop=authenticated,
+                                focused=window,
+                                covering=second,
+                            )
                     finally:
                         authenticated.close()
                     executable = Path("/proc/self/exe")

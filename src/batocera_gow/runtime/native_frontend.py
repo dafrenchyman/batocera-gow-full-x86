@@ -17,9 +17,10 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from types import TracebackType
 from typing import Self, TextIO
@@ -421,7 +422,17 @@ def native_status(path: Path) -> dict[str, object] | None:
     return status
 
 
-def active_frontend() -> bool:
+def _frontend_capture_remaining(deadline: float | None) -> float:
+    if deadline is None:
+        return math.inf
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        message = "Native frontend capture deadline expired"
+        raise DiagnosticError(message)
+    return remaining
+
+
+def active_frontend(*, deadline: float | None = None) -> bool:
     """Require actual matching list output, not wlrctl's potentially masked zero."""
     result = subprocess.run(
         [
@@ -434,7 +445,7 @@ def active_frontend() -> bool:
         check=False,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=min(5, _frontend_capture_remaining(deadline)),
     )
     lines = result.stdout.splitlines()
     return (
@@ -445,14 +456,25 @@ def active_frontend() -> bool:
     )
 
 
-def capture_native(path: Path, mode: ProducerMode) -> dict[str, object]:
-    """Capture the real inner output and validate PNG dimensions before publish."""
+def capture_native(
+    path: Path, mode: ProducerMode, *, deadline: float | None = None
+) -> dict[str, object]:
+    """Capture matching output geometry within the caller's deadline if provided."""
+    data, receipt = _read_native_capture(path=path, mode=mode, deadline=deadline)
+    publish_bytes(path, data)
+    return receipt
+
+
+def _read_native_capture(
+    path: Path, mode: ProducerMode, *, deadline: float | None
+) -> tuple[bytes, dict[str, object]]:
+    """Get the original grim bytes and geometry without publishing evidence."""
     query = subprocess.run(
         ["/usr/bin/wlr-randr", "--json"],
         check=True,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=min(5, _frontend_capture_remaining(deadline)),
     )
     raw: object = json.loads(query.stdout)
     if not isinstance(raw, list):
@@ -483,7 +505,7 @@ def capture_native(path: Path, mode: ProducerMode) -> dict[str, object]:
         ["/usr/bin/grim", "-o", str(output["name"]), "-"],
         check=True,
         capture_output=True,
-        timeout=10,
+        timeout=min(10, _frontend_capture_remaining(deadline)),
     )
     data = screenshot.stdout
     if (
@@ -494,8 +516,8 @@ def capture_native(path: Path, mode: ProducerMode) -> dict[str, object]:
     ):
         message = "Native screenshot has incorrect PNG geometry"
         raise DiagnosticError(message)
-    publish_bytes(path, data)
-    return {
+    _frontend_capture_remaining(deadline)
+    return data, {
         "path": path.name,
         "width": mode.width,
         "height": mode.height,
@@ -507,7 +529,7 @@ def capture_native(path: Path, mode: ProducerMode) -> dict[str, object]:
     }
 
 
-def _frontend_identity(compositor: int) -> dict[str, object]:
+def find_frontend_identity(compositor: int) -> dict[str, object]:
     """Find one actual executable within the owned compositor's app ancestry."""
     candidates: list[dict[str, object]] = []
     for proc in Path("/proc").iterdir():
@@ -538,21 +560,17 @@ def _frontend_identity(compositor: int) -> dict[str, object]:
     return candidates[0]
 
 
-def _frontend_checkpoint(
-    capture_path: Path,
-    mode: ProducerMode,
-    status: dict[str, object],
-    flag: list[int],
-    *,
-    frontend: dict[str, object] | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
-    """Pin independent process/input identities around an activated-ID capture."""
+def _frontend_compositor(status: dict[str, object]) -> int:
     compositor = status["compositor_pid"]
     if not isinstance(compositor, int):
         message = "Native compositor identity is absent"
         raise DiagnosticError(message)
-    identity = _frontend_identity(compositor)
-    candidate = {
+    return compositor
+
+
+def _frontend_candidate(identity: dict[str, object], flag: object) -> dict[str, object]:
+    """Record the stock candidate without claiming a visible menu."""
+    return {
         **identity,
         "executable": "emulationstation",
         "initialization_candidate": True,
@@ -561,7 +579,22 @@ def _frontend_checkpoint(
         "active_app_id": "emulationstation",
         "pid_window_join": "not provided by foreign-toplevel protocol",
     }
-    if frontend is not None and candidate != frontend:
+
+
+def _frontend_checkpoint(
+    *,
+    capture_path: Path,
+    mode: ProducerMode,
+    status: dict[str, object],
+    frontend: dict[str, object],
+    deadline: float,
+) -> dict[str, object]:
+    """Require the original live identities and activation around one capture."""
+    _frontend_capture_remaining(deadline)
+    compositor = _frontend_compositor(status)
+    identity = find_frontend_identity(compositor)
+    flag = frontend["ready_flag_identity"]
+    if _frontend_candidate(identity, flag) != frontend:
         message = "Native frontend identity differs from original candidate"
         raise DiagnosticError(message)
     pid, sources = identity["pid"], status["sources"]
@@ -591,7 +624,7 @@ def _frontend_checkpoint(
             input_permitted()
             if (
                 select.select(handles, [], [], 0)[0]
-                or not active_frontend()
+                or not active_frontend(deadline=deadline)
                 or frontend_ready_flag(FRONTEND_READY, os.getuid()) != flag
                 or native_status(INPUT_STATUS) != status
                 or confined_process(
@@ -604,16 +637,12 @@ def _frontend_checkpoint(
             ):
                 message = "Native frontend/input identity changed during capture"
                 raise DiagnosticError(message)
+            _frontend_capture_remaining(deadline)
 
         check()
-        capture = capture_native(capture_path, mode)
+        capture = capture_native(path=capture_path, mode=mode, deadline=deadline)
         check()
-    return {
-        "status": "passed",
-        "frontend": candidate,
-        "transport": status,
-        "captures": [capture],
-    }, capture
+    return capture
 
 
 def _wait_frontend_activation(
@@ -635,7 +664,7 @@ def _wait_frontend_activation(
         ):
             message = "Native frontend/input identity changed during capture"
             raise DiagnosticError(message)
-        identity = _frontend_identity(compositor)
+        identity = find_frontend_identity(compositor)
         if any(frontend.get(key) != value for key, value in identity.items()):
             message = "Native frontend identity differs from original candidate"
             raise DiagnosticError(message)
@@ -650,14 +679,14 @@ def _wait_frontend_activation(
     raise DiagnosticError(message)
 
 
-def _active_menu() -> str | None:
+def _active_menu(*, deadline: float | None = None) -> str | None:
     """Observe an active stock menu title without inventing a PID/window join."""
     result = subprocess.run(
         ["/usr/bin/wlrctl", "toplevel", "list", "state:active"],
         check=False,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=min(5, _frontend_capture_remaining(deadline)),
     )
     lines = result.stdout.splitlines()
     if (
@@ -680,14 +709,14 @@ def _wait_menu(
             message = "Stock menu exited before its display checkpoint"
             raise DiagnosticError(message)
         output = log.read_text(encoding="utf-8", errors="replace")
-        active = _active_menu()
+        active = _active_menu(deadline=deadline if context == "wayland" else None)
         if (
             re.findall(r'\[GL\] Found GL context: "([^"]+)"', output) == [context]
             and "[GL] Vendor: NVIDIA Corporation, Renderer: " in output
             and active is not None
         ):
             return active
-        time.sleep(0.05)
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     message = "Stock menu context/rendering readiness deadline expired"
     raise DiagnosticError(message)
 
@@ -787,6 +816,63 @@ class _MenuObservation:
     deadline: float
 
 
+def _flat_menu_entries(data: bytes) -> bool:
+    """Detect only a solid interior of the stock NoCore Ozone entry pane."""
+    # Use stock Pillow only when this diagnostic actually samples the menu.
+    from PIL import Image  # noqa: PLC0415
+
+    with BytesIO(data) as stream, Image.open(stream, formats=("PNG",)) as frame:
+        width, height = frame.size
+        # Stay inside the right-hand list, below its first highlight and
+        # away from sidebars, header and footer at the supported producer modes.
+        with frame.crop(
+            (3 * width // 8, height // 4, 7 * width // 8, 3 * height // 4)
+        ) as pane:
+            return len(pane.getcolors(maxcolors=1) or ()) == 1
+
+
+def _capture_wayland_menu(
+    *,
+    path: Path,
+    mode: ProducerMode,
+    deadline: float,
+    check: Callable[[], None],
+) -> dict[str, object]:
+    """Publish the first frame without the known blank pane, pending review."""
+    first_flat = None
+    try:
+        while time.monotonic() < deadline:
+            check()
+            data, receipt = _read_native_capture(
+                path=path, mode=mode, deadline=deadline
+            )
+            flat = _flat_menu_entries(data)
+            check()
+            if not flat:
+                publish_bytes(path, data)
+                return receipt
+            if first_flat is None:
+                first_flat = data
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        failure = error
+    else:
+        failure = DiagnosticError(
+            "Stock Wayland menu entry pane stayed flat until deadline"
+            if first_flat is not None
+            else "Stock Wayland menu capture deadline expired"
+        )
+    if first_flat is not None:
+        try:
+            publish_bytes(path.with_name("frontend-failure.png"), first_flat)
+        except OSError as evidence_error:
+            failure.add_note(
+                "Retaining rejected Wayland frame failed: "
+                f"{type(evidence_error).__name__} (errno {evidence_error.errno})"
+            )
+    raise failure
+
+
 def _capture_menu(
     *,
     child: subprocess.Popen[bytes],
@@ -832,7 +918,12 @@ def _capture_menu(
                 time.monotonic() >= observation.deadline
                 or not process.valid()
                 or child.poll() is not None
-                or _active_menu() != observation.active
+                or _active_menu(
+                    deadline=observation.deadline
+                    if observation.protocol == "wayland"
+                    else None
+                )
+                != observation.active
                 or native_status(INPUT_STATUS) != status
                 or Path(f"/proc/{child.pid}/exe").resolve()
                 != Path("/usr/bin/retroarch").resolve()
@@ -844,10 +935,17 @@ def _capture_menu(
             ):
                 message = "Native consumer identity/display changed during capture"
                 raise DiagnosticError(message)
+            if observation.protocol == "wayland":
+                _frontend_capture_remaining(observation.deadline)
 
-        check()
-        capture = capture_native(path, mode)
-        check()
+        if observation.protocol == "wayland":
+            capture = _capture_wayland_menu(
+                path=path, mode=mode, deadline=observation.deadline, check=check
+            )
+        else:
+            check()
+            capture = capture_native(path, mode)
+            check()
     return identity, capture, window
 
 
@@ -989,18 +1087,18 @@ def probe_keyboard(
                 "Native raw keyboard focus, configuration or input identity changed"
             )
             raise DiagnosticError(message)
-        identity = _frontend_identity(compositor)
+        identity = find_frontend_identity(compositor)
         if any(frontend.get(key) != value for key, value in identity.items()):
             message = "Native frontend identity differs from original candidate"
             raise DiagnosticError(message)
 
     check()
-    _, before = _frontend_checkpoint(
+    before = _frontend_checkpoint(
         capture_path=directory / "frontend-keyboard-before.png",
         mode=mode,
         status=status,
-        flag=flag,
         frontend=frontend,
+        deadline=deadline,
     )
     before["captured_monotonic_ns"] = time.monotonic_ns()
     captures.append(before)
@@ -1013,12 +1111,12 @@ def probe_keyboard(
                 phases.append(client.request(phase))
                 check()
             for index in (1, 2):
-                _, capture = _frontend_checkpoint(
+                capture = _frontend_checkpoint(
                     capture_path=directory / f"frontend-keyboard-after-{index}.png",
                     mode=mode,
                     status=status,
-                    flag=flag,
                     frontend=frontend,
+                    deadline=deadline,
                 )
                 capture["captured_monotonic_ns"] = time.monotonic_ns()
                 captures.append(capture)
@@ -1078,22 +1176,48 @@ def observe_frontend(directory: Path, timeout: float) -> int:
                 continue
             status = native_status(INPUT_STATUS)
             flag = frontend_ready_flag(FRONTEND_READY, os.getuid())
-            if status is not None and flag is not None and active_frontend():
-                checkpoint, frontend_capture = _frontend_checkpoint(
-                    capture_path=directory / "frontend-ready.png",
-                    mode=mode,
-                    status=status,
-                    flag=flag,
+            if (
+                status is not None
+                and flag is not None
+                and active_frontend(deadline=deadline)
+            ):
+                frontend = _frontend_candidate(
+                    find_frontend_identity(_frontend_compositor(status)), flag
                 )
-                result.update(checkpoint)
+                if os.environ.get("GOW_INTEGRATION_CASE", "").startswith("frontend/"):
+                    result.update(frontend=frontend, transport=status)
+                    # Integration-only import avoids pulling device-free setup
+                    # back into production runtime's import/initialization cycle.
+                    from .resolution_contract import collect_resolution_contract  # noqa: PLC0415 - integration-only import avoids the startup cycle.
+
+                    result["resolution_contract"] = collect_resolution_contract(
+                        selection=NATIVE_SELECTION,
+                        directory=directory,
+                        deadline=deadline,
+                    )
+                # The first required image comes after resolution preparation,
+                # before input or NoCore. Only visual review can admit a menu.
+                captures = [
+                    _frontend_checkpoint(
+                        capture_path=directory / "frontend-ready.png",
+                        mode=mode,
+                        status=status,
+                        frontend=frontend,
+                        deadline=deadline,
+                    ),
+                ]
                 consumers: list[dict[str, object]] = []
-                captures = [frontend_capture]
-                result.update(consumers=consumers, captures=captures)
+                result.update(
+                    frontend=frontend,
+                    transport=status,
+                    consumers=consumers,
+                    captures=captures,
+                )
                 if os.environ.get("GOW_NATIVE_KEYBOARD") == "key-menu-once":
                     result["keyboard_source"] = probe_keyboard(
                         directory=directory,
                         mode=mode,
-                        checkpoint=checkpoint,
+                        checkpoint=result,
                         deadline=deadline,
                         captures=captures,
                     )
@@ -1111,17 +1235,17 @@ def observe_frontend(directory: Path, timeout: float) -> int:
                     deadline=deadline,
                     status=status,
                     flag=flag,
-                    frontend=object_value(checkpoint["frontend"]),
+                    frontend=frontend,
                 )
-                returned, capture = _frontend_checkpoint(
+                capture = _frontend_checkpoint(
                     capture_path=directory / "frontend-returned.png",
                     mode=mode,
                     status=status,
-                    flag=flag,
-                    frontend=object_value(checkpoint["frontend"]),
+                    frontend=frontend,
+                    deadline=deadline,
                 )
                 captures.append(capture)
-                result["returned_frontend"] = returned["frontend"]
+                result.update(status="passed", returned_frontend=frontend)
                 break
             time.sleep(0.05)
         else:
@@ -1131,6 +1255,7 @@ def observe_frontend(directory: Path, timeout: float) -> int:
         result["status"] = "failed"
         result["errors"] = [
             str(error) if isinstance(error, DiagnosticError) else type(error).__name__,
+            *getattr(error, "__notes__", []),
         ]
     selected_errors = result["errors"]
     lines = (

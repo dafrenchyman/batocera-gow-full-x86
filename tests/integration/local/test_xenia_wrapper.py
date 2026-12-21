@@ -297,26 +297,49 @@ def invoke_launcher(
 
 
 @pytest.mark.parametrize("fault", ["missing-service", "missing-root", "missing-driver"])
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_main_blocks_stock_launcher_when_existing_prefix_is_not_ready(
     tmp_path: Path,
     wine: Path,
     environment: dict[str, str],
     fault: str,
+    debug: str,
 ) -> None:
     """Refuse stock configgen when Winebus setup is incomplete."""
+    environment["GOW_DEBUG"] = debug
     prefix = tmp_path / "xbox360"
     initialize(prefix, fault)
     result = invoke_launcher(prefix, wine, environment)
     assert result.returncode == 1
     assert not (prefix.parent / "launched").exists()
+    assert "Xenia Winebus readiness:" in result.stderr
+    assert "private game" not in result.stderr
+    assert str(prefix) not in result.stderr
+    events = [
+        json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")
+    ]
+    assert bool(events) is (debug == "1")
+    if events:
+        assert events[-1]["outcome"] == "refused"
+        assert (
+            events[-1]["operation"]
+            == {
+                "missing-driver": "files",
+                "missing-service": "service",
+                "missing-root": "root",
+            }[fault]
+        )
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_ready_main_execs_stock_with_original_arguments_and_environment(
     tmp_path: Path,
     wine: Path,
     environment: dict[str, str],
+    debug: str,
 ) -> None:
     """The private Wine-query policy must not escape into stock generation."""
+    environment["GOW_DEBUG"] = debug
     prefix = tmp_path / "xbox360"
     initialize(prefix, "")
     result = invoke_launcher(prefix, wine, environment)
@@ -334,7 +357,48 @@ def test_ready_main_execs_stock_with_original_arguments_and_environment(
         "preload": environment.get("LD_PRELOAD"),
         "libraries": "/fixture/graphics:/fixture/wine",
         "dll_policy": "dxgi=n,b",
+        "debug": debug,
     }
+    events = [json.loads(line) for line in result.stderr.splitlines()]
+    assert bool(events) is (debug == "1")
+    if events:
+        assert any(
+            row["operation"] == "ready" and row["outcome"] == "ready" for row in events
+        )
+    assert all(row["debug"] == debug for row in history(environment))
+    assert "private game" not in result.stderr
+    assert str(prefix) not in result.stderr
+
+
+@pytest.mark.parametrize("debug", [None, "PRIVATE-POLICY"])
+def test_main_default_and_malformed_policy_before_wine(
+    tmp_path: Path,
+    wine: Path,
+    environment: dict[str, str],
+    debug: str | None,
+) -> None:
+    """Malformed policy neither initializes nor queries; absence reaches off exec."""
+    if debug is None:
+        environment.pop("GOW_DEBUG", None)
+    else:
+        environment["GOW_DEBUG"] = debug
+    prefix = tmp_path / "xbox360"
+    if debug is None:
+        initialize(prefix, "")
+    result = invoke_launcher(prefix, wine, environment)
+    if debug is None:
+        assert result.returncode == 0, result.stderr
+        observed = json.loads((prefix.parent / "launched").read_text(encoding="utf-8"))
+        assert observed["debug"] == "0"
+        assert all(row["debug"] == "0" for row in history(environment))
+        assert result.stderr == ""
+    else:
+        assert result.returncode == 1
+        assert "GOW_DEBUG must be exactly 0 or 1" in result.stderr
+        assert "PRIVATE" not in result.stderr
+        assert not prefix.exists()
+        assert not (prefix.parent / "launched").exists()
+        assert history(environment) == []
 
 
 def test_concurrent_first_launches_initialize_one_prefix_only_once(

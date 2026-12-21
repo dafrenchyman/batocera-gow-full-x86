@@ -2,13 +2,16 @@
 
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from batocera_gow.host.native_matrix import RECEIVER_CASES
+from batocera_gow.host.native_integration import read_reproduction_record
 from batocera_gow.host.native_preparation import NativeSession, open_native_session
+from batocera_gow.host.native_remote import sequence, text
 from batocera_gow.host.settings import HostSettings
+from batocera_gow.runtime.integration_cases import get_case
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -20,10 +23,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--native-project-root", type=Path, default=None)
     group.addoption("--native-env-file", type=Path, default=None)
     group.addoption(
-        "--native-receiver-case",
-        choices=RECEIVER_CASES,
-        default=None,
-        help="Run only this receiver case instead of the complete receiver selection",
+        "--native-debug",
+        choices=("0", "1"),
+        default="1",
+        help="Override startup GOW_DEBUG for every fresh case in this invocation",
+    )
+    group.addoption(
+        "--native-case-selection",
+        action="append",
+        default=[],
+        metavar="CASE=RECORD",
+        help="Replay an exact private saved selection without rerolling or rebinding",
     )
 
 
@@ -36,7 +46,23 @@ def native_session(pytestconfig: pytest.Config) -> Iterator[NativeSession]:
         )
     env_file: Path | None = pytestconfig.getoption("native_env_file")
     project_root: Path | None = pytestconfig.getoption("native_project_root")
-    settings = HostSettings.resolve(env_file=env_file)
+    debug: str | None = pytestconfig.getoption("native_debug")
+    settings = HostSettings.resolve(
+        env_file=env_file,
+        overrides={"GOW_DEBUG": debug} if debug is not None else None,
+    )
+    selections: dict[str, dict[str, object]] = {}
+    arguments = sequence(pytestconfig.getoption("native_case_selection"))
+    for argument in arguments:
+        name, separator, filename = text(argument).partition("=")
+        definition = get_case(name)
+        if definition.probe != "emulator":
+            pytest.fail("Native replay requires an exact emulator case", pytrace=False)
+        if not separator or not filename or name in selections:
+            pytest.fail(
+                "Native replay requires unique CASE=RECORD inputs", pytrace=False
+            )
+        selections[name] = read_reproduction_record(Path(filename))
     workers: object = pytestconfig.getoption("numprocesses", default=None)
     worker_count = str(workers) if workers is not None else None
     with open_native_session(
@@ -48,4 +74,5 @@ def native_session(pytestconfig: pytest.Config) -> Iterator[NativeSession]:
         workers=worker_count,
         worker_environment=os.environ,
     ) as session:
+        session.config = replace(session.config, case_selections=selections)
         yield session

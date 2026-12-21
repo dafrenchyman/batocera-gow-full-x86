@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.runtime import native_diagnostics as diagnostics
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe, execute_probe
 from batocera_gow.runtime.native_checks import input_path
 from batocera_gow.runtime.selection import profile_selection
 
@@ -74,16 +75,14 @@ def test_permission_is_reread_after_renewal_expiry_and_revocation(
 def test_malformed_expiry_cannot_authorize_input_despite_trusted_owner(
     root_lease: tuple[Path, Callable[[object], None]], expiry: object
 ) -> None:
-    """Reject malformed lifetimes at expiry, not an unrelated ownership check."""
+    """Reject invalid lifetime data despite trusted ownership."""
     lease, renew = root_lease
     renew(expiry)
     original = lease.read_bytes()
     with pytest.raises(InterruptedError, match="permission unavailable") as refused:
         diagnostics.input_permitted()
-    assert isinstance(refused.value.__cause__, InterruptedError)
-    assert str(refused.value.__cause__) == (
-        "Native input permission expired or was revoked"
-    )
+    assert isinstance(refused.value.__cause__, diagnostics.DiagnosticError)
+    assert str(refused.value.__cause__) == "Invalid native lease expiry"
     assert "private-" not in str(refused.value)
     assert lease.read_bytes() == original
 
@@ -108,6 +107,95 @@ def test_unsafe_or_malformed_lease_is_preserved_and_refused(
     with pytest.raises(InterruptedError, match="permission unavailable"):
         diagnostics.input_permitted()
     assert lease.read_bytes() == original
+
+
+class LeaseRefusalProbe(EmulatorProbe):
+    """Enter the actual startup input gate without creating native devices."""
+
+    def run(self) -> None:
+        """Check the real renewable permission file through the public probe."""
+        self.boundary = "emulator-startup"
+        self.permission()
+
+    def capture_image(self, path: Path) -> dict[str, object]:  # noqa: ARG002
+        """No authenticated display exists in this local fixture."""
+        message = "No authenticated display at this input gate"
+        raise OSError(message)
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("expired", ("expired", "InterruptedError", None)),
+        ("missing", ("missing", "FileNotFoundError", errno.ENOENT)),
+        ("expiry", ("invalid", "DiagnosticError", None)),
+        ("writable", ("invalid", "DiagnosticError", None)),
+        ("syntax", ("invalid", "JSONDecodeError", None)),
+    ],
+)
+def test_emulator_startup_retains_private_safe_input_lease_cause(
+    tmp_path: Path,
+    root_lease: tuple[Path, Callable[[object], None]],
+    *,
+    fault: str,
+    expected: tuple[str, str, int | None],
+) -> None:
+    """A failed input check retains the cause, not the path or lease contents."""
+    lease, renew = root_lease
+    private_value = "private-invalid-lease-content"
+    if fault == "expired":
+        renew(100)
+    elif fault == "missing":
+        lease.unlink()
+    elif fault == "expiry":
+        renew(private_value)
+    elif fault == "writable":
+        renew(101)
+        lease.chmod(0o622)
+    else:
+        # Incomplete JSON string; the parser can see the private payload.
+        lease.write_text('{"expires":"' + private_value, encoding="utf-8")
+    original_bytes = lease.read_bytes() if lease.exists() else None
+    probe = LeaseRefusalProbe(directory=tmp_path, case="xbox360-xenia-canary")
+    assert execute_probe(probe) == 1
+    raw = (tmp_path / "emulator-probe.json").read_text(encoding="utf-8")
+    report = diagnostics.object_value(json.loads(raw))
+    assert report["status"] == "failed"
+    original = diagnostics.object_value(report["original_failure"])
+    assert original["operation"] == "emulator-startup"
+    assert original["class"] == "InterruptedError"
+    assert original["message"] == "Native input permission unavailable"
+    code, cause_class, cause_errno = expected
+    messages = {
+        "expired": "Native input permission expired or was revoked",
+        "missing": "Native lease file missing",
+        "invalid": "Invalid native lease file",
+    }
+    assert original["causes"] == [
+        {
+            "code": code,
+            "class": cause_class,
+            "message": messages[code],
+            "errno": cause_errno,
+        }
+    ]
+    assert str(lease) not in raw
+    assert private_value not in raw
+    for name in ("failure", "cleanup-start"):
+        path = tmp_path / f"xenia-fresh-emulator-{name}.json"
+        raw_checkpoint = path.read_text(encoding="utf-8")
+        checkpoint = diagnostics.object_value(json.loads(raw_checkpoint))
+        assert checkpoint["status"] == "incomplete"
+        assert checkpoint["boundary"] == name
+        observations = diagnostics.object_value(checkpoint["observations"])
+        assert observations["original_failure"] == original
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert str(lease) not in raw_checkpoint
+        assert private_value not in raw_checkpoint
+    if original_bytes is not None:
+        assert lease.read_bytes() == original_bytes
+    else:
+        assert not lease.exists()
 
 
 def test_native_input_requires_a_nonempty_regular_readonly_file(

@@ -11,6 +11,10 @@ from typing import NoReturn
 
 from batocera_gow.host.remote_payload.activation import activate_config
 from batocera_gow.host.remote_payload.activity import require_idle
+from batocera_gow.host.remote_payload.beta_activation import (
+    BetaActivation,
+    beta_failure,
+)
 from batocera_gow.host.remote_payload.contracts import (
     NATIVE_HOME,
     OWNER,
@@ -23,6 +27,11 @@ from batocera_gow.host.remote_payload.json_data import (
     record,
     sequence,
     text,
+)
+from batocera_gow.host.remote_payload.managed_wolf import (
+    capture_fixed,
+    managed_wolf_snapshot,
+    restart_managed_wolf,
 )
 from batocera_gow.host.remote_payload.privacy import sanitize
 from batocera_gow.host.remote_payload.publication import validate_receipt
@@ -214,15 +223,25 @@ class Deployment:
     def dispatch(self, request: dict[str, Json]) -> dict[str, Json]:
         """Execute one recognized JSON operation against validated owned paths."""
         action = text(request.get("action"))
+        if action in {"read-beta-registration", "activate-beta-copy"}:
+            transaction = BetaActivation(
+                root=self.root,
+                config=self.config,
+                request=request,
+                image_check=lambda: self.beta_image(request),
+            )
+            return (
+                transaction.inspect()
+                if action == "read-beta-registration"
+                else transaction.activate()
+            )
         if request.get("local") is not True:
             _publication_request(request)
         value = self.ownership()
         if action == "prepare":
             return self.prepare(request, value)
-        if not value:
-            fail("prepare the published image first")
         image = image_reference(request)
-        if value.get("prepared_image") != image:
+        if value is None or value.get("prepared_image") != image:
             fail("prepare the published image first")
         self.check_home(value, ImageSelection.from_record(request))
         if action == "read-registration":
@@ -233,6 +252,7 @@ class Deployment:
                 "ui_revision": ui_revision(),
                 "native_home": str(self.home),
                 "profiles": api("profiles"),
+                "service": managed_wolf_snapshot(root=self.config.parent.parent),
             }
         if action == "activate":
             return self.activate(request, value)
@@ -257,6 +277,25 @@ class Deployment:
             atomic_record(self.root / filename, diagnostic)
             return {"saved": True}
         fail("unknown remote operation")
+
+    def beta_image(self, request: dict[str, Json]) -> dict[str, Json]:
+        """Inspect a delivered image without pulling, running or creating state."""
+        image = image_reference(request)
+        values = sequence(
+            decode(
+                capture_fixed(
+                    ["docker", "image", "inspect", image],
+                    timeout=10,
+                )
+            )
+        )
+        if len(values) != 1:
+            fail("exact delivered beta image is unavailable")
+        actual = record(values[0])
+        if actual.get("Id") != image:
+            fail("delivered beta image identity differs")
+        _validate_prepared_image(actual, request)
+        return actual
 
     def prepare(
         self, request: dict[str, Json], value: dict[str, Json] | None
@@ -319,13 +358,19 @@ class Deployment:
             )
             self.write_ownership(value)
 
+        service = record(request.get("service"))
+        if managed_wolf_snapshot(root=self.config.parent.parent) != service:
+            fail("managed Wolf owner changed before registration")
         changed = activate_config(
-            self.config,
-            text(request.get("expected_config")),
-            text(request.get("config")),
-            idle,
-            lambda: docker("restart", "wolf-wolf-1"),
-            ownership,
+            config_path=self.config,
+            expected_config=text(request.get("expected_config")),
+            text=text(request.get("config")),
+            idle=idle,
+            restart=lambda: restart_managed_wolf(
+                service,
+                root=self.config.parent.parent,
+            ),
+            ownership=ownership,
             retry_restart=not bool(value.get("activated")),
         )
         for _ in range(20):
@@ -629,17 +674,29 @@ def image_reference(request: dict[str, Json]) -> str:
 
 def main() -> int:
     """Translate remote failures without echoing private request data."""
+    request: dict[str, Json] = {}
     try:
         request = record(decode(sys.stdin.read()))
         root = Path(text(request.get("deployment_root")))
         result = Deployment(root).dispatch(request)
-    except (OSError, TypeError, ValueError, KeyError, IndexError, RuntimeError):
+    except (
+        OSError,
+        TypeError,
+        ValueError,
+        KeyError,
+        IndexError,
+        RuntimeError,
+    ) as error:
         response: dict[str, Json] = {
             "ok": False,
             "error": (
                 "Remote operation refused; check owned paths, request and prerequisites"
             ),
         }
+        if request.get("action") in {"read-beta-registration", "activate-beta-copy"}:
+            # The client saves this exchange only in its fresh owner-only receipt.
+            # Normal CLI output never echoes this private transport body.
+            response["private_failure"] = beta_failure(error)
         sys.stdout.write(json.dumps(response) + "\n")
         return 1
     sys.stdout.write(json.dumps({"ok": True, "result": result}) + "\n")

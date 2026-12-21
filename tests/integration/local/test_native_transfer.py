@@ -1,44 +1,70 @@
 """Exercise preparation ownership and integrity through the transport boundary."""
 
 import base64
+import errno
 import gzip
 import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import override
 
 import pytest
 
-from batocera_gow.host import native_preparation, native_remote
+from batocera_gow.host import integration_retention, native_preparation, native_remote
+from batocera_gow.host.integration_recovery import reconcile_run
+from batocera_gow.host.integration_report import (
+    compose_saved_runs,
+    read_bound_case_report,
+    validate_saved_run,
+)
+from batocera_gow.host.integration_results import RunContext
+from batocera_gow.host.integration_retention import DEFAULT_EXPIRY_SECONDS
+from batocera_gow.host.integration_review_session import review_saved_case
 from batocera_gow.host.native_artifacts import Artifacts
 from batocera_gow.host.native_freshness import BuildSnapshot, DockerImages, LocalImages
 from batocera_gow.host.native_integration import NativeConfig, read_reproduction_record
-from batocera_gow.host.native_matrix import RECEIVER_CASES, visual_cases
 from batocera_gow.host.native_preparation import NativeSession, require_authorization
 from batocera_gow.host.native_remote import NativeError, record, sequence, text
+from batocera_gow.host.native_replay import load_replay
 from batocera_gow.provenance import INPUT_FILES
+from batocera_gow.runtime.integration_cases import (
+    INTEGRATION_MANIFEST_LABEL,
+    RECEIVER_CASES,
+    get_case,
+    manifest_versions_label,
+    resolve_selectors,
+)
 from batocera_gow.runtime.media_catalog import (
     emulator_case,
-    emulator_cases,
     load_catalog,
 )
-from batocera_gow.runtime.mounted_media import ContentRoots
+from batocera_gow.runtime.mounted_media import (
+    ContentRoots,
+    inspect_media,
+    select_media,
+    write_selection,
+)
 from batocera_gow.runtime.resolution_adapter import ProducerMode
-from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.selection import ImageSelection, profile_selection
 from tests.integration.local.build_executable_fixtures import (
     FIXTURES,
     install_executable,
 )
 from tests.integration.local.test_native_integration import (
+    FixtureTransport,
     MatrixWorld,
     NativeReceiversWithoutDiagnosticsWorld,
     NativeTransportWorld,
@@ -48,7 +74,13 @@ from tests.integration.local.test_native_integration import (
 from tests.integration.local.test_native_integration import (
     config as native_config,
 )
-from tests.integration.local.test_parent_input_gate import parent_gate_checks
+from tests.integration.local.test_native_retention_failures import (
+    RetentionTransport,
+    cleanup_request,
+)
+from tests.integration.local.test_output_references import scanner, synthetic_proc
+
+from .audio_fixtures import audio_health
 
 
 class Images:
@@ -58,11 +90,21 @@ class Images:
         """Observe only explicit saves through the local process boundary."""
         self.saves: int = 0
         self.build_id: str = build_id
+        # Shared modeled daemon also serves fixtures exercising v44-only cases.
+        self.integration_label: str | None = manifest_versions_label(
+            profile_selection("batocera-v44-v3")
+        )
 
     def inspect(self, image: str) -> dict[str, object]:
         """Observe only the requested immutable image."""
         return {
             "Id": image,
+            "RootFS": {
+                "Type": "layers",
+                "Layers": ["sha256:" + "b" * 64, "sha256:" + "d" * 64],
+            },
+            "Architecture": "amd64",
+            "Os": "linux",
             "Config": {
                 "Labels": {
                     "org.opencontainers.image.revision": "worktree",
@@ -73,6 +115,11 @@ class Images:
                     "io.gow.full-x86.input.sha256": "c" * 64,
                     "io.gow.full-x86.source.kind": "worktree",
                     "io.gow.full-x86.build-id": self.build_id,
+                    **(
+                        {INTEGRATION_MANIFEST_LABEL: self.integration_label}
+                        if self.integration_label is not None
+                        else {}
+                    ),
                 }
             },
         }
@@ -90,13 +137,23 @@ class Images:
 class Target:
     """Model exact images and independently owned state at the transport seam."""
 
-    def __init__(self, *, present: bool = False, failure: str = "") -> None:
+    target_kind = "ssh"
+    target = "test-target"
+    target_identity: Mapping[str, str] | None = None
+
+    def __init__(
+        self,
+        *,
+        present: bool = False,
+        failure: str = "",
+        images: LocalImages | None = None,
+    ) -> None:
         """Retain independent foreign state and injected boundary failures."""
         self.present: bool = present
+        self.images: LocalImages = Images() if images is None else images
         self.failure: str = failure
         self.states: dict[str, str] = {"foreign-state": "foreign-owner"}
         self.actions: list[str] = []
-        self.archive: bytearray = bytearray()
         self.loads: int = 0
         self.preflight_protected: list[object] = []
 
@@ -105,9 +162,14 @@ class Target:
         assert timeout > 0
         action = text(value["action"])
         self.actions.append(action)
-        if action == "preflight":
+        if action in ("preflight", "image_preflight"):
             self.preflight_protected.append(value["protected"])
             return {"wolf_id": "f" * 64, "root_pin": [1, 2, 3, 4, 5]}
+        if action == "image_capacity":
+            return {
+                "observations": {"fixture": "external-capacity"},
+                "admission": {"phases": value["storage_phases"]},
+            }
         if action == "snapshot":
             return {
                 "health": {
@@ -115,17 +177,20 @@ class Target:
                     "wolf_started": "fixture-start",
                     "wolf_running": self.failure != "busy",
                     "pulse_socket": True,
-                    "pulse_sinks": 1,
-                    "pulse_sources": 1,
+                    "pulse_audio": audio_health(),
                 },
                 "session_count": 1 if self.failure == "busy" else 0,
                 "lobbies": [],
                 "containers": [],
             }
         if action == "image_status":
-            return {"present": self.present, "image": value["image"]}
-        if action == "image_load":
-            assert 0 < native_remote.number(value["timeout"]) <= timeout
+            return {
+                "present": self.present,
+                "image": value["image"],
+                "identity": native_remote.image_identity(
+                    self.images.inspect(text(value["image"]))
+                ),
+            }
         return self._owned_request(value, action)
 
     def _owned_request(
@@ -134,7 +199,7 @@ class Target:
         """Model only owner-validated transfer and disposable-state operations."""
         name = text(value["case_id"])
         owner = text(value["token"])
-        if action == "allocate":
+        if action == "image_allocate":
             if name in self.states:
                 msg = "Owned allocation already exists"
                 raise NativeError(msg)
@@ -149,91 +214,40 @@ class Target:
         if self.states.get(name) != owner:
             msg = "Foreign state must survive"
             raise NativeError(msg)
-        if action == "remove_state":
-            if self.failure == "cleanup" and name != "native-session-reservation":
+        if action == "image_remove_state" and value.get("receipt_only") is True:
+            return {"entered": False}
+        if action == "image_remove_state":
+            if (
+                self.failure in ("cleanup", "pipeline-cleanup")
+                and name != "native-session-reservation"
+            ):
                 msg = "Owned cleanup unresolved"
                 raise NativeError(msg)
             del self.states[name]
             return {"removed": True}
-        if action == "image_chunk":
-            if self.failure == "chunk":
-                msg = "Transfer interrupted after allocation"
-                raise NativeError(msg)
-            assert value["offset"] == len(self.archive)
-            self.archive.extend(base64.b64decode(text(value["data"]), validate=True))
-            return {"offset": len(self.archive)}
-        if action == "image_load":
-            assert value["offset"] == len(self.archive)
-            assert "sha256" not in value
-            self.loads += 1
-            self.present = True
-            return {
-                "image": "sha256:" + "e" * 64
-                if self.failure == "identity"
-                else value["image"]
-            }
         msg = "Unexpected preparation effect"
         raise AssertionError(msg)
 
-
-class FilesystemOperations(native_remote.Operations):
-    """Replace only live service observations, retaining checked file operations."""
-
-    def snapshot(self) -> dict[str, object]:
-        """Report no local fixture containers or lobbies using disposable state."""
-        return {"session_count": 0, "lobbies": [], "containers": []}
-
-    def verified_image(self) -> dict[str, object]:
-        """Supply the fixture image identity after the real local load child."""
-        return {"Id": "sha256:" + "a" * 64}
-
-
-class FilesystemTarget(Target):
-    """Deliver host requests to actual owned-state and image-file operations."""
-
-    def __init__(self, root: Path, *, busy_after_chunk: bool) -> None:
-        """Keep external service observations independent of filesystem admission."""
-        super().__init__()
-        self.root: Path = root
-        self.busy_after_chunk: bool = busy_after_chunk
-        self.offsets: list[int] = []
-
-    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
-        """Use checked dispatch for allocation, transfer, loading and cleanup."""
-        action = text(value["action"])
-        if action == "preflight":
-            self.actions.append(action)
-            return {
-                "wolf_id": "f" * 64,
-                "root_pin": native_remote.identity(self.root.stat()),
-            }
-        if action == "snapshot" and self.busy_after_chunk and self.offsets:
-            self.actions.append(action)
-            return {
-                "session_count": 1,
-                "lobbies": [],
-                "containers": [],
-                "health": {
-                    "wolf_id": "f" * 64,
-                    "wolf_started": "fixture-start",
-                    "wolf_running": False,
-                    "pulse_socket": True,
-                    "pulse_sinks": 1,
-                    "pulse_sources": 1,
-                },
-            }
-        return super().request(value, timeout)
-
-    def _owned_request(
-        self, value: dict[str, object], action: str
+    def stream_image(
+        self, images: LocalImages, value: dict[str, object], timeout: float
     ) -> dict[str, object]:
-        """Apply production marker, inode, offset and cleanup checks."""
-        result = FilesystemOperations(value).dispatch()
-        if action == "image_chunk":
-            offset = result["offset"]
-            assert isinstance(offset, int)
-            self.offsets.append(offset)
-        return result
+        """Model the expensive stream only for session ownership decisions."""
+        assert timeout > 0
+        assert images.inspect(text(value["image"]))["Id"] == value["image"]
+        self.actions.append("image_stream")
+        if self.failure in ("pipeline", "pipeline-cleanup"):
+            message = "Transfer interrupted after allocation"
+            raise NativeError(message)
+        self.loads += 1
+        self.present = True
+        return {
+            "image": "sha256:" + "e" * 64
+            if self.failure == "identity"
+            else value["image"],
+            "identity": native_remote.image_identity(
+                self.images.inspect(text(value["image"]))
+            ),
+        }
 
 
 @pytest.fixture
@@ -277,6 +291,39 @@ def session_inputs(
         ),
         encoding="utf-8",
     )
+    producer = json.loads(manifest.read_text(encoding="utf-8"))
+    producer["base"] = {
+        "layers": ["sha256:" + "b" * 64],
+        "physical_layers": [{"bytes": 10240}],
+    }
+    producer["preservation"] = {
+        "result": {
+            "layers": ["sha256:" + "b" * 64, "sha256:" + "d" * 64],
+            "archive_metadata": {
+                "schema": 1,
+                "path_grammar": "canonical-posix-4096-128-v1",
+                "image": image,
+                "build_id": "f" * 32,
+                "diff_ids": ["sha256:" + "d" * 64],
+                "layers": [
+                    {
+                        "retained_name_bytes": 1,
+                        "retained_positions": 1,
+                        "charged_objects": 1,
+                        "max_path_bytes": 1,
+                        "max_path_parts": 1,
+                        "archive_bytes": 10240,
+                    }
+                ],
+            },
+        }
+    }
+    (stage.parent / "build-manifest.json").write_text(
+        json.dumps(producer), encoding="utf-8"
+    )
+    (stage.parent / "stock-manifest.json").write_text(
+        json.dumps({"entries": {"/": {"type": 16384}}}), encoding="utf-8"
+    )
     snapshot = BuildSnapshot.verify(root, manifest, stage, images)
     config = NativeConfig(
         image,
@@ -298,6 +345,9 @@ def session_inputs(
         "caps",
         project_root=Path.cwd(),
         catalog=load_catalog(),
+        target_kind="ssh",
+        target="test-target",
+        target_identity=None,
         image_selection=ImageSelection("43.1", "generic", "xwayland-openbox"),
         build_id="f" * 32,
     )
@@ -323,7 +373,7 @@ def test_native_session_keeps_selected_image_after_source_and_stage_edits(
         aggregate = record(
             json.loads((artifacts.path / "session-report.json").read_bytes())
         )
-        assert aggregate["schema"] == 2
+        assert aggregate["schema"] == 3
         assert aggregate["image"] == snapshot.image
         assert aggregate["build_id"] == snapshot.build_id
         assert "drift" not in aggregate
@@ -332,74 +382,168 @@ def test_native_session_keeps_selected_image_after_source_and_stage_edits(
         artifacts.close()
 
 
-@pytest.mark.parametrize("busy_after_chunk", [False, True])
-def test_large_archive_preparation_consumes_checked_chunks_and_cleans_partial_state(
+@pytest.mark.parametrize(
+    ("label", "reason"),
+    [
+        (None, "missing or malformed"),
+        ("[]", "missing or malformed"),
+        ('{"version":true,"cases":{}}', "manifest version"),
+        ('{"version":2,"cases":{"frontend/full":2}}', "manifest version"),
+        ('{"version":1,"cases":{"frontend/full":2}}', "transport/lifecycle"),
+        (
+            '{"version":1,"cases":{"frontend/full":2,"transport/lifecycle":true}}',
+            "transport/lifecycle",
+        ),
+        (
+            '{"version":1,"cases":{"frontend/full":2,"transport/lifecycle":3}}',
+            "transport/lifecycle",
+        ),
+        (
+            '{"version":1,"cases":{"frontend/full":1,"frontend/full":2}}',
+            "missing or malformed",
+        ),
+    ],
+)
+@pytest.mark.parametrize("local", [False, True], ids=["ssh", "local"])
+def test_incompatible_image_refuses_before_native_allocation(
     session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    label: str | None,
+    reason: str,
     *,
-    busy_after_chunk: bool,
+    local: bool,
 ) -> None:
-    """Load exact multichunk bytes locally or refuse new contention before append."""
-    snapshot, config, _images, artifacts = session_inputs
-    source = tmp_path / "archive.bin"
-    with source.open("wb") as stream:
-        for _ in range(65):
-            stream.write(os.urandom(1024**2))
-        stream.write(b"\x00\xfflast-chunk\n")
-    receipt = tmp_path / "load-receipt"
-    executable = tmp_path / "docker"
-    install_executable("large_transfer_docker.py", executable)
-    monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_SOURCE", str(source))
-    monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_RECEIPT", str(receipt))
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    root = tmp_path / "shared"
-    foreign = root / "test-runs/foreign-state"
-    foreign.mkdir(parents=True)
-    (foreign / ".native-owner").write_bytes(b"foreign-owner")
+    """Inspect the exact image before the local namespace or remote reservation."""
+    snapshot, config, images, artifacts = session_inputs
+    assert isinstance(images, Images)
+    images.integration_label = label
+    target = Target(present=True)
+    config = replace(config, selectors=("frontend/full", "transport/lifecycle"))
+    if local:
+        target.target_kind = "local"
+        target.target = "local"
+        config = replace(
+            config,
+            target_kind="local",
+            target="local",
+            target_identity={"machine_id": "e" * 32},
+            host_root="/tmp/gow-native-" + artifacts.path.name,  # noqa: S108
+        )
+        target.target_identity = config.target_identity
+    try:
+        session = NativeSession(
+            snapshot=snapshot,
+            config=config,
+            transport=target,
+            images=images,
+            artifacts=artifacts,
+        )
+        with pytest.raises(NativeError, match=reason), session:
+            pytest.fail("Incompatible image reached the admitted session")
+        assert not target.actions
+        assert target.states == {"foreign-state": "foreign-owner"}
+        assert images.saves == 0
+        assert session.finish()["cleanup_complete"] is True
+    finally:
+        artifacts.close()
+
+
+@pytest.mark.parametrize("fault", ["image-id", "missing-cases"])
+def test_device_free_case_requires_metadata_for_the_exact_local_image(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    fault: str,
+) -> None:
+    """Device-free runtime selection requires its revision on the exact image."""
+    snapshot, config, _, artifacts = session_inputs
     config = replace(
         config,
-        host_root=str(root),
-        uid=os.getuid() or 1000,
-        gid=os.getgid() or 1000,
-        # Coverage traces every character of this fixture's 89-MiB base64 request.
-        # Retain checked dispatch and full chunks within a finite local budget.
-        budgets=replace(config.budgets, call=60),
+        selectors=("system/userdata-lifecycle",),
+        session_required=False,
     )
-    target = FilesystemTarget(root, busy_after_chunk=busy_after_chunk)
-    session = NativeSession(
-        snapshot, config, target, DockerImages([str(executable)]), artifacts
+
+    class WrongImages(Images):
+        @override
+        def inspect(self, image: str) -> dict[str, object]:
+            inspected = super().inspect(image)
+            if fault == "image-id":
+                inspected["Id"] = "sha256:" + "d" * 64
+            return inspected
+
+    target = Target(present=True)
+    images = WrongImages()
+    if fault == "missing-cases":
+        images.integration_label = '{"version":1,"cases":{}}'
+    match = (
+        "differs from selected immutable image"
+        if fault == "image-id"
+        else "system/userdata-lifecycle"
     )
     try:
-        if busy_after_chunk:
-            with (
-                pytest.raises(InterruptedError, match="Wolf/Pulse health"),
-                session,
-            ):
-                pytest.fail(
-                    "Infrastructure failure after partial upload must refuse setup"
-                )
-            assert target.offsets == [67108864]
-            assert not receipt.exists()
-            assert "image_load" not in target.actions
-        else:
-            with session:
-                assert session.preparation["status"] == "passed"
-                consumed = record(json.loads(receipt.read_bytes()))
-                assert target.offsets == [67108864, consumed["encoded_bytes"]]
-                assert consumed["raw_bytes"] == source.stat().st_size
-                assert session.preparation["archive_bytes"] == consumed["encoded_bytes"]
-            for index, action in enumerate(target.actions):
-                if action in {"image_chunk", "image_load"}:
-                    assert target.actions[index - 1] == "snapshot"
-        assert (foreign / ".native-owner").read_bytes() == b"foreign-owner"
-        assert list((root / "test-runs").iterdir()) == [foreign]
-        assert not list(artifacts.path.glob("native-image-*"))
-        aggregate = record(
-            json.loads((artifacts.path / "session-report.json").read_bytes())
-        )
-        assert aggregate["cleanup_complete"] is True
-        assert aggregate["full_regression_gate"] is False
+        with (
+            pytest.raises(NativeError, match=match),
+            NativeSession(
+                snapshot=snapshot,
+                config=config,
+                transport=target,
+                images=images,
+                artifacts=artifacts,
+            ),
+        ):
+            pytest.fail("Unadmitted device-free execution must not yield")
+        assert not target.actions
+        assert target.states == {"foreign-state": "foreign-owner"}
+    finally:
+        artifacts.close()
+
+
+def test_preparation_admits_selected_applicable_scope_only(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+) -> None:
+    """Unselected revisions and a v44-only leaf cannot block 43.1 preparation."""
+    snapshot, config, images, artifacts = session_inputs
+    assert isinstance(images, Images)
+    images.integration_label = (
+        '{"version":1,"cases":{"frontend/full":2,"transport/lifecycle":3}}'
+    )
+    config = replace(config, selectors=("frontend/full", "frontend/display"))
+    target = Target(present=True, images=images)
+    try:
+        with NativeSession(
+            snapshot=snapshot,
+            config=config,
+            transport=target,
+            images=images,
+            artifacts=artifacts,
+        ) as session:
+            assert session.preparation["reused"] is True
+            before = dict(target.states)
+            with pytest.raises(NativeError, match="not selected for preparation"):
+                session.run("transport")
+            assert target.states == before
+        assert target.states == {"foreign-state": "foreign-owner"}
+    finally:
+        artifacts.close()
+
+
+def test_passing_local_revisions_do_not_waive_complete_remote_config(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+) -> None:
+    """The target's matching case revisions cannot hide a different full config."""
+    snapshot, config, images, artifacts = session_inputs
+    target = Target(present=True, images=Images("e" * 32))
+    try:
+        with (
+            pytest.raises(NativeError, match="Remote image identity mismatch"),
+            NativeSession(
+                snapshot=snapshot,
+                config=config,
+                transport=target,
+                images=images,
+                artifacts=artifacts,
+            ),
+        ):
+            pytest.fail("A different full image configuration must not yield")
+        assert target.states == {"foreign-state": "foreign-owner"}
+        assert target.loads == 0
     finally:
         artifacts.close()
 
@@ -485,39 +629,6 @@ def test_save_failure_retains_cause_and_owner_can_clean_partial_archive(
     assert not directory.exists()
 
 
-@pytest.mark.parametrize("mode", ["success", "failure"])
-def test_session_owns_real_save_archive_cleanup(
-    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
-    docker_save_child: list[str],
-    mode: str,
-) -> None:
-    """Preparation consumes real child bytes and removes owned storage on failure."""
-    snapshot, config, _, artifacts = session_inputs
-    images = DockerImages([*docker_save_child, mode])
-    target = Target()
-    try:
-        if mode == "success":
-            with NativeSession(snapshot, config, target, images, artifacts):
-                assert gzip.decompress(target.archive) == b"archive\x00\xff\n"
-                assert target.loads == 1
-        else:
-            with (
-                pytest.raises(NativeError),
-                NativeSession(snapshot, config, target, images, artifacts),
-            ):
-                pytest.fail("Failed save must not yield")
-            assert target.archive == b""
-            assert target.loads == 0
-        assert not list(artifacts.path.glob("native-image-*"))
-        assert target.states == {"foreign-state": "foreign-owner"}
-        aggregate = record(
-            json.loads((artifacts.path / "session-report.json").read_bytes())
-        )
-        assert aggregate["cleanup_complete"] is True
-    finally:
-        artifacts.close()
-
-
 @pytest.mark.parametrize("mode", ["raw-limit", "raw-over", "encoded-over"])
 def test_save_bounds_raw_producer_and_compressed_storage_before_writing(
     tmp_path: Path,
@@ -544,13 +655,16 @@ def test_save_bounds_raw_producer_and_compressed_storage_before_writing(
 
 @pytest.fixture
 def docker_archive_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> tuple[Path, Path, Path]:
     """Build a genuine one-layer Docker-save tar and an independent load consumer."""
     layer_bytes = io.BytesIO()
     with tarfile.open(fileobj=layer_bytes, mode="w") as layer:
         member = tarfile.TarInfo("usr/bin/fixture")
         payload = b"stock\x00\xffpayload\n"
+        if getattr(request, "param", False):
+            payload += random.Random(17).randbytes(3 * 1024**2)  # noqa: S311 - nonsecret fixture bytes.
+            monkeypatch.setenv("BUILD_FIXTURE_WIDE_ARCHIVE", "1")
         member.size = len(payload)
         member.uid, member.gid, member.mode, member.mtime = 123, 456, 0o751, 1700000123
         layer.addfile(member, io.BytesIO(payload))
@@ -587,202 +701,10 @@ def docker_archive_child(
     install_executable("archive_transfer_docker.py", child)
     monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_SOURCE", str(source))
     monkeypatch.setenv("BUILD_FIXTURE_ARCHIVE_RECEIPT", str(receipt))
+    monkeypatch.setenv(
+        "BUILD_FIXTURE_SELECTED_IMAGE_ID", "sha256:" + config_name.removesuffix(".json")
+    )
     return child, source, receipt
-
-
-@pytest.mark.parametrize("malformed", [False, True])
-def test_session_checked_load_consumes_compressed_docker_tar_and_preserves_metadata(
-    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
-    docker_archive_child: tuple[Path, Path, Path],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    malformed: bool,
-) -> None:
-    """Real save/load children preserve exact tar bytes or fail with owned cleanup."""
-    snapshot, config, _, artifacts = session_inputs
-    executable, source, receipt = docker_archive_child
-    if malformed:
-        source.write_bytes(b"malformed Docker-save bytes\x00\xff")
-    monkeypatch.setenv("PATH", str(executable.parent) + os.pathsep + os.environ["PATH"])
-    root = tmp_path / "shared"
-    foreign = root / "test-runs/foreign-state"
-    foreign.mkdir(parents=True)
-    (foreign / ".native-owner").write_bytes(b"foreign-owner")
-    config = replace(
-        config, host_root=str(root), uid=os.getuid() or 1000, gid=os.getgid() or 1000
-    )
-    target = FilesystemTarget(root, busy_after_chunk=False)
-    session = NativeSession(
-        snapshot, config, target, DockerImages([str(executable)]), artifacts
-    )
-    try:
-        if malformed:
-            with pytest.raises(NativeError, match="Bounded image load failed"), session:
-                pytest.fail("Malformed Docker-save output must not pass preparation")
-            assert not receipt.exists()
-        else:
-            with session:
-                consumed = record(json.loads(receipt.read_bytes()))
-                assert consumed["raw_bytes"] == source.stat().st_size
-                assert session.preparation["archive_bytes"] == consumed["encoded_bytes"]
-                assert session.preparation["status"] == "passed"
-        assert (foreign / ".native-owner").read_bytes() == b"foreign-owner"
-        assert list((root / "test-runs").iterdir()) == [foreign]
-        assert not list(artifacts.path.glob("native-image-*"))
-        aggregate = record(
-            json.loads((artifacts.path / "session-report.json").read_bytes())
-        )
-        assert aggregate["cleanup_complete"] is True
-        assert aggregate["full_regression_gate"] is False
-    finally:
-        artifacts.close()
-
-
-class TransferClock:
-    """Advance only the session's clock, leaving real subprocess timers untouched."""
-
-    def __init__(self) -> None:
-        """Start a deterministic transfer with no elapsed inter-operation delay."""
-        self.value: float = 1000.0
-        self.pending: float = 0.0
-
-    def monotonic(self) -> float:
-        """Apply accumulated upload time at the next session decision boundary."""
-        self.value += self.pending
-        self.pending = 0.0
-        return self.value
-
-    def now(self) -> float:
-        """Observe ordinary coordinator calls without advancing their duration."""
-        return self.value
-
-    def sleep(self, seconds: float) -> None:
-        """Advance bounded coordinator observations without real sleeps."""
-        self.value += seconds
-
-
-class TimedFilesystemTarget(FilesystemTarget):
-    """Measure load allowances while consuming actual checked archive operations."""
-
-    def __init__(
-        self,
-        root: Path,
-        clock: TransferClock,
-        timing: tuple[float, float, float],
-        failure: NativeError | None,
-    ) -> None:
-        """Inject upload, final discovery and load elapsed seconds at their seams."""
-        super().__init__(root, busy_after_chunk=False)
-        self.clock: TransferClock = clock
-        self.timing: tuple[float, float, float] = timing
-        self.load_failure: NativeError | None = failure
-        self.load_allowances: list[tuple[object, float]] = []
-
-    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
-        """Dispatch real file effects before simulating response delay or loss."""
-        action = text(value["action"])
-        if action == "image_load":
-            self.load_allowances.append((value["timeout"], timeout))
-        result = super().request(value, timeout)
-        if action == "image_chunk":
-            # Elapsed upload time is observed between the completed chunk call
-            # and the session's final discovery, not inside an ordinary call.
-            self.clock.pending = self.timing[0]
-        elif action == "snapshot" and self.offsets:
-            self.clock.value += self.timing[1]
-        elif action == "image_load":
-            self.clock.value += self.timing[2]
-            if self.load_failure is not None:
-                raise self.load_failure
-        return result
-
-
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        ((895.0, 3.0, 1.0), 2.0, ""),
-        ((0.0, 3.0, 1.0), 300.0, ""),
-        ((895.0, 5.0, 0.0), None, "deadline"),
-        ((895.0, 3.0, 2.0), 2.0, "deadline"),
-        ((0.0, 3.0, 300.0), 300.0, "deadline"),
-        ((895.0, 3.0, 3.0), 2.0, "transport"),
-    ],
-    ids=[
-        "discovery-reduces-load-budget",
-        "within-budget-load-capped-at-300",
-        "discovery-exhausts-whole-budget",
-        "successful-load-at-whole-deadline",
-        "successful-load-at-load-ceiling",
-        "late-transport-error-preserved",
-    ],
-)
-def test_session_load_respects_absolute_transfer_deadline(
-    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
-    docker_archive_child: tuple[Path, Path, Path],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    scenario: tuple[tuple[float, float, float], float | None, str],
-) -> None:
-    """Discovery and late load responses cannot endorse expired preparation."""
-    timing, allowance, failure = scenario
-    snapshot, config, _, artifacts = session_inputs
-    executable, source, receipt = docker_archive_child
-    monkeypatch.setenv("PATH", str(executable.parent) + os.pathsep + os.environ["PATH"])
-    root = tmp_path / "shared"
-    foreign = root / "test-runs/foreign-state"
-    foreign.mkdir(parents=True)
-    (foreign / ".native-owner").write_bytes(b"foreign-owner")
-    config = replace(
-        config, host_root=str(root), uid=os.getuid() or 1000, gid=os.getgid() or 1000
-    )
-    clock = TransferClock()
-    monkeypatch.setattr(native_preparation, "time", clock)
-    monkeypatch.setattr(native_preparation, "SystemClock", lambda: clock)
-    original = NativeError("Load response lost after checked consumption")
-    target = TimedFilesystemTarget(
-        root, clock, timing, original if failure == "transport" else None
-    )
-    session = NativeSession(
-        snapshot, config, target, DockerImages([str(executable)]), artifacts
-    )
-    try:
-        if failure:
-            message = "deadline expired" if failure == "deadline" else str(original)
-            with pytest.raises(NativeError, match=message) as caught, session:
-                pytest.fail("Expired or failed load must not yield a prepared session")
-            if failure == "transport":
-                assert caught.value is original
-            assert session.preparation["status"] != "passed"
-            with pytest.raises(NativeError, match="not ready"):
-                session.run("frontend")
-        else:
-            with session:
-                assert session.preparation["status"] == "passed"
-        assert target.load_allowances == (
-            [] if allowance is None else [(allowance, allowance)]
-        )
-        assert receipt.exists() is (allowance is not None)
-        if receipt.exists():
-            consumed = record(json.loads(receipt.read_bytes()))
-            assert consumed["raw_bytes"] == source.stat().st_size
-        assert target.actions[target.actions.index("image_chunk") - 1] == "snapshot"
-        if "image_load" in target.actions:
-            assert target.actions[target.actions.index("image_load") - 1] == "snapshot"
-        assert (foreign / ".native-owner").read_bytes() == b"foreign-owner"
-        assert list((root / "test-runs").iterdir()) == [foreign]
-        assert not list(artifacts.path.glob("native-image-*"))
-        aggregate = record(
-            json.loads((artifacts.path / "session-report.json").read_bytes())
-        )
-        assert aggregate["cleanup_complete"] is True
-        assert aggregate["full_regression_gate"] is False
-        if failure:
-            assert aggregate["status"] == "failed"
-            assert aggregate["evidence_complete"] is False
-            assert record(aggregate["preparation"])["status"] != "passed"
-    finally:
-        artifacts.close()
 
 
 @pytest.mark.parametrize("present", [False, True])
@@ -805,7 +727,9 @@ def test_preparation_reuses_or_transfers_once_and_preserves_foreign_state(
             json.loads((artifacts.path / "session-report.json").read_bytes())
         )
         assert aggregate["full_regression_gate"] is False
-        assert aggregate["emulator_exit_coverage"] == "No emulator exit coverage"
+        assert aggregate["cases"] == []
+        assert aggregate["acceptance_complete"] is False
+        assert aggregate["cleanup_complete"] is True
     finally:
         artifacts.close()
 
@@ -820,7 +744,7 @@ def test_shipped_only_preparation_preserves_profile_without_external_media(
     settings = replace(
         config,
         roots=None,
-        tier="mrboom-smoke",
+        selectors=("mrboom/wayland",),
         image_selection=selection,
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
@@ -851,7 +775,7 @@ def test_shipped_only_preparation_preserves_profile_without_external_media(
         artifacts.close()
 
 
-@pytest.mark.parametrize("failure", ["chunk", "identity", "busy"])
+@pytest.mark.parametrize("failure", ["pipeline", "identity", "busy"])
 def test_setup_failure_cleans_owned_allocations_before_fixture_yield(
     session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
     failure: str,
@@ -883,7 +807,7 @@ def test_unresolved_cleanup_blocks_later_cases_and_retains_ownership_evidence(
         with pytest.raises(NativeError, match="cleanup"), session:
             pytest.fail("Unresolved transfer cleanup must fail setup")
         with pytest.raises(NativeError):
-            session.run("frontend")
+            session.run("frontend/full")
         assert target.states["foreign-state"] == "foreign-owner"
         aggregate = record(
             json.loads((artifacts.path / "session-report.json").read_bytes())
@@ -952,24 +876,35 @@ def test_lost_allocation_response_retains_recovery_and_blocks_success(
     target = Target(failure=failure)
     session = NativeSession(snapshot, config, target, images, artifacts)
     try:
-        with pytest.raises(NativeError, match="cleanup"), session:
+        with pytest.raises(NativeError, match="Allocation response lost"), session:
             pytest.fail("Uncertain allocation must not yield")
         aggregate = record(
             json.loads((artifacts.path / "session-report.json").read_bytes())
         )
         assert aggregate["cleanup_complete"] is False
         assert aggregate["status"] == "failed"
-        assert aggregate["reservation"] is not None
+        assert aggregate.get("reservation") is None
+        owner = record(
+            json.loads(
+                (artifacts.path / "image-reservation-owner-private.json").read_bytes()
+            )
+        )
+        assert owner["action"] == "image_allocate"
+        assert owner["case_id"] == "native-session-reservation"
+        assert owner["host_root"] == config.host_root
+        assert owner["image"] == snapshot.image
+        assert owner["pin"] is None
+        assert target.states["native-session-reservation"] == owner["token"]
         assert "native-session-reservation" in target.states
         assert target.states["foreign-state"] == "foreign-owner"
-        assert "remove_state" not in target.actions
+        assert "image_remove_state" not in target.actions
         if failure == "lost-transfer-allocation":
             transfer = record(record(aggregate["preparation"])["transfer"])
             assert transfer["case_id"] in target.states
             assert transfer["pin"] is None
             assert transfer["cleanup_complete"] is False
         with pytest.raises(NativeError):
-            session.run("frontend")
+            session.run("frontend/full")
     finally:
         artifacts.close()
 
@@ -991,8 +926,10 @@ class SourceBoundNativeTransportWorld(NativeTransportWorld):
         environment = sequence(observed["Env"])
         for index, item in enumerate(environment):
             value = text(item)
-            if value.startswith("GOW_NATIVE_TRANSPORT_BUILD_ID="):
-                environment[index] = "GOW_NATIVE_TRANSPORT_BUILD_ID=" + self.build_id
+            if value.startswith(
+                ("GOW_NATIVE_TRANSPORT_BUILD_ID=", "GOW_NATIVE_KEYBOARD_BUILD_ID=")
+            ):
+                environment[index] = value.split("=", 1)[0] + "=" + self.build_id
         observed["Env"] = environment
         container["Config"] = observed
         result["container"] = container
@@ -1008,7 +945,7 @@ def native_receiver_config() -> NativeConfig:
         catalog=load_catalog(
             Path("tests/assets/media/stock-es_systems-v44.cfg"), selection=selection
         ),
-        requested_mode=ProducerMode(width=1, height=1, refresh=120),
+        requested_mode=ProducerMode(width=1280, height=720, refresh=60),
     )
 
 
@@ -1020,7 +957,7 @@ def completed_native_receivers(
     _, report = execute(
         tmp_path=directory,
         world=SourceBoundNativeTransportWorld(build_id=config.build_id),
-        native_config=replace(config, tier="receiver-smoke"),
+        native_config=replace(config, selectors=("transport/lifecycle",)),
     )
     return report, directory / "output" / ("1" * 32) / "report.json"
 
@@ -1029,7 +966,12 @@ class SessionWorld(MatrixWorld):
     """Keep session reservation independent from modeled per-case remote resources."""
 
     def __init__(
-        self, *, mismatch: bool = False, native: bool = False, diagnostics: bool = True
+        self,
+        *,
+        mismatch: bool = False,
+        native: bool = False,
+        diagnostics: bool = True,
+        build_id: str = "e" * 32,
     ) -> None:
         """Choose stock observations, including deliberately missing proof."""
         super().__init__()
@@ -1039,11 +981,12 @@ class SessionWorld(MatrixWorld):
         self.mismatch: bool = mismatch
         self.native: bool = native
         self.diagnostics: bool = diagnostics
+        self.build_id = build_id
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Dispatch real session/coordinator requests at the external transport seam."""
         if (
-            value["action"] == "image_status"
+            value["action"] in ("image_status", "image_capacity")
             or value.get("case_id") == "native-session-reservation"
         ):
             return self.reservation_target.request(value, timeout)
@@ -1069,15 +1012,6 @@ class SessionWorld(MatrixWorld):
             and isinstance(self.current, NativeReceiversWithoutDiagnosticsWorld)
             else super().request(value, timeout)
         )
-        if value["action"] == "inspect" and self.receiver is not None:
-            container = record(result["container"])
-            configuration = record(container["Config"])
-            configuration["Env"] = [
-                *sequence(configuration["Env"]),
-                "GOW_INPUT_TRIAL_CASE=" + self.receiver,
-            ]
-            container["Config"] = configuration
-            result["container"] = container
         if value["action"] == "collect" and self.receiver is not None:
             self._receiver_evidence(result)
         if value["action"] == "collect" and "-psx-" in text(value["case_id"]):
@@ -1124,13 +1058,148 @@ class SessionWorld(MatrixWorld):
         super()._allocate_case(value)
         if self.native and self.allocations[-1] in ("frontend", "receivers"):
             self.current = (
-                NativeTransportWorld("none")
-                if self.diagnostics or self.allocations[-1] == "frontend"
+                SourceBoundNativeTransportWorld(build_id=self.build_id)
+                if self.allocations[-1] == "frontend"
+                or (self.diagnostics and value.get("transport_full") is True)
                 else NativeReceiversWithoutDiagnosticsWorld()
             )
             self.current.clock = self.clock
             self.current.effects = self.effects
             self.current.requests = self.requests
+
+
+class WorkflowRetentionTransport(FixtureTransport):
+    """Use the real retention inspector alongside the modeled session boundary."""
+
+    def __init__(self, *, world: SessionWorld, visibility: Path) -> None:
+        """Run the real helper with a bounded owned proc/Docker view."""
+        super().__init__(world)
+        self.retention = RetentionTransport(visibility)
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        """Send only the original-resource observation to the real helper."""
+        if value["action"] == "retention_inspect":
+            return self.retention.request(value, timeout)
+        return super().request(value, timeout)
+
+
+def _settled_retention_history(history: Path, root: Path) -> tuple[Path, float]:
+    request, state = cleanup_request(root, settled=False)
+    assert not state.path.exists()
+    original = {**record(request["retention_original"]), "target": "test-target"}
+    with Artifacts(history, uuid.uuid4().hex) as artifacts:
+        context = RunContext(
+            artifacts,
+            {
+                "mode": "development",
+                "target": "test-target",
+                "target_kind": "ssh",
+                "target_identity": None,
+                "owned_requests": {},
+                "host_root": str(root),
+            },
+        )
+        context.state["retention_originals"] = [original]
+        artifacts.put("failure.log", b"owned private failure")
+        context.settled("failed", cleanup_complete=True)
+        ended = context.state["ended_utc"]
+        assert isinstance(ended, float)
+        return artifacts.path, ended
+
+
+@pytest.mark.parametrize("boundary", ["start", "between", "finish", "cleanup"])
+def test_native_workflow_retires_due_owned_evidence_at_each_boundary(
+    tmp_path: Path,
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    """Only the authorized workflow withdraws the owned bytes once due."""
+    snapshot, _config, images, current = session_inputs
+    root = tmp_path / "owned-target"
+    original, ended = _settled_retention_history(current.history_root, root)
+    payload = original / "failure.log"
+    visibility = tmp_path / "visibility"
+    visibility.mkdir()
+    proc, system = synthetic_proc(visibility)
+    (proc / str(os.getpid())).symlink_to(
+        Path("/proc") / str(os.getpid()), target_is_directory=True
+    )
+    references = scanner(visibility, proc, system, [])
+    monkeypatch.setattr(
+        integration_retention, "ReferenceScanner", lambda **_: references
+    )
+    passes: list[dict[str, object]] = []
+    run_pass = integration_retention.DiagnosticRetention.workflow_pass
+
+    def record_pass(
+        retirement: integration_retention.DiagnosticRetention, history_root: Path
+    ) -> list[dict[str, object]]:
+        result = run_pass(retirement, history_root)
+        passes.extend(result)
+        return result
+
+    monkeypatch.setattr(
+        integration_retention.DiagnosticRetention, "workflow_pass", record_pass
+    )
+    world = SessionWorld(native=True, build_id=snapshot.build_id)
+    target_visibility = tmp_path / "target-visibility"
+    target_visibility.mkdir()
+    synthetic_proc(target_visibility)
+    transport = WorkflowRetentionTransport(world=world, visibility=target_visibility)
+
+    def retention_clock() -> float:
+        due = (
+            boundary in ("start", "cleanup")
+            or (boundary == "between" and any(current.path.glob("*/report.json")))
+            or (
+                boundary == "finish"
+                and (current.path / "session-report.json").is_file()
+            )
+        )
+        return ended + (DEFAULT_EXPIRY_SECONDS + 1 if due else 1)
+
+    monkeypatch.setattr(time, "time", retention_clock)
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
+    with current:
+        if boundary == "cleanup":
+            current.close()
+            result = reconcile_run(
+                original,
+                operation="cleanup",
+                transport=transport,
+                target=transport.target,
+                authorized_target=transport.target,
+                host_root=str(root),
+                authorized_root=str(root),
+                enabled=True,
+            )
+            assert result["status"] == "completed"
+            assert result["test_execution_resumed"] is False
+        else:
+            session = NativeSession(
+                snapshot=snapshot,
+                config=replace(
+                    native_receiver_config(),
+                    build_id=snapshot.build_id,
+                    host_root=str(root),
+                    selectors=("transport/lifecycle",),
+                ),
+                transport=transport,
+                images=images,
+                artifacts=current,
+            )
+            with session:
+                assert payload.exists() is (boundary != "start"), passes
+                assert session.run("transport/lifecycle")["status"] == "passed"
+                assert payload.exists() is (boundary == "finish"), passes
+            assert (current.path / "session-report.json").is_file()
+        assert not payload.exists(), passes
+        assert (
+            json.loads((original / "retention-outcome.json").read_bytes())["status"]
+            == "retired"
+        )
 
 
 def test_native_session_combined_receivers_retains_independent_eight_phase_proof(
@@ -1139,20 +1208,20 @@ def test_native_session_combined_receivers_retains_independent_eight_phase_proof
 ) -> None:
     """A complete receiver selection retains real reductions, not five pass flags."""
     snapshot, _config, images, artifacts = session_inputs
-    config = native_receiver_config()
-    world = SessionWorld(native=True)
+    config = replace(native_receiver_config(), build_id=snapshot.build_id)
+    world = SessionWorld(native=True, build_id=snapshot.build_id)
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     session = NativeSession(
         snapshot=snapshot,
         config=config,
-        transport=world,
+        transport=FixtureTransport(world),
         images=images,
         artifacts=artifacts,
     )
     try:
         with session:
-            assert session.run("frontend")["status"] == "passed"
-            report = session.run("receivers")
+            assert session.run("frontend/full")["status"] == "visual review pending"
+            report = session.run("transport")
             assert report["status"] == "passed"
             assert [
                 (record(row)["name"], record(row)["status"])
@@ -1167,8 +1236,9 @@ def test_native_session_combined_receivers_retains_independent_eight_phase_proof
             directory = (
                 artifacts.path
                 / Path(
-                    text(record(session.report_evidence["receivers"])["path"])
+                    text(record(session.report_evidence["transport/lifecycle"])["path"])
                 ).parent
+                / text(receiver["artifact_directory"])
             )
             root_record = record(proof["root"])
             root_raw = (directory / text(root_record["raw_path"])).read_bytes()
@@ -1223,7 +1293,6 @@ def test_native_session_combined_receivers_retains_independent_eight_phase_proof
         assert aggregate["full_frontend_receiver_gate"] is True
         assert aggregate["full_regression_gate"] is False
         assert aggregate["cleanup_complete"] is True
-        assert record(aggregate["coverage"])["selected_definition_count"] == 0
         assert world.allocations == allocations == ["frontend", "receivers"]
         assert world.removals == allocations
         assert world.reservation_target.states == {"foreign-state": "foreign-owner"}
@@ -1243,20 +1312,24 @@ def test_native_selected_receivers_do_not_supply_same_context_eight_proof(
 ) -> None:
     """A named subset stays selected; five separate owners still cannot supply eight."""
     snapshot, _config, images, artifacts = session_inputs
-    world = SessionWorld(native=True, diagnostics=False)
+    world = SessionWorld(native=True, diagnostics=False, build_id=snapshot.build_id)
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     session = NativeSession(
         snapshot=snapshot,
-        config=native_receiver_config(),
-        transport=world,
+        config=replace(
+            native_receiver_config(),
+            build_id=snapshot.build_id,
+            selectors=("frontend/full", *("receivers/" + name for name in selected)),
+        ),
+        transport=FixtureTransport(world),
         images=images,
         artifacts=artifacts,
     )
     try:
         with session:
-            assert session.run("frontend")["status"] == "passed"
+            assert session.run("frontend/full")["status"] == "visual review pending"
             for name in selected:
-                report = session.run(name)
+                report = session.run("receivers/" + name)
                 assert report["status"] == "passed"
                 assert [
                     (record(row)["name"], record(row)["status"])
@@ -1268,7 +1341,7 @@ def test_native_selected_receivers_do_not_supply_same_context_eight_proof(
         aggregate = record(
             json.loads((artifacts.path / "session-report.json").read_bytes())
         )
-        assert aggregate["selection_status"] == "passed"
+        assert aggregate["status"] == "visual review pending"
         assert aggregate["full_frontend_receiver_gate"] is False
         assert aggregate["full_regression_gate"] is False
         assert aggregate["acceptance_complete"] is False
@@ -1291,19 +1364,25 @@ def test_native_receiver_group_and_selected_case_refuse_mixing_before_allocation
 ) -> None:
     """An explicit complete or selected receiver run never authorizes a second form."""
     snapshot, _config, images, artifacts = session_inputs
-    world = SessionWorld(native=True, diagnostics=group_first)
+    world = SessionWorld(
+        native=True, diagnostics=group_first, build_id=snapshot.build_id
+    )
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     session = NativeSession(
         snapshot=snapshot,
-        config=native_receiver_config(),
-        transport=world,
+        config=replace(
+            native_receiver_config(),
+            build_id=snapshot.build_id,
+            selectors=("receivers",),
+        ),
+        transport=FixtureTransport(world),
         images=images,
         artifacts=artifacts,
     )
     first, second = (
-        ("receivers", RECEIVER_CASES[0])
+        ("receivers", "receivers/" + RECEIVER_CASES[0])
         if group_first
-        else (RECEIVER_CASES[0], "receivers")
+        else ("receivers/" + RECEIVER_CASES[0], "receivers")
     )
     try:
         with session:
@@ -1311,7 +1390,11 @@ def test_native_receiver_group_and_selected_case_refuse_mixing_before_allocation
             allocated = list(world.allocations)
             with pytest.raises(NativeError):
                 session.run(second)
-            assert world.allocations == allocated == ["receivers"]
+            assert (
+                world.allocations
+                == allocated
+                == ["receivers"] * (5 if group_first else 1)
+            )
         assert world.removals == allocated
         assert world.reservation_target.states == {"foreign-state": "foreign-owner"}
         aggregate = record(
@@ -1323,9 +1406,11 @@ def test_native_receiver_group_and_selected_case_refuse_mixing_before_allocation
         artifacts.close()
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_session_consumes_recorded_case_selection_without_leaking_to_other_cases(
     session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
     monkeypatch: pytest.MonkeyPatch,
+    debug: str,
 ) -> None:
     """Replay the selected media through normal case validation and private evidence."""
     snapshot, _config, images, artifacts = session_inputs
@@ -1344,22 +1429,33 @@ def test_session_consumes_recorded_case_selection_without_leaking_to_other_cases
     )
     selection_path.chmod(0o600)
     selected = read_reproduction_record(selection_path)
-    config = replace(matrix_config(), case_selections={"nes-fceumm": selected})
+    config = replace(
+        matrix_config(),
+        build_id=snapshot.build_id,
+        case_selections={"nes/fceumm": selected},
+        debug=debug,
+    )
     world = SessionWorld()
+    world.debug = debug
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
-    session = NativeSession(snapshot, config, world, images, artifacts)
+    session = NativeSession(
+        snapshot, config, FixtureTransport(world), images, artifacts
+    )
     try:
         with session:
-            assert session.run("frontend")["status"] == "passed"
-            assert session.run("snes-snes9x")["status"] == "passed"
+            assert session.run("frontend/full")["status"] == "visual review pending"
+            assert session.run("snes/snes9x")["status"] == "passed"
             assert not any(
                 request["action"] == "seed_selection" for request in world.requests
             )
             previous_effects = len(world.effects)
-            report = session.run("nes-fceumm")
+            report = session.run("nes/fceumm")
             assert report["status"] == "passed"
-            evidence = record(session.report_evidence["nes-fceumm"])
-            directory = (artifacts.path / text(evidence["path"])).parent
+            evidence = record(session.report_evidence["nes/fceumm"])
+            row = record(sequence(report["cases"])[0])
+            directory = (artifacts.path / text(evidence["path"])).parent / text(
+                row["artifact_directory"]
+            )
             retained = read_reproduction_record(directory / "nes-fceumm-selection.json")
             assert retained == selected
             probe = record(
@@ -1368,6 +1464,15 @@ def test_session_consumes_recorded_case_selection_without_leaking_to_other_cases
             assert record(probe["media"])["identity"] == "2" * 32
             case_effects = world.effects[previous_effects:]
             assert case_effects.index("reproduction") < case_effects.index("input")
+            created = [
+                request for request in world.requests if request["action"] == "create"
+            ]
+            assert len(created) == 3
+            assert all(
+                "GOW_DEBUG=" + debug
+                in sequence(record(record(request["payload"])["runner"])["env"])
+                for request in created
+            )
         assert (
             world.removals
             == world.allocations
@@ -1394,21 +1499,32 @@ def test_session_subset_reuses_first_psx_selection_in_either_order_without_full_
     world = SessionWorld()
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     names = [
-        "frontend",
-        "receivers",
-        *(
-            case.identifier
-            for case in emulator_cases(matrix_config().image_selection)
-            if case.system not in ("mrboom", "xbox360")
-        ),
+        "frontend/full",
+        "transport/lifecycle",
+        "nes/fceumm",
+        "snes/snes9x",
+        "megadrive/genesisplusgx",
+        "atari2600/stella",
+        "duckstation/opengl",
+        "duckstation/vulkan",
+        "xemu/stock",
     ]
     if reverse:
         names.reverse()
-    session = NativeSession(snapshot, matrix_config(), world, images, artifacts)
+    session = NativeSession(
+        snapshot,
+        replace(matrix_config(), build_id=snapshot.build_id),
+        FixtureTransport(world),
+        images,
+        artifacts,
+    )
     try:
         with session:
             for name in names:
-                assert session.run(name)["status"] == "passed"
+                report = session.run(name)
+                assert report["status"] == (
+                    "visual review pending" if name == "frontend/full" else "passed"
+                )
         aggregate = record(
             json.loads((artifacts.path / "session-report.json").read_bytes())
         )
@@ -1416,7 +1532,12 @@ def test_session_subset_reuses_first_psx_selection_in_either_order_without_full_
         assert aggregate["full_frontend_receiver_gate"] is True
         assert aggregate["cleanup_complete"] is True
         assert len(sequence(aggregate["receiver_checks"])) == 5
-        assert len(sequence(aggregate["regression_matrix"])) == 8
+        assert {record(row)["case_id"] for row in sequence(aggregate["cases"])} == set(
+            names
+        )
+        assert [record(row)["case_id"] for row in sequence(aggregate["cases"])] == [
+            case.id for case in resolve_selectors(tuple(names))
+        ]
         seeded = [
             request
             for request in world.requests
@@ -1427,11 +1548,13 @@ def test_session_subset_reuses_first_psx_selection_in_either_order_without_full_
         assert world.reservation_target.states == {"foreign-state": "foreign-owner"}
         assert len(world.allocations) == len(world.removals) == 9
         for name in names:
-            if name in ("frontend", "receivers"):
+            if name in ("frontend/full", "transport/lifecycle"):
                 continue
             evidence = record(session.report_evidence[name])
+            report = session.reports[name]
+            row = record(sequence(report["cases"])[0])
             directory = (artifacts.path / str(evidence["path"])).parent
-            path = directory / (name + "-qualification.json")
+            path = directory / (text(row["legacy_name"]) + "-qualification.json")
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
             proof = record(json.loads(path.read_text(encoding="utf-8")))
             assert record(proof["qualification"])["status"] == "qualified"
@@ -1445,105 +1568,288 @@ def test_session_subset_reuses_first_psx_selection_in_either_order_without_full_
 
 
 @pytest.mark.parametrize(
-    ("scope", "full_gate", "reviewed", "status"),
-    [
-        ("full", True, True, "passed"),
-        ("full", True, False, "failed"),
-        ("display", False, True, "failed"),
-    ],
+    ("scope", "claim_review"),
+    [("full", True), ("full", False), ("display", True)],
 )
 def test_session_complete_display_selection_cannot_award_full_gates(
     session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    monkeypatch: pytest.MonkeyPatch,
     scope: str,
     *,
-    full_gate: bool,
-    reviewed: bool,
-    status: str,
+    claim_review: bool,
 ) -> None:
-    """Aggregate modeled passing reports through real freshness and owned cleanup."""
+    """Actual selected bodies cannot supply the unrun inventory or a visual review."""
     snapshot, original_config, images, artifacts = session_inputs
     config = replace(
         native_receiver_config(),
         image=snapshot.image,
         source=original_config.source,
-        build_id=original_config.build_id,
+        build_id=snapshot.build_id,
         stock_sha256=original_config.stock_sha256,
-        frontend_scope=scope,
+        selectors=("frontend/" + scope, "transport/lifecycle"),
     )
-    target = Target(present=True)
+    world = SessionWorld(native=True, build_id=snapshot.build_id)
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
     session = NativeSession(
         snapshot=snapshot,
         config=config,
-        transport=target,
+        transport=FixtureTransport(world),
         images=images,
         artifacts=artifacts,
     )
-    session.parent_input = parent_gate_checks(
-        artifacts.path / "parent-fixture",
-        image=snapshot.image,
-        build_id=snapshot.build_id,
-    )
     try:
         session.prepare()
-        session.run("parent-input")
-        # These are validated-report models, not stock/native execution proof.
-        for name in (
-            "frontend",
-            *(
-                case.identifier
-                for case in emulator_cases(session.config.image_selection)
-            ),
-        ):
-            session.reports[name] = {
-                "status": "passed",
-                "cases": [
-                    {
-                        "name": name,
-                        "status": "passed",
-                        "visual_acceptance": ("accepted" if reviewed else "unreviewed")
-                        if name in visual_cases(session.config.image_selection)
-                        else "not-required",
-                    }
-                ],
-                "evidence_complete": True,
-                "cleanup_complete": True,
-            }
-        receiver_report, receiver_path = completed_native_receivers(
-            artifacts.path / "complete-receivers", config
-        )
-        assert receiver_report["diagnostic_only"] is (scope == "display")
-        session.reports["receivers"] = receiver_report
-        session.report_evidence["receivers"] = {
-            "path": receiver_path.relative_to(artifacts.path).as_posix(),
-        }
+        frontend = session.run("frontend/" + scope)
+        assert frontend["status"] == "visual review pending"
+        frontend_case = record(sequence(frontend["cases"])[0])
+        assert frontend_case["behavior"] == frontend_case["diagnostics"] == "passed"
+        assert record(frontend_case["declaration"])["frontend_scope"] == scope
+        assert ("keyboard-arm" in world.effects) is (scope == "full")
+        receiver_report = session.run("transport/lifecycle")
+        assert receiver_report["status"] == "passed"
         receiver_case = record(sequence(receiver_report["cases"])[0])
         assert [
             record(row)["status"]
             for row in sequence(record(receiver_case["native_transport"])["checks"])
         ] == ["passed"] * 8
         aggregate = session.finish()
-        assert aggregate["selection_status"] == ("passed" if full_gate else "failed")
-        assert aggregate["evidence_complete"] is full_gate
+        assert aggregate["schema"] == 3
+        assert aggregate["status"] == "visual review pending"
+        assert aggregate["evidence_complete"] is True
         assert aggregate["cleanup_complete"] is True
         assert aggregate["session_error"] is None
-        assert aggregate["schema"] == 2
         assert aggregate["image"] == snapshot.image
         assert aggregate["build_id"] == snapshot.build_id
-        assert aggregate["aggregation_errors"] == []
-        assert aggregate["full_frontend_receiver_gate"] is full_gate
-        assert aggregate["full_regression_gate"] is (full_gate and reviewed)
-        assert aggregate["acceptance_complete"] is (full_gate and reviewed)
-        assert aggregate["status"] == status
-        assert all(
-            record(row)["status"] == "passed"
-            for row in sequence(aggregate["regression_matrix"])
-        )
+        assert aggregate["full_frontend_receiver_gate"] is (scope == "full")
+        assert aggregate["full_regression_gate"] is False
+        assert aggregate["acceptance_complete"] is False
+        assert {record(row)["case_id"] for row in sequence(aggregate["cases"])} == {
+            "frontend/" + scope,
+            "transport/lifecycle",
+        }
         assert len(sequence(aggregate["receiver_checks"])) == len(RECEIVER_CASES)
-        assert target.states == {"foreign-state": "foreign-owner"}
-        assert (
-            record(json.loads((artifacts.path / "session-report.json").read_bytes()))
-            == aggregate
+        assert world.reservation_target.states == {"foreign-state": "foreign-owner"}
+        path = artifacts.path / "session-report.json"
+        assert record(json.loads(path.read_bytes())) == aggregate
+        assert validate_saved_run(path) == aggregate
+        if claim_review:
+            claimed = json.loads(path.read_bytes())
+            claimed["cases"][0]["visual_acceptance"] = "accepted"
+            path.write_bytes(json.dumps(claimed).encode())
+            with pytest.raises(NativeError):
+                validate_saved_run(path)
+        else:
+            assert_case_origins(aggregate, artifacts.path)
+    finally:
+        artifacts.close()
+
+
+def assert_case_origins(aggregate: dict[str, object], root: Path) -> None:
+    """Compact outcomes still refer to the complete original case rows."""
+    origins = record(aggregate["report_evidence"])
+    for summary in sequence(aggregate["cases"]):
+        identifier = text(record(summary)["case_id"])
+        _, original = read_bound_case_report(
+            root=root,
+            binding=record(origins[identifier]),
+            case_id=identifier,
         )
+        row = record(sequence(original["cases"])[0])
+        assert record(summary)["status"] == row["status"]
+        assert "artifact_directory" not in record(summary)
+
+
+class PopulatedReceiverWorld(SessionWorld):
+    """Send large bounded probe provenance over the existing transport fixture."""
+
+    @override
+    def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
+        result = super().request(value, timeout)
+        if value["action"] != "collect":
+            return result
+        files = record(result["files"])
+        name = "transport-probe.json"
+        if name in files:
+            probe = record(json.loads(base64.b64decode(text(files[name]))))
+            sample = "original fixture stream sample\n" * 1900
+            probe["retained_operation_provenance"] = {
+                "operations": [
+                    {"stdout": sample, "ordinal": index} for index in range(180)
+                ]
+            }
+            files[name] = base64.b64encode(json.dumps(probe).encode()).decode()
+            result["files"] = files
+        return result
+
+
+def test_final_session_publication_indexes_large_owned_case_reports(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real quota accepts a small index even when duplicated rows cannot fit."""
+    snapshot, _, images, artifacts = session_inputs
+    identifier = "receivers/stock_context_pointer_button"
+    config = replace(
+        native_receiver_config(), build_id=snapshot.build_id, selectors=(identifier,)
+    )
+    world = PopulatedReceiverWorld(native=True, build_id=snapshot.build_id)
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
+    session = NativeSession(
+        snapshot, config, FixtureTransport(world), images, artifacts
+    )
+    try:
+        with session:
+            assert session.run(identifier)["status"] == "passed"
+        path = artifacts.path / "session-report.json"
+        result = json.loads(path.read_bytes())
+        origin, original = read_bound_case_report(
+            root=artifacts.path,
+            binding=result["report_evidence"][identifier],
+            case_id=identifier,
+        )
+        probe = record(record(sequence(original["cases"])[0])["report"])
+        provenance = record(probe["retained_operation_provenance"])
+        assert len(sequence(provenance["operations"])) == 180
+        previous_shape = {"cases": original["cases"], "reports": {identifier: original}}
+        assert len(json.dumps(previous_shape).encode()) > artifacts.limits.artifact
+        assert len(path.read_bytes()) < 4096
+        assert "reports" not in result
+        assert "report" not in result["cases"][0]
+        assert result["cleanup_complete"] is True
+        assert result["full_regression_gate"] is False
+        assert validate_saved_run(path) == result
+        composed = compose_saved_runs((path,), require=(identifier,))
+        assert composed["status"] == "passed"
+        assert record(record(composed["case_origins"])[identifier])[
+            "case_report"
+        ] == str(origin)
+        assert "original_runs" not in composed
+        assert world.allocations == world.removals
+    finally:
+        artifacts.close()
+
+
+def test_final_session_publication_refusal_survives_secondary_refusal(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real exclusive final-path collision remains primary after owned cleanup."""
+    snapshot, config, images, artifacts = session_inputs
+    world = SessionWorld()
+    session = NativeSession(
+        snapshot, config, FixtureTransport(world), images, artifacts
+    )
+
+    def refused_emergency(**_facts: object) -> Path:
+        raise OSError(errno.ENOSPC, "Independent publisher has no space")
+
+    monkeypatch.setattr(
+        native_preparation, "retain_emergency_failure", refused_emergency
+    )
+    try:
+        session.prepare()
+        artifacts.put("session-report.json", b'{"existing":"must remain untouched"}\n')
+        with pytest.raises(FileExistsError) as refused:
+            session.finish()
+        assert refused.value.errno == errno.EEXIST
+        assert any(
+            "Independent publisher has no space" in note
+            for note in refused.value.__notes__
+        )
+        assert (artifacts.path / "session-report.json").read_bytes() == (
+            b'{"existing":"must remain untouched"}\n'
+        )
+        context = json.loads((artifacts.path / "run-context.json").read_bytes())
+        assert context["original_failure"]["operation"] == "publish-session-report"
+        assert context["original_failure"]["errno"] == errno.EEXIST
+        assert context["status"] == "running"
+        assert world.reservation_target.states == {"foreign-state": "foreign-owner"}
+    finally:
+        artifacts.close()
+
+
+def test_session_review_reopens_pinned_original_and_publishes_compact_result(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Record real retained review without approving an edited or foreign case."""
+    snapshot, _, images, artifacts = session_inputs
+    identifier = "frontend/full"
+    config = replace(
+        matrix_config(), build_id=snapshot.build_id, selectors=(identifier,)
+    )
+    world = SessionWorld()
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
+    try:
+        with NativeSession(
+            snapshot, config, FixtureTransport(world), images, artifacts
+        ) as session:
+            assert session.run(identifier)["status"] == "visual review pending"
+        aggregate = artifacts.path / "session-report.json"
+        before = aggregate.read_bytes()
+        index = json.loads(before)
+        origin, _ = read_bound_case_report(
+            root=artifacts.path,
+            binding=index["report_evidence"][identifier],
+            case_id=identifier,
+        )
+        original = origin.read_bytes()
+        judgments: dict[str, object] = {
+            "frontend-ready.png": {
+                "accepted": True,
+                "content": "frontend menu",
+                "description": "The frontend system carousel is visible before input.",
+            }
+        }
+        review = review_saved_case(
+            report_path=origin,
+            case_id=identifier,
+            reviewer="agent:fixture",
+            judgments=judgments,
+        )
+        with Artifacts(tmp_path / "resumed", "b" * 32) as derived:
+            result = NativeSession.resume_review(
+                snapshot=snapshot,
+                session_path=aggregate,
+                reviewed_paths=(review,),
+                stock_manifest=snapshot.root / "output/build.json",
+                build_id=snapshot.build_id,
+                selection=config.image_selection,
+                artifacts=derived,
+            )
+            assert result["status"] == "passed"
+            assert result["packaged_acceptance"] is True
+            assert result["full_regression_gate"] is False
+            assert "reports" not in result
+            assert (
+                record(sequence(result["cases"])[0])["visual_acceptance"] == "accepted"
+            )
+            assert validate_saved_run(derived.path / "session-report.json") == result
+        assert origin.read_bytes() == original
+        assert aggregate.read_bytes() == before
+        index["report_evidence"][identifier]["path"] = str(origin)
+        aggregate.write_bytes(json.dumps(index).encode())
+        with pytest.raises(NativeError, match="escapes"):
+            compose_saved_runs((aggregate,), require=(identifier,))
+        aggregate.write_bytes(before)
+        metadata = origin.stat()
+        origin.write_bytes(original.replace(b'"frontend/full"', b'"frontend/mull"', 1))
+        os.utime(origin, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        with pytest.raises(NativeError, match="artifact changed"):
+            validate_saved_run(aggregate)
+        with Artifacts(tmp_path / "resumed", "c" * 32) as refused:
+            with pytest.raises(NativeError, match="artifact changed"):
+                NativeSession.resume_review(
+                    snapshot=snapshot,
+                    session_path=aggregate,
+                    reviewed_paths=(review,),
+                    stock_manifest=snapshot.root / "output/build.json",
+                    build_id=snapshot.build_id,
+                    selection=config.image_selection,
+                    artifacts=refused,
+                )
+            assert not (refused.path / "session-report.json").exists()
     finally:
         artifacts.close()
 
@@ -1556,19 +1862,27 @@ def test_session_rejects_cross_renderer_selection_mismatch_and_retains_failed_re
     snapshot, _config, images, artifacts = session_inputs
     world = SessionWorld(mismatch=True)
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
-    session = NativeSession(snapshot, matrix_config(), world, images, artifacts)
+    session = NativeSession(
+        snapshot,
+        replace(matrix_config(), build_id=snapshot.build_id),
+        FixtureTransport(world),
+        images,
+        artifacts,
+    )
     try:
         session.prepare()
-        assert session.run("psx-duckstation")["status"] == "passed"
-        with pytest.raises(NativeError, match="different selected media"):
-            session.run("psx-duckstation-vulkan")
-        with pytest.raises(NativeError, match="different selected media"):
-            session.finish()
+        assert session.run("duckstation/opengl")["status"] == "passed"
+        second = session.run("duckstation/vulkan")
+        assert second["status"] == "failed"
+        assert second["cleanup_complete"] is True
+        aggregate = session.finish()
+        assert aggregate["status"] == "failed"
+        assert "different selected media" in str(aggregate["session_error"])
         aggregate = record(
             json.loads((artifacts.path / "session-report.json").read_bytes())
         )
         assert aggregate["full_regression_gate"] is False
-        assert aggregate["selection_status"] == "failed"
+        assert aggregate["status"] == "failed"
         assert aggregate["cleanup_complete"] is True
         assert world.reservation_target.states == {"foreign-state": "foreign-owner"}
     finally:
@@ -1584,20 +1898,28 @@ def test_psx_selection_error_cannot_release_incomplete_cleanup_reservation(
     world = SessionWorld(mismatch=True)
     world.cleanup_failure_case = "psx-duckstation-vulkan"
     monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
-    session = NativeSession(snapshot, matrix_config(), world, images, artifacts)
+    session = NativeSession(
+        snapshot,
+        replace(matrix_config(), build_id=snapshot.build_id),
+        FixtureTransport(world),
+        images,
+        artifacts,
+    )
     try:
         session.prepare()
-        assert session.run("psx-duckstation")["status"] == "passed"
-        with pytest.raises(NativeError, match="different selected media"):
-            session.run("psx-duckstation-vulkan")
-        returned = session.reports["psx-duckstation-vulkan"]
+        assert session.run("duckstation/opengl")["status"] == "passed"
+        second = session.run("duckstation/vulkan")
+        assert second["status"] == "failed"
+        returned = session.reports["duckstation/vulkan"]
         assert returned["cleanup_complete"] is False
-        assert record(sequence(returned["cases"])[0])["status"] == "passed"
+        row = record(sequence(returned["cases"])[0])
+        assert row["status"] == "failed"
+        assert row["behavior"] == "passed"
         assert session.retain_reservation is True
         with pytest.raises(NativeError):
-            session.run("frontend")
-        with pytest.raises(NativeError):
-            session.finish()
+            session.run("frontend/full")
+        aggregate = session.finish()
+        assert aggregate["status"] == "failed"
         assert "native-session-reservation" in world.reservation_target.states
         assert world.reservation_target.states["foreign-state"] == "foreign-owner"
         aggregate = record(
@@ -1605,5 +1927,216 @@ def test_psx_selection_error_cannot_release_incomplete_cleanup_reservation(
         )
         assert aggregate["cleanup_complete"] is False
         assert aggregate["full_regression_gate"] is False
+    finally:
+        artifacts.close()
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "duckstation/opengl",
+        "duckstation/opengl/refusal/withhold-readiness",
+    ],
+)
+def test_failed_gl_preparation_preserves_intent_without_provider_acceptance(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    monkeypatch: pytest.MonkeyPatch,
+    identifier: str,
+    *,
+    prepared: bool,
+) -> None:
+    """Real private prepared records feed later preparation, not GPU acceptance."""
+
+    class PairedSelectionSession(NativeSession):
+        """Supply first-case evidence without running a provider observer."""
+
+        def retain_first_case(self, report: dict[str, object]) -> None:
+            """Retain the failed first case's prepared selection, if present."""
+            self._retain_psx_selection(
+                identifier=identifier, report=report, directory=artifacts.path
+            )
+
+    snapshot, _config, images, artifacts = session_inputs
+    config = replace(matrix_config(), build_id=snapshot.build_id)
+    world = SessionWorld()
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
+    session = PairedSelectionSession(
+        snapshot, config, FixtureTransport(world), images, artifacts
+    )
+    selected_record = None
+    try:
+        with session:
+            with Artifacts(
+                artifacts.path, "b" * 32, parent=artifacts, case_id=identifier
+            ) as owner:
+                owner.put(
+                    "case-context.json",
+                    json.dumps(
+                        {
+                            "case_id": identifier,
+                            "image": config.image,
+                        }
+                    ).encode(),
+                )
+                if prepared:
+                    library = snapshot.root / "library"
+                    (library / "psx").mkdir(parents=True)
+                    (library / "psx/private-disc.chd").write_bytes(b"synthetic fixture")
+                    chosen = select_media(
+                        inspect_media(load_catalog().system("psx"), library),
+                        lambda _count: 0,
+                    )
+                    write_selection(
+                        owner.path / "psx-duckstation-selection.json", chosen
+                    )
+                    selected_record = read_reproduction_record(
+                        owner.path / "psx-duckstation-selection.json"
+                    )
+            failed: dict[str, object] = {
+                "cases": [
+                    {
+                        "case_id": identifier,
+                        "legacy_name": "psx-duckstation",
+                        "status": "failed",
+                        "behavior": "failed",
+                        "artifact_directory": "b" * 32,
+                    }
+                ]
+            }
+            session.retain_first_case(failed)
+            report = session.run("duckstation/vulkan")
+            assert report["status"] != "passed"
+            requested = list(
+                artifacts.path.rglob("psx-duckstation-vulkan-requested-selection.json")
+            )
+            if prepared:
+                assert len(requested) == 1
+                assert read_reproduction_record(requested[0]) == selected_record
+            else:
+                assert requested == []
+            origins = list(
+                artifacts.path.rglob("psx-duckstation-vulkan-replay-origin.json")
+            )
+            assert len(origins) == 1
+            origin = record(json.loads(origins[0].read_bytes()))
+            assert origin["original_observed"] is None
+            assert origin["comparison"] == (
+                "explicit-request-unobserved" if prepared else "additional-content"
+            )
+            assert not any(
+                request["action"] == "provider-observe" for request in world.requests
+            )
+    finally:
+        artifacts.close()
+
+
+def test_conflicting_paired_requests_refuse_before_session_allocation() -> None:
+    """Conflicting explicit GL/Vulkan intent cannot enter preparation."""
+    with pytest.raises(NativeError, match="same selected media"):
+        replace(
+            matrix_config(),
+            case_selections={
+                "duckstation/opengl": {
+                    "schema": 1,
+                    "system": "psx",
+                    "identity": "a" * 32,
+                },
+                "duckstation/vulkan": {
+                    "schema": 1,
+                    "system": "psx",
+                    "identity": "b" * 32,
+                },
+            },
+        )
+
+
+def test_same_backend_replay_requests_survive_session_and_provenance(
+    session_inputs: tuple[BuildSnapshot, NativeConfig, LocalImages, Artifacts],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive and refusal recipes seed their own exact saved private request."""
+    snapshot, _config, images, artifacts = session_inputs
+    definitions = [
+        get_case("nes/fceumm"),
+        get_case("nes/fceumm/refusal/withhold-readiness"),
+    ]
+    config = replace(
+        matrix_config(),
+        build_id=snapshot.build_id,
+        selectors=tuple(definition.id for definition in definitions),
+    )
+    rows = []
+    source = artifacts.path / "original"
+    source.mkdir(mode=0o700)
+    for index, definition in enumerate(definitions):
+        directory = source / str(index)
+        directory.mkdir(mode=0o700)
+        for filename, value in (
+            ("case-context.json", {"case_id": definition.id}),
+            (
+                "nes-fceumm-requested-selection.json",
+                {
+                    "schema": 1,
+                    "system": "nes",
+                    "entry": "nes/private-title.nes",
+                    "identity": str(index + 1) * 32,
+                    "members": [["private-title", [1, 2, 3, 4], 1]],
+                },
+            ),
+        ):
+            path = directory / filename
+            path.write_text(json.dumps(value), encoding="utf-8")
+            path.chmod(0o600)
+        rows.append({"case_id": definition.id, "artifact_directory": str(index)})
+    report_path = source / "report.json"
+    report_path.write_text(json.dumps({"cases": rows}), encoding="utf-8")
+    report_path.chmod(0o600)
+    replay = load_replay(
+        path=source, definitions=definitions, selection=config.image_selection
+    )
+    config = replace(
+        config,
+        case_selections={
+            identifier: value.requested for identifier, value in replay.items()
+        },
+        replay_origins={
+            identifier: value.private_record() for identifier, value in replay.items()
+        },
+    )
+    world = SessionWorld()
+    monkeypatch.setattr(native_preparation, "SystemClock", lambda: world.clock)
+    session = NativeSession(
+        snapshot, config, FixtureTransport(world), images, artifacts
+    )
+    try:
+        with session:
+            for definition in definitions:
+                report = session.run(definition.id)
+                assert report["cleanup_complete"] is True
+                evidence = record(session.report_evidence[definition.id])
+                row = record(sequence(report["cases"])[0])
+                directory = (artifacts.path / text(evidence["path"])).parent / text(
+                    row["artifact_directory"]
+                )
+                requested = read_reproduction_record(
+                    directory / "nes-fceumm-requested-selection.json"
+                )
+                assert requested == replay[definition.id].requested
+                origin = record(
+                    json.loads(
+                        (directory / "nes-fceumm-replay-origin.json").read_bytes()
+                    )
+                )
+                assert origin["source"] == str(replay[definition.id].source)
+                assert origin["original_requested"] == requested
+                assert origin["original_observed"] is None
+                assert origin["comparison"] == "saved-request-unobserved"
+            seeded = [
+                record(request["selection"])["identity"]
+                for request in world.requests
+                if request["action"] == "seed_selection"
+            ]
+            assert seeded == ["1" * 32, "2" * 32]
     finally:
         artifacts.close()

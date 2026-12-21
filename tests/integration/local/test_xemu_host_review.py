@@ -14,6 +14,7 @@ from batocera_gow.host.native_integration import (
 )
 from batocera_gow.host.native_remote import NativeError, record, sequence
 
+from .audio_fixtures import audio_health
 from .test_mrboom_host import native_xemu_fixture
 from .test_native_integration import fixture_png
 
@@ -72,7 +73,13 @@ def published_xemu_files(tmp_path: Path) -> tuple[Path, Path]:
         "evidence_complete": True,
         "cleanup_complete": True,
         "acceptance_complete": False,
-        "service_health": {"wolf_running": True, "pulse_socket": True},
+        "service_health": {
+            "wolf_id": "a" * 64,
+            "wolf_started": "fixture",
+            "wolf_running": True,
+            "pulse_socket": True,
+            "pulse_audio": audio_health(),
+        },
         "cases": [
             {
                 "name": CASE,

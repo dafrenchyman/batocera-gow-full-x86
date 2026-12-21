@@ -208,9 +208,9 @@ def test_installed_qualified_replay_uses_selected_stock_catalog(  # noqa: PLR091
         inspect_media(load_catalog(catalog, selection=packaged).system("nes"), roms),
         lambda _count: 0,
     )
-    control = tmp_path / "home/retro/.native-control"
-    control.mkdir(parents=True, mode=0o700)
-    write_selection(control / "selection.json", selection)
+    replay = tmp_path / "home/retro/.native-replay"
+    replay.mkdir(parents=True, mode=0o700)
+    write_selection(replay / "selection.json", selection)
     template = installed / "suite-es-input.cfg"
     template.write_text("synthetic mapping {guid}", encoding="utf-8")
     definition = installed / "suite-gamepad.json"
@@ -242,8 +242,8 @@ def test_installed_qualified_replay_uses_selected_stock_catalog(  # noqa: PLR091
             ),
             lambda _count: 0,
         )
-        (control / "selection.json").unlink()
-        write_selection(control / "selection.json", replacement)
+        (replay / "selection.json").unlink()
+        write_selection(replay / "selection.json", replacement)
     elif damage == "system":
         expected["system"] = "snes"
     elif damage == "profile":
@@ -272,7 +272,7 @@ def test_installed_qualified_replay_uses_selected_stock_catalog(  # noqa: PLR091
             qualified_input(expected, root=tmp_path)
     else:
         assert qualified_input(expected, root=tmp_path) is (damage == "none")
-    assert not (control / "lease").exists()
+    assert not (tmp_path / "home/retro/.native-control/lease").exists()
 
 
 def test_qualified_reader_process_refuses_private_malformed_request(
@@ -517,6 +517,7 @@ def test_legacy_transport_seed_binds_supervisor_command_and_packaged_init(
         "shell-executable",
         "wrong-session-python",
         "wrong-command",
+        "wrong-init-role",
         "wrong-session",
         "wrong-source",
         "wrong-start",
@@ -566,6 +567,7 @@ def test_legacy_required_hotkeys_public_integrity_pins_owned_process_roles(
         assert "proof" not in observed
         expected_codes = {
             "wrong-command": "legacy-role-binding",
+            "wrong-init-role": "native-init-binding",
             "wrong-session": "legacy-role-binding",
             "shell-wrong-tail": "legacy-role-binding",
             "shell-executable": "legacy-role-binding",

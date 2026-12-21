@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "selections": {
+    "batocera-v43.1-generic": {
+      "input_sha256": "7ac08d5fcf6f9c00e85e71b6d0c68ddffe710f1e0667aab2931c5bf1509018b8",
+      "recipient_directions": "SOURCE.md",
+      "source_tree": "https://github.com/batocera-linux/batocera.linux/tree/155c2d8d304cbb53db52e9479dcf683392821d5c",
+      "build_directions": "https://wiki.batocera.org/compile_batocera.linux",
+      "exact_binary_revision_known": false,
+      "preserved_notices": ["/lib/firmware/LICENSE"],
+      "dependency_directions": "SOURCE.md#nix-dependencies",
+      "dependency_archive_url": "https://github.com/NixOS/nixpkgs/archive/1f607aa79b6356ed45d3cd3c8079c196e79efa2c.tar.gz"
+    },
+    "batocera-v44-v3": {
+      "input_sha256": "6392fdd5f554113afdd96d81082f986dcc52272132cc0b33de1bac731d5e5106",
+      "recipient_directions": "SOURCE.md",
+      "source_tree": "https://github.com/batocera-linux/batocera.linux/tree/1d988bbdedc1d99609891b666badcd5bf18c6e64",
+      "build_directions": "https://wiki.batocera.org/compile_batocera.linux",
+      "exact_binary_revision_known": false,
+      "preserved_notices": ["/lib/firmware/LICENSE"],
+      "dependency_directions": "SOURCE.md#nix-dependencies",
+      "dependency_archive_url": "https://github.com/NixOS/nixpkgs/archive/1f607aa79b6356ed45d3cd3c8079c196e79efa2c.tar.gz"
+    }
+  }
+}

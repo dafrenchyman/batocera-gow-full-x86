@@ -33,11 +33,13 @@ from batocera_gow.runtime.native_keyboard import (
 )
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_native_clients_do_not_inherit_legacy_toolkit_or_parent_socket(
-    tmp_path: Path,
+    tmp_path: Path, debug: str
 ) -> None:
     """Native children use the inner socket and unchanged explicit loader/audio."""
     parent = {
+        "GOW_DEBUG": debug,
         "WAYLAND_SOCKET": "17",
         "WAYLAND_DISPLAY": "wolf-outer",
         "DISPLAY": ":0",
@@ -51,6 +53,7 @@ def test_native_clients_do_not_inherit_legacy_toolkit_or_parent_socket(
     }
     result = native_environment(parent, tmp_path)
     assert result["XDG_RUNTIME_DIR"] == str(tmp_path)
+    assert result["GOW_DEBUG"] == debug
     assert result["XDG_SESSION_TYPE"] == "wayland"
     assert result["XDG_CURRENT_DESKTOP"] == "labwc"
     assert result["LD_LIBRARY_PATH"] == "/usr/nvidia/lib:/usr/lib"

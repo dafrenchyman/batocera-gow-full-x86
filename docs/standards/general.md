@@ -25,7 +25,20 @@ Replace a prescribed tool only through an approved policy change that preserves 
 
 Test observable behavior at the highest useful seam. Cover public outcomes, relevant boundaries, errors, invariants, state transitions, and regressions. Assertions should distinguish correct behavior from a plausible wrong implementation. Prefer a small integration test over a chain of mocks that only checks forwarding.
 
-Keep tests independent and repeatable. Control time, randomness, filesystem state, and external services where they affect the result. Mock an expensive or nondeterministic boundary, not the rule under test. Test names should describe the condition and expected outcome. See the applicable profile for its runner and coverage gate. A passing coverage percentage does not demonstrate correct behavior.
+Keep tests independent and repeatable. Control time, randomness, filesystem state, and external services where they affect the result. Mock an expensive or nondeterministic boundary, not the rule under test. Test names should describe the condition and expected outcome. See the applicable profile for its runner and diagnostic reporting policy. Judge tests by observable behavior and regression risk; a coverage percentage does not demonstrate correctness.
+
+Maintained runtime integration cases inherit the shared manifest, reached-stage
+evidence admission and result reducer. Keep behavior, diagnostics, owned cleanup
+and required visual review distinct. Missing required evidence fails acceptance,
+including with verbose debugging off. Preserve original operation/error/errno,
+obtained role pins and bounded private child bytes before classification or
+teardown. Payload receipt, process exit, pipe EOF and actual observer coverage
+are separate facts. Failed early reports must retain their original refusal
+without inventing later-stage arrays or replacing it with a serializer error.
+Exercise these contracts through real process/filesystem/protocol boundaries,
+not source-wording, forwarding-count or self-reported-pass tests.
+For emulator logs that can outlive their launcher, see
+[test-only emulator launch supervision](batocera.md#test-only-emulator-launch-supervision).
 
 Review the change as a future maintainer:
 
@@ -43,6 +56,13 @@ Custom integrity hashing is limited to the original official Batocera input imag
 
 Docker/OCI image and manifest digests are intrinsic identifiers, not custom project-work hash gates. They may identify an image or pinned upstream dependency. Keep real behavioral checks and resource-ownership protections; successful packaging alone does not establish startup, rendering, input or cleanup behavior.
 
+For a verified `detect-secrets` false positive, prefer a line-scoped
+`# pragma: allowlist secret` with a short provenance note. Use
+`# pragma: allowlist nextline secret` when the literal occupies a full line.
+Confirm the value against a public source or the repository's pinned public
+input first. Never allowlist credentials, unverified values or an entire file.
+If the file format forbids comments, review the specific baseline entry instead.
+
 ## Environment and verification entry points
 
 Read [current tooling](../current/tooling.md) before selecting commands. Root `pyproject.toml` and `uv.lock` own the installed project and dependency environment. The supplied [hook configuration](../../.pre-commit-config.yaml) does not establish passing application checks. uv owns project environments and dependencies, not the OS interpreter.
@@ -55,7 +75,30 @@ The execution lifecycle requires this gate before a ticket is Done:
 pre-commit run --all-files
 ```
 
-Report missing configuration or environment prerequisites rather than installing tools, inventing configuration or skipping absent checks silently. When hooks exist, inspect permitted fixes and rerun until stable. Hooks do not replace whole-project typing, behavioral tests, application coverage or applicable Nix verification. Hook installation, Git operations and deployment require their own authorization.
+Report missing configuration or environment prerequisites rather than installing tools, inventing configuration or skipping absent checks silently. When hooks exist, inspect permitted fixes and rerun until stable. Hooks do not replace whole-project typing, behavioral tests or applicable Nix verification. Hook installation, Git operations and deployment require their own authorization.
+
+## Image lifecycle
+
+For a direct upload of a local project image to Wolf, use the checked-in
+[upload command](../../README.md#upload-an-exact-local-image-to-wolf). For
+separately authorized v44 beta registration and its managed service restart,
+use the [beta registration command](../../README.md#register-a-current-v44-beta-copy).
+Reuse these commands for repeated QA and deployment work. Fix missing behavior
+in their maintained owners instead of writing per-run transfer or activation
+scripts. Upload alone does not authorize registration or restart.
+
+For the project Wolf host, restart the managed `wolf.service` when authorized
+work requires it. The owner accepts disconnecting active sessions; activity
+alone is not a reason to wait or ask again. Use the maintained operation and
+verify service and catalogue health afterward. Do not restart the Docker
+container directly, restart merely to clear an activation guard, or treat
+restart permission as permission to delete data or change unrelated services.
+If the maintained command cannot express the restart policy, update that
+command through its owning spec rather than bypassing it.
+
+During authorized project work, retire obsolete project Docker images when their actual uses end. Keep the current working set, not a historical collection of test images or copies retained only "just in case". A currently deployed image, an active build/test input, a required reusable base/dependency or a still-required exact recovery copy has a present use.
+
+Establish ownership and freshly inspect all running/stopped containers, effective and on-disk application/service configuration, active operations and required recovery/base references before each removal. Remove eligible exact references with ordinary nonforce Docker operations; respect dependency refusals. A tag, age or logical image size does not establish obsolescence or physical reclaim. Preserve userdata, media, unrelated resources and necessary build/qualification/recovery records. Remote removal and service interruption need their own authorization. The [manual cleanup procedure](../../README.md#guarded-manual-cleanup) routes the guarded command to these owners, not a global prune or scheduled reaper.
 
 ## Documentation
 

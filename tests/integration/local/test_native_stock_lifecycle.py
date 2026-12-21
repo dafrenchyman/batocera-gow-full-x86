@@ -5,6 +5,7 @@ external stock process table, input device and netlink operations are modeled;
 these tests do not qualify a native route or execute a privileged notification.
 """
 
+import errno
 import json
 import os
 import select
@@ -230,8 +231,8 @@ def service(  # noqa: PLR0915 - assemble independent process, FD, metadata, argv
         lambda: {"name": "retroarch", "keys": {"exit": ["KEY_LEFTSHIFT", "KEY_ESC"]}},
     )
     monkeypatch.setattr(lifecycle, "default_context_name", lambda: "emulationstation")
-    monkeypatch.setattr(lifecycle, "_monitor", lambda: monitor)
-    monkeypatch.setattr(lifecycle, "_bits", lambda *_args: [])
+    monkeypatch.setattr(lifecycle, "open_udev_monitor", lambda: monitor)
+    monkeypatch.setattr(lifecycle, "read_ioctl_bits", lambda **_kwargs: [])
     monkeypatch.setattr(
         lifecycle, "final_input_descriptors", lambda *_args: [final_reader]
     )
@@ -389,22 +390,33 @@ def test_production_start_tick_stop_needs_no_probe_or_observer_registration(
 
 
 @pytest.mark.parametrize("read_number", [1, 2])
-@pytest.mark.parametrize("lifetime", ["live", "departed", "reused"])
-def test_discovery_distinguishes_teardown_from_live_empty_arguments(
+@pytest.mark.parametrize(
+    "lifetime", ["live", "departed", "reused", "exiting", "exiting-wrong-start"]
+)
+def test_discovery_distinguishes_teardown_from_live_malformed_arguments(
     service: tuple[lifecycle.StockGameLifecycle, Final, dict[int, list[str]], Monitor],
     monkeypatch: pytest.MonkeyPatch,
     read_number: int,
     lifetime: str,
 ) -> None:
-    """An empty procfs read skips only an exited actor, in either admission stage."""
+    """A malformed nonempty argv skips only an exited actor."""
     owner, final, commands, _monitor = service
     owner.event(Process(300), commands[300][2:])
-    empty = owner.root / "empty-cmdline"
-    empty.write_bytes(b"")
+    malformed = owner.root / "malformed-cmdline"
+    malformed.write_bytes(b"unterminated")
+    stat_file = owner.root / "candidate-stat"
+    fields = ["R", *(["0"] * 19)]
+    fields[6] = "4" if lifetime.startswith("exiting") else "0"
+    fields[19] = "9999" if lifetime == "exiting-wrong-start" else "4000"
+    stat_file.write_text("400 (fixture ) actor) " + " ".join(fields), encoding="utf-8")
     reads = 0
 
     def proc_path(path: str) -> Path:
-        return empty if path == "/proc/400/cmdline" else Path(path)
+        if path == "/proc/400/cmdline":
+            return malformed
+        if path == "/proc/400/stat":
+            return stat_file
+        return Path(path)
 
     def arguments(pid: int) -> list[str]:
         nonlocal reads
@@ -421,7 +433,7 @@ def test_discovery_distinguishes_teardown_from_live_empty_arguments(
 
     monkeypatch.setattr(lifecycle, "Path", proc_path)
     monkeypatch.setattr(lifecycle, "command_line", arguments)
-    if lifetime != "live":
+    if lifetime in ("departed", "reused", "exiting"):
         owner.tick()
         assert owner.pin_refusal is None
     else:
@@ -432,6 +444,41 @@ def test_discovery_distinguishes_teardown_from_live_empty_arguments(
     assert owner.emulator_identity is None
     assert Process.closed.count(400) == 1
     assert final.publisher.notifications == []
+
+
+@pytest.mark.parametrize("read_number", [1, 2])
+def test_discovery_waits_for_args_after_executable_becomes_visible(
+    service: tuple[lifecycle.StockGameLifecycle, Final, dict[int, list[str]], Monitor],
+    monkeypatch: pytest.MonkeyPatch,
+    read_number: int,
+) -> None:
+    """An unfinished exec cannot kill the tick or qualify an unverified actor."""
+    owner, _, commands, _ = service
+    owner.event(Process(300), commands[300][2:])
+    empty = owner.root / "empty-cmdline"
+    empty.write_bytes(b"")
+    reads = 0
+
+    def proc_path(path: str) -> Path:
+        return empty if path == "/proc/400/cmdline" else Path(path)
+
+    def arguments(pid: int) -> list[str]:
+        nonlocal reads
+        if pid == 400:
+            reads += 1
+            if reads == read_number:
+                return proc_command_line(pid)
+        return commands[pid]
+
+    monkeypatch.setattr(lifecycle, "Path", proc_path)
+    monkeypatch.setattr(lifecycle, "command_line", arguments)
+    owner.tick()
+    assert owner.emulator is None
+    assert owner.pin_refusal is None
+    owner.tick()
+    assert owner.emulator is not None
+    assert owner.emulator.pid == 400
+    assert owner.emulator.start == 4000
 
 
 @pytest.mark.parametrize("read_number", [1, 2])
@@ -912,11 +959,19 @@ def test_root_callback_receipt_survives_runtime_without_replacing_other_files(
 @pytest.mark.parametrize(
     "scenario", ["collect-complete", "collect-missing", "collect-wrong-owner"]
 )
-@pytest.mark.parametrize("case", ["mrboom-mrboom", "xbox-xemu"])
+@pytest.mark.parametrize(
+    ("case", "canonical_id"),
+    [
+        ("mrboom-mrboom", "mrboom/wayland"),
+        ("mrboom-mrboom", "mrboom/wayland/refusal/launcher-error"),
+        ("xbox-xemu", "xemu/stock"),
+    ],
+)
 @pytest.mark.parametrize("display_backend", ["stock-labwc", "xwayland-openbox"])
 def test_independent_root_collection_outlives_container_without_app_authority(
     scenario: str,
     case: str,
+    canonical_id: str,
     display_backend: str,
 ) -> None:
     """A vanished runtime needs root evidence, never an application receipt copy."""
@@ -924,7 +979,16 @@ def test_independent_root_collection_outlives_container_without_app_authority(
     sudo = shutil.which("sudo")
     assert sudo is not None
     completed = subprocess.run(  # noqa: S603 - resolved sudo executes only the maintained fixture and closed scenario.
-        [sudo, "-n", sys.executable, str(helper), scenario, case, display_backend],
+        [
+            sudo,
+            "-n",
+            sys.executable,
+            str(helper),
+            scenario,
+            case,
+            display_backend,
+            canonical_id,
+        ],
         capture_output=True,
         text=True,
         timeout=15,
@@ -932,7 +996,9 @@ def test_independent_root_collection_outlives_container_without_app_authority(
     )
     result = json.loads(completed.stdout)
     assert "emulator-probe.json" in result["files"]
-    if display_backend == "xwayland-openbox":
+    if display_backend == "xwayland-openbox" or (
+        canonical_id.endswith("/launcher-error") and scenario == "collect-missing"
+    ):
         assert "stock_game_stop_receipt" not in result
         assert "stock_game_stop_receipt_failure" not in result
     elif scenario == "collect-complete":
@@ -943,8 +1009,113 @@ def test_independent_root_collection_outlives_container_without_app_authority(
         }
         assert "stock_game_stop_receipt_failure" not in result
     else:
-        assert result["stock_game_stop_receipt_failure"] is True
+        error = result["stock_game_stop_receipt_failure"]
+        assert error["operation"] == "read-stock-game-stop-receipt"
+        assert (error["class"], error["errno"]) == (
+            ("FileNotFoundError", errno.ENOENT)
+            if scenario == "collect-missing"
+            else ("NativeError", None)
+        )
         assert "stock_game_stop_receipt" not in result
+
+
+@pytest.mark.parametrize(
+    ("scenario", "case", "canonical_id", "received", "failure"),
+    [
+        (
+            "collect-missing",
+            "psx-duckstation",
+            "duckstation/opengl/refusal/pre-chord-death",
+            False,
+            None,
+        ),
+        (
+            "collect-complete",
+            "psx-duckstation",
+            "duckstation/opengl/refusal/pre-chord-death",
+            True,
+            None,
+        ),
+        (
+            "collect-malformed",
+            "psx-duckstation",
+            "duckstation/opengl/refusal/pre-chord-death",
+            False,
+            "JSONDecodeError",
+        ),
+        (
+            "collect-terminal-missing",
+            "psx-duckstation",
+            "duckstation/opengl",
+            False,
+            "FileNotFoundError",
+        ),
+        (
+            "collect-complete",
+            "xbox360-xenia-canary",
+            "xenia/canary/refusal/pre-chord-death",
+            True,
+            None,
+        ),
+        (
+            "collect-complete",
+            "xbox360-xenia-canary",
+            "xenia/canary",
+            True,
+            "FileNotFoundError",
+        ),
+    ],
+    ids=[
+        "refused-before-chord",
+        "unexpected-receipt",
+        "malformed-receipt",
+        "normal-exit-then-failed",
+        "refused-canary-partial-receipt",
+        "passed-canary-missing-cold",
+    ],
+)
+def test_root_game_stop_collection_requires_only_reached_terminal_receipts(
+    scenario: str,
+    case: str,
+    canonical_id: str,
+    *,
+    received: bool,
+    failure: str | None,
+) -> None:
+    """Real root evidence survives or fails independently of the final probe."""
+    helper = Path(__file__).parent / "native_executable_fixtures/stock_game_receipt.py"
+    sudo = shutil.which("sudo")
+    assert sudo is not None
+    completed = subprocess.run(  # noqa: S603 - resolved sudo runs the maintained fixture with closed inputs.
+        [
+            sudo,
+            "-n",
+            sys.executable,
+            str(helper),
+            scenario,
+            case,
+            "stock-labwc",
+            canonical_id,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    result = json.loads(completed.stdout)
+    assert "emulator-probe.json" in result["files"]
+    receipt = result.get("stock_game_stop_receipt")
+    if received:
+        expected = {"status": "passed", "event": "gameStop", "caller": {"pid": 42}}
+        assert receipt == (
+            {"fresh": expected} if case == "xbox360-xenia-canary" else expected
+        )
+    else:
+        assert receipt is None
+    if failure is None:
+        assert "stock_game_stop_receipt_failure" not in result
+    else:
+        assert result["stock_game_stop_receipt_failure"]["class"] == failure
 
 
 @pytest.mark.parametrize(

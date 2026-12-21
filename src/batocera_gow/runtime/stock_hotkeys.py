@@ -39,8 +39,8 @@ from .native_ordinary import (
 )
 
 if TYPE_CHECKING:
-    # Match the inherited ctypes field ABI without a private runtime import.
-    from _ctypes import _CDataType
+    # Typeshed's inherited ctypes _fields_ contract uses this private alias.
+    from _ctypes import _CDataType  # pyright: ignore[reportPrivateUsage]
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 
@@ -393,8 +393,12 @@ class _CapabilityData(ctypes.Structure):
     ]
 
 
-def _clear_capabilities() -> None:
-    """Clear all post-UID-change sets, including inherited keepcaps state."""
+def clear_capability_sets() -> None:
+    """Clear effective, permitted, inheritable and ambient capabilities.
+
+    Call after changing UID. The bounding set is unchanged; callers requiring
+    full application confinement should use confine_service instead.
+    """
     header = _CapabilityHeader(version=0x20080522, pid=0)
     data = (_CapabilityData * 2)()
     if LIBC.capset(ctypes.byref(header), ctypes.byref(data)):
@@ -423,13 +427,60 @@ def confine_service(*, uid: int, gid: int, groups: list[int]) -> None:
     os.setgid(gid)
     os.setuid(uid)
     # UID changes alone do not clear inherited sets or inherited keepcaps state.
-    _clear_capabilities()
+    clear_capability_sets()
     no_new_privileges()
     if LIBC.prctl(4, 0, 0, 0, 0):  # PR_SET_DUMPABLE
         raise OSError(ctypes.get_errno(), "cannot protect retained input descriptor")
     if os.getresuid() != (uid, uid, uid) or os.getresgid() != (gid, gid, gid):
         message = "Stock input service did not permanently surrender root"
         raise RuntimeError(message)
+
+
+def attest_service_confinement(
+    *, uid: int, gid: int, groups: list[int]
+) -> dict[str, object]:
+    """Return a receipt only if the process still has exactly the app's authority.
+
+    Check all UID/GID slots, groups, capability sets, no-new-privileges, and
+    dumpability. Raise RuntimeError before admitting any mismatched process.
+    """
+    fields = dict(
+        line.split(":", 1)
+        for line in Path("/proc/self/status").read_text().splitlines()
+        if ":" in line
+    )
+    if (
+        os.getresuid() != (uid,) * 3
+        or os.getresgid() != (gid,) * 3
+        or sorted(os.getgroups()) != sorted(groups)
+    ):
+        message = "Shortcut child identity changed"
+        raise RuntimeError(message)
+    if (
+        fields["Uid"].split() != [str(uid)] * 4
+        or fields["Gid"].split() != [str(gid)] * 4
+    ):
+        message = "Shortcut child identity changed"
+        raise RuntimeError(message)
+    if any(
+        int(fields[key].strip(), 16)
+        for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    ):
+        message = "Shortcut child retained capabilities"
+        raise RuntimeError(message)
+    if fields["NoNewPrivs"].strip() != "1" or LIBC.prctl(3, 0, 0, 0, 0) != 0:
+        message = "Shortcut child confinement changed"
+        raise RuntimeError(message)
+    return {
+        "uid": uid,
+        "gid": gid,
+        "groups": sorted(groups),
+        "capabilities": 0,
+        "bounding": 0,
+        "ambient": 0,
+        "no_new_privs": 1,
+        "dumpable": 0,
+    }
 
 
 async def run_service(*, uid: int, gid: int, groups: list[int]) -> None:

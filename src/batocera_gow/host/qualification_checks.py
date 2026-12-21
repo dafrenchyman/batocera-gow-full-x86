@@ -1,41 +1,62 @@
-"""Qualification measurement and owned exact-candidate process boundaries."""
+"""Qualification behavioral checks and owned exact-candidate process boundaries."""
 
 import base64
 import importlib.util
+import io
 import json
+import os
 import re
-import select
 import signal
-import socket
 import subprocess
 import sys
-import tempfile
+import tarfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack, suppress
 from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path
 from typing import Protocol
 
 from batocera_gow.host.common import docker_command
+from batocera_gow.host.execution_context import qualify_host_context
+from batocera_gow.host.integration_results import failure_record
 from batocera_gow.host.native_artifacts import Artifacts, read_private_artifact
-from batocera_gow.host.native_matrix import PARENT_INPUT_CASES, validate_stock_game_stop
-from batocera_gow.host.native_remote import NativeError, record, sequence
+from batocera_gow.host.native_freshness import admit_packaged_manifest
+from batocera_gow.host.native_matrix import validate_stock_game_stop
+from batocera_gow.host.native_remote import NativeError, number, record, sequence, text
+from batocera_gow.host.native_request import (
+    SAMPLE_BYTES,
+    Exchange,
+    RequestError,
+    exchange,
+    sample,
+)
+from batocera_gow.host.packaged_check import (
+    ROOT_CAPABILITIES,
+    STARTUP_CASES,
+    installed_command,
+    installed_definition,
+)
 from batocera_gow.host.parent_input_remote import (
     PARENT_PRODUCER_IMAGE,
     validate_resources,
 )
+from batocera_gow.runtime.integration_cases import (
+    PARENT_INPUT_CASES,
+    admit_manifest_case,
+    resolve_selectors,
+)
+from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.system_probe import validate_system_probe
 
 
 class ParentInputTarget(Protocol):
     """Borrow only the selected native resources needed by the parent fixture."""
 
     @property
-    def render_node(self) -> str:
-        """Return the authorized render device path."""
+    def render_node(self) -> str | None:
+        """Return the authorized render path, absent for image-only preparation."""
         ...
 
     @property
@@ -44,8 +65,23 @@ class ParentInputTarget(Protocol):
         ...
 
     @property
-    def wolf_container(self) -> str:
-        """Return the existing native Wolf container identity."""
+    def wolf_container(self) -> str | None:
+        """Return the existing Wolf identity, absent for image-only preparation."""
+        ...
+
+    @property
+    def execution_mode(self) -> str:
+        """Return explicit packaged or development admission."""
+        ...
+
+    @property
+    def development_snapshot(self) -> str | None:
+        """Return the frozen development identity, never a source path."""
+        ...
+
+    @property
+    def development_mounts(self) -> tuple[dict[str, str], ...]:
+        """Return the complete generated read-only mount set."""
         ...
 
 
@@ -82,37 +118,12 @@ class ProcessCleanupError(NativeError):
         super().__init__("Owned local process cleanup unresolved")
 
 
-def _status(control: socket.socket, *, peek: bool = False) -> dict[str, object]:
-    """Read one bounded private supervisor packet, independently of target output."""
-    try:
-        return record(json.loads(control.recv(4096, socket.MSG_PEEK if peek else 0)))
-    except (OSError, ValueError, NativeError):
-        return {}
-
-
-def _communicate(
-    child: subprocess.Popen[bytes],
-    control: socket.socket,
-    timeout: float,
-) -> tuple[bytes, bytes]:
-    """Communicate normally; detect explicit unresolved cleanup without waiting out."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return child.communicate(
-                timeout=max(0, min(0.1, deadline - time.monotonic()))
-            )
-        except subprocess.TimeoutExpired:
-            if select.select([control], [], [], 0)[0] and (
-                _status(control, peek=True).get("cleanup_complete") is not True
-            ):
-                raise ProcessCleanupError(child.pid) from None
-            if time.monotonic() >= deadline:
-                raise
-
-
 class SystemProcesses:
-    """Execute finite children without shell expansion or raw diagnostics."""
+    """Run finite host children through the canonical owned stream boundary."""
+
+    def __init__(self) -> None:
+        """Retain original private exchange facts for the owning caller."""
+        self.last_exchange: Exchange | None = None
 
     def run(
         self,
@@ -123,74 +134,48 @@ class SystemProcesses:
         timeout: float,
         data: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Run under a private subreaper, proving every owned descendant reaped."""
-        control, inherited = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        with control, inherited, ExitStack() as resources:
-            request = None
-            if data is not None:
-                # An anonymous input file delivers finite bytes without pipe
-                # backpressure across the control channel's communication polls.
-                request = resources.enter_context(tempfile.TemporaryFile())
-                request.write(data.encode())
-                request.seek(0)
-            child = subprocess.Popen(  # noqa: S603 - checked host helper, trusted argv.
-                [
-                    sys.executable,
-                    "-m",
-                    "batocera_gow.host.qualification_process",
-                    str(inherited.fileno()),
-                    *command,
-                ],
-                cwd=cwd,
-                env=environment,
-                start_new_session=True,
-                pass_fds=(inherited.fileno(),),
-                stdin=request if request is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                umask=0o077,
-            )
-            inherited.close()
-            outcome: dict[str, object] = {}
-            try:
-                stdout, stderr = _communicate(
-                    child=child, control=control, timeout=timeout
-                )
-            except subprocess.TimeoutExpired as error:
-                raise subprocess.TimeoutExpired(
-                    command, timeout, output=error.output, stderr=error.stderr
-                ) from None
-            finally:
-                # EOF requests cleanup even if interruption preceded helper startup.
-                with suppress(OSError):
-                    control.shutdown(socket.SHUT_WR)
-                try:
-                    child.wait(timeout=5)
-                    if select.select([control], [], [], 0)[0]:
-                        outcome = _status(control)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                for stream in (child.stdin, child.stdout, child.stderr):
-                    if stream is not None:
-                        stream.close()
-                if outcome.get("cleanup_complete") is not True:
-                    raise ProcessCleanupError(child.pid)
-            errno = outcome.get("errno")
-            if isinstance(errno, int):
-                raise OSError(errno, "Owned local command could not start")
-            returncode = outcome.get("returncode")
-            if not isinstance(returncode, int) or child.returncode != 0:
-                raise ProcessCleanupError(child.pid)
-            return subprocess.CompletedProcess(
+        """Require independent target exit, both pipe EOFs and descendant cleanup."""
+        self.last_exchange = None
+        try:
+            completed = exchange(
                 command,
-                returncode,
-                stdout.decode(errors="replace"),
-                stderr.decode(errors="replace"),
+                b"" if data is None else data.encode(),
+                cwd=cwd,
+                environment=environment,
+                timeout=timeout,
+                max_response_bytes=1024**2,
             )
+        except RequestError as error:
+            self.last_exchange = error.exchange
+            original = error.__cause__
+            if isinstance(original, (TimeoutError, subprocess.TimeoutExpired)):
+                raise subprocess.TimeoutExpired(
+                    command,
+                    timeout,
+                    output=error.exchange.stdout,
+                    stderr=error.exchange.stderr,
+                ) from error
+            if isinstance(original, OSError) and original.errno is not None:
+                raise OSError(
+                    original.errno,
+                    "Owned local command could not start",
+                    command[0],
+                ) from error
+            if error.exchange.facts.get("settled") is not True:
+                role = record(error.exchange.facts.get("supervisor_role"))
+                raise ProcessCleanupError(int(str(role.get("pid")))) from error
+            raise
+        self.last_exchange = completed
+        return subprocess.CompletedProcess(
+            command,
+            int(str(completed.facts["returncode"])),
+            completed.stdout.decode(errors="replace"),
+            completed.stderr.decode(errors="replace"),
+        )
 
 
 class LocalChecks:
-    """Run the full configured selection and the canonical independent line gate."""
+    """Run behavioral tests without optional coverage instrumentation or receipts."""
 
     def __init__(
         self, root: Path, processes: Processes, environment: Mapping[str, str]
@@ -200,26 +185,20 @@ class LocalChecks:
         self.processes: Processes = processes
         self.environment: dict[str, str] = dict(environment)
 
-    def run(self, artifacts: Artifacts) -> dict[str, object]:
-        """Use fresh isolated measurement files; preserve historical root reports."""
-        measurement = artifacts.path / "measurement"
-        measurement.mkdir(mode=0o700)
+    def run(self, artifacts: Artifacts) -> dict[str, object]:  # noqa: ARG002 - shared check interface.
+        """Run the configured behavioral selection under owned process supervision."""
         # A parent coverage session must not inject historical/root measurement.
         environment = {
             key: value
             for key, value in self.environment.items()
             if not key.startswith(("COVERAGE_", "COV_CORE_"))
         }
-        environment.update(
-            COVERAGE_FILE=str(measurement / ".coverage"), UV_PYTHON_DOWNLOADS="never"
-        )
+        environment["UV_PYTHON_DOWNLOADS"] = "never"
         environment.pop("PYTEST_ADDOPTS", None)
         result: dict[str, object] = {
             "status": "failed",
-            "evidence_directory": "measurement",
             "cleanup_complete": True,
             "pytest": {"status": "not-run"},
-            "line_gate": {"status": "not-run"},
         }
         active = "pytest"
         result[active] = {"status": "running"}
@@ -229,9 +208,6 @@ class LocalChecks:
                     sys.executable,
                     "-m",
                     "pytest",
-                    "--coverage-evidence-dir=" + str(measurement),
-                    "--cov-report=json:" + str(measurement / "coverage.json"),
-                    "--cov-report=term:skip-covered",
                 ],
                 cwd=self.root,
                 environment=environment,
@@ -243,38 +219,7 @@ class LocalChecks:
             }
             if suite.returncode:
                 return result
-            active = "line_gate"
-            result[active] = {"status": "running"}
-            gate = self.processes.run(
-                [
-                    sys.executable,
-                    str(self.root / "scripts/check_python_coverage.py"),
-                    "--report",
-                    str(measurement / "coverage.json"),
-                    "--receipt",
-                    str(measurement / "coverage-run.json"),
-                    "--data",
-                    str(measurement / ".coverage"),
-                ],
-                cwd=self.root,
-                environment=environment,
-                timeout=120,
-            )
-            result["line_gate"] = {
-                "status": "passed" if gate.returncode == 0 else "failed",
-                "exit_code": gate.returncode,
-            }
-            if gate.returncode:
-                return result
-            result.update(
-                status="passed",
-                evidence={
-                    name: record(
-                        json.loads((measurement / name).read_text(encoding="utf-8"))
-                    )
-                    for name in ("coverage.json", "coverage-run.json")
-                },
-            )
+            result["status"] = "passed"
         except ProcessCleanupError as error:
             result[active] = {"status": "failed", "failure": "cleanup-unresolved"}
             result.update(
@@ -285,13 +230,6 @@ class LocalChecks:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result[active] = {"status": "failed", "failure": type(error).__name__}
             result["failure"] = "bounded-local-check-failed"
-        finally:
-            # Child-created evidence must remain private even after failed pytest.
-            for path in measurement.rglob("*"):
-                if path.is_file() and not path.is_symlink():
-                    path.chmod(0o600)
-                elif path.is_dir() and not path.is_symlink():
-                    path.chmod(0o700)
         return result
 
 
@@ -479,8 +417,60 @@ def _parent_driver_evidence(
     return normal, cleanup, resources
 
 
-def parent_input_evidence(
-    directory: Path, *, image: str, build_id: str, exit_code: int
+def _parent_development_matches(
+    proof: dict[str, object],
+    *,
+    execution_mode: str,
+    development_snapshot: str | None,
+    development_mounts: tuple[dict[str, str], ...],
+) -> bool:
+    """Compare retained actual Docker mounts with the admitted immutable snapshot."""
+    if execution_mode == "packaged":
+        return (
+            proof.get("execution_mode", "packaged") == "packaged"
+            and proof.get("development_snapshot") is None
+            and proof.get("development_mounts", []) == []
+            and proof.get("actual_development_mounts", []) == []
+        )
+    if (
+        execution_mode != "development"
+        or not development_snapshot
+        or not development_mounts
+        or any(mount.get("mode") != "ro" for mount in development_mounts)
+        or proof.get("execution_mode") != execution_mode
+        or proof.get("development_snapshot") != development_snapshot
+        or proof.get("development_mounts") != list(development_mounts)
+    ):
+        return False
+    actual = [
+        record(value) for value in sequence(proof.get("actual_development_mounts"))
+    ]
+    expected = sorted(
+        (mount["source"], mount["destination"]) for mount in development_mounts
+    )
+    if any(
+        mount.get("Type") != "bind" or mount.get("RW") is not False for mount in actual
+    ):
+        return False
+    return (
+        sorted(
+            (text(mount.get("Source")), text(mount.get("Destination")))
+            for mount in actual
+        )
+        == expected
+    )
+
+
+def parent_input_evidence(  # noqa: PLR0913, PLR0915 - explicit expected context joins pytest, candidates, mounts and cleanup once.
+    directory: Path,
+    *,
+    image: str,
+    build_id: str,
+    exit_code: int,
+    required_cases: tuple[str, ...] = PARENT_INPUT_CASES,
+    execution_mode: str = "packaged",
+    development_snapshot: str | None = None,
+    development_mounts: tuple[dict[str, str], ...] = (),
 ) -> dict[str, object]:
     """Reduce actual pytest XML and independently retained candidate/cleanup bytes.
 
@@ -488,13 +478,21 @@ def parent_input_evidence(
     Missing, skipped, duplicate and unexpected test identities never qualify.
     """
     raw: dict[str, object] = {}
+    if execution_mode not in ("packaged", "development"):
+        message = "Unknown parent-input execution mode"
+        raise NativeError(message)
+    if (
+        not required_cases
+        or len(required_cases) != len(set(required_cases))
+        or not set(required_cases).issubset(PARENT_INPUT_CASES)
+    ):
+        message = "Unknown or duplicate parent-input recipe"
+        raise NativeError(message)
     xml = read_private_artifact(directory / "parent-input.xml")
     raw["parent-input.xml"] = xml.decode()
     cases = parent_test_cases(xml)
     names = [row["name"] for row in cases]
-    exact = len(names) == len(PARENT_INPUT_CASES) and set(names) == set(
-        PARENT_INPUT_CASES
-    )
+    exact = len(names) == len(required_cases) and set(names) == set(required_cases)
     candidates: dict[str, dict[str, object]] = {}
     cleanup = True
     normal = True
@@ -511,7 +509,7 @@ def parent_input_evidence(
         name = (
             nodeid.removeprefix(PARENT_SUITE + "::") if isinstance(nodeid, str) else ""
         )
-        if name in candidates or name not in PARENT_INPUT_CASES:
+        if name in candidates or name not in required_cases:
             normal = False
         candidates[name] = candidate
         overlay = (
@@ -524,7 +522,9 @@ def parent_input_evidence(
             and nodeid == PARENT_SUITE + "::" + name
             and candidate.get("image") == image
             and candidate.get("build_id") == build_id
-            and candidate.get("source_overlay") is False
+            and candidate.get("source_overlay") is (execution_mode == "development")
+            and candidate.get("mode", "packaged") == execution_mode
+            and candidate.get("development_snapshot") == development_snapshot
             and candidate.get("helper_overlay") is False
             and candidate.get("helper_path") == PARENT_HELPER
         )
@@ -546,6 +546,20 @@ def parent_input_evidence(
                     PARENT_PRODUCER_IMAGE if kind == "producer" else image,
                 ),
             )
+            if kind == "consumer":
+                resource = record(
+                    raw.get(
+                        path.with_name(kind + "-resources.json")
+                        .relative_to(directory)
+                        .as_posix()
+                    )
+                )
+                resource_ok = resource_ok and _parent_development_matches(
+                    resource,
+                    execution_mode=execution_mode,
+                    development_snapshot=development_snapshot,
+                    development_mounts=development_mounts,
+                )
             resources_complete = resource_ok and resources_complete
         outcome = path.with_name("outcome.json")
         raw[outcome.relative_to(directory).as_posix()] = record(
@@ -570,8 +584,19 @@ def parent_input_evidence(
                 path=held / "consumer-resources.json",
                 expected=("consumer", held_cleanup.get("name"), image),
             )
+            resource = record(
+                raw.get(
+                    (held / "consumer-resources.json").relative_to(directory).as_posix()
+                )
+            )
+            resource_ok = resource_ok and _parent_development_matches(
+                resource,
+                execution_mode=execution_mode,
+                development_snapshot=development_snapshot,
+                development_mounts=development_mounts,
+            )
             resources_complete = resource_ok and resources_complete
-    complete = set(candidates) == set(PARENT_INPUT_CASES)
+    complete = set(candidates) == set(required_cases)
     driver_normal, driver_cleanup, driver_resources = _parent_driver_evidence(
         directory=directory, raw=raw, image=image, build_id=build_id
     )
@@ -593,7 +618,9 @@ def parent_input_evidence(
         "status": "passed" if passed else "failed",
         "image": image,
         "build_id": build_id,
-        "normal_candidate": normal,
+        "normal_candidate": normal and execution_mode == "packaged",
+        "mode": execution_mode,
+        "development_snapshot": development_snapshot,
         "experimental_overlay": overlay,
         "exit_code": exit_code,
         "cases": cases,
@@ -604,6 +631,65 @@ def parent_input_evidence(
         "cleanup_complete": cleanup,
         "raw_evidence": raw,
     }
+
+
+def bound_parent_root(
+    directory: Path, binding: Mapping[str, object]
+) -> dict[str, object]:
+    """Return the original remote parent root from its bound cleanup report."""
+    name = "parent-input-report.json"
+    if binding.get("path") != name or not isinstance(binding.get("pin"), dict):
+        message = "Original parent root report binding required"
+        raise NativeError(message)
+    report = record(
+        json.loads(read_private_artifact(directory / name, pin=record(binding["pin"])))
+    )
+    raw = record(report.get("raw_evidence"))
+    remote_name = "remote-runner.json"
+    remote = record(raw.get(remote_name))
+    if remote != record(json.loads(read_private_artifact(directory / remote_name))):
+        message = "Original parent root runner receipt differs"
+        raise NativeError(message)
+    launch = record(
+        json.loads(read_private_artifact(directory / "parent-input-launch.json"))
+    )
+    runner = record(remote.get("runner"))
+    pin = record(runner.get("root_pin"))
+    owner = text(launch.get("owner"))
+    cases = sequence(report.get("cases"))
+    if (
+        report.get("cleanup_complete") is not True
+        or remote.get("cleanup_complete") is not True
+        or remote.get("retained_remote_root") is not None
+        or runner.get("absent") is not True
+        or re.fullmatch(r"[a-f0-9]{32}", owner) is None
+        or runner.get("name") != "gow-parent-pytest-" + owner
+        or runner.get("name") != launch.get("runner_name")
+        or re.fullmatch(r"sha256:[a-f0-9]{64}", text(report.get("image"))) is None
+        or not text(report.get("build_id"))
+        or any(
+            runner.get(key) != report.get(key)
+            or pin.get(key) != report.get(key)
+            or launch.get(key) != report.get(key)
+            for key in ("image", "build_id")
+        )
+        or pin.get("owner") != owner
+        or launch.get("remote_root_prefix") != "/tmp/gp-"  # noqa: S108 - fixed producer prefix.
+        or re.fullmatch(r"/tmp/gp-[A-Za-z0-9_-]+", text(pin.get("root"))) is None  # noqa: S108 - fixed original producer namespace.
+        or pin.get("schema") != 1
+        or not cases
+        or pin.get("required_cases") != len(cases)
+        or re.fullmatch(r"[a-f0-9]{64}", text(pin.get("token"))) is None
+        or any(
+            type(pin.get(key)) is not int
+            for key in ("device", "inode", "uid", "creator_pid")
+        )
+        or not text(pin.get("creator_start"))
+        or not text(pin.get("boot_id"))
+    ):
+        message = "Original parent root capability differs from its bound launch"
+        raise NativeError(message)
+    return pin
 
 
 def retained_parent_input(
@@ -624,33 +710,6 @@ def retained_parent_input(
     return {key: value for key, value in observed.items() if key != "raw_evidence"}
 
 
-def validate_parent_input_binding(
-    session_path: Path,
-    session: Mapping[str, object],
-    *,
-    image: str,
-    build_id: str,
-) -> dict[str, object]:
-    """Bind the session's parent outcome to original raw process/candidate evidence."""
-    reports = record(session.get("reports"))
-    binding = record(record(session.get("report_evidence")).get("parent-input"))
-    relative = Path(str(binding.get("path", "")))
-    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
-        message = "Invalid retained parent-input reference"
-        raise NativeError(message)
-    path = session_path.parent / relative
-    if path.is_symlink() or not path.resolve().is_relative_to(
-        session_path.parent.resolve()
-    ):
-        message = "Retained parent-input evidence escapes its session"
-        raise NativeError(message)
-    observed = retained_parent_input(path, image=image, build_id=build_id)
-    if observed != reports.get("parent-input"):
-        message = "Retained parent-input session outcome changed"
-        raise NativeError(message)
-    return observed
-
-
 @dataclass
 class ParentInputChecks:
     """Run the maintained real producer/consumer suite against one normal image."""
@@ -662,13 +721,38 @@ class ParentInputChecks:
     environment: Mapping[str, str]
     remote: ParentInputTransport | None = None
     native: ParentInputTarget | None = None
+    required_cases: tuple[str, ...] = PARENT_INPUT_CASES
+    debug: str = "1"
+    host_deadline: float | None = None
 
     def __post_init__(self) -> None:
         """Snapshot borrowed process settings before any fixture allocation."""
         self.environment = dict(self.environment)
+        if self.host_deadline is not None:
+            number(self.host_deadline)
+        if self.debug not in ("0", "1"):
+            message = "Parent integration debug requires literal 0 or 1"
+            raise NativeError(message)
+        if (
+            not self.required_cases
+            or len(self.required_cases) != len(set(self.required_cases))
+            or not set(self.required_cases).issubset(PARENT_INPUT_CASES)
+        ):
+            message = "Unknown or duplicate parent-input recipe"
+            raise NativeError(message)
+
+    def _timeout(self, maximum: float) -> float:
+        """Keep one host-clock invocation bound without resetting child phases."""
+        if self.host_deadline is None:
+            return maximum
+        remaining = self.host_deadline - time.monotonic()
+        if remaining <= 0:
+            message = "Foreground invocation expired before parent driver launch"
+            raise NativeError(message)
+        return min(maximum, remaining)
 
     def run(self, artifacts: Artifacts) -> dict[str, object]:
-        """Execute automatically without accepting overlay or pytest-selection input."""
+        """Execute only the exact maintained installed case selection."""
         environment = {
             key: value
             for key, value in self.environment.items()
@@ -685,6 +769,18 @@ class ParentInputChecks:
             GOW_AUTHORIZE_PARENT_INPUT="1",
             GOW_PARENT_INPUT_IMAGE=self.image,
             GOW_PARENT_INPUT_BUILD_ID=self.build_id,
+            GOW_PARENT_INPUT_DEBUG=self.debug,
+            GOW_PARENT_INPUT_MODE=self.native.execution_mode
+            if self.native is not None
+            else "packaged",
+            GOW_PARENT_INPUT_DEVELOPMENT_SNAPSHOT=(
+                self.native.development_snapshot or ""
+            )
+            if self.native is not None
+            else "",
+            GOW_PARENT_INPUT_DEVELOPMENT_MOUNTS=json.dumps(
+                list(self.native.development_mounts) if self.native is not None else []
+            ),
         )
         result: dict[str, object] = {
             "schema": 1,
@@ -695,6 +791,20 @@ class ParentInputChecks:
             "evidence_complete": False,
             "cleanup_complete": False,
         }
+        payload_observed = False
+        try:
+            qualified = qualify_host_context(cwd=self.root, environment=environment)
+            artifacts.put(
+                "parent-input-execution-context.json",
+                json.dumps(qualified, sort_keys=True).encode() + b"\n",
+            )
+        except (NativeError, OSError, ValueError, RuntimeError) as error:
+            result["failure"] = failure_record("qualify-parent-driver", error)
+            artifacts.put(
+                "parent-input-report.json",
+                json.dumps(result, sort_keys=True).encode() + b"\n",
+            )
+            return result
         try:
             if self.remote is None:
                 process = self.processes.run(
@@ -710,11 +820,11 @@ class ParentInputChecks:
                         "junit_family=xunit2",
                         "--junitxml=" + str(artifacts.path / "parent-input.xml"),
                         "--basetemp=" + str(artifacts.path / "cases"),
-                        PARENT_SUITE,
+                        *(PARENT_SUITE + "::" + name for name in self.required_cases),
                     ],
                     cwd=self.root,
                     environment=environment,
-                    timeout=600,
+                    timeout=self._timeout(600),
                 )
                 code = process.returncode
             else:
@@ -725,16 +835,44 @@ class ParentInputChecks:
                 image=self.image,
                 build_id=self.build_id,
                 exit_code=code,
+                required_cases=self.required_cases,
+                execution_mode=self.native.execution_mode
+                if self.native is not None
+                else "packaged",
+                development_snapshot=self.native.development_snapshot
+                if self.native is not None
+                else None,
+                development_mounts=self.native.development_mounts
+                if self.native is not None
+                else (),
             )
+            payload_observed = True
         except ProcessCleanupError as error:
             result.update(
-                failure="owned-local-process-cleanup-unresolved",
+                failure=failure_record("settle-parent-driver", error),
                 owned_process_group=error.group,
             )
         except (NativeError, OSError, ValueError, subprocess.SubprocessError) as error:
-            result["failure"] = type(error).__name__
+            result["failure"] = failure_record("parent-input", error)
         finally:
             self._privatize(artifacts.path)
+            observed = getattr(
+                self.processes if self.remote is None else self.remote,
+                "last_exchange",
+                None,
+            )
+            if isinstance(observed, Exchange):
+                artifacts.put_relative("parent-transport.stdout", observed.stdout)
+                artifacts.put_relative("parent-transport.stderr", observed.stderr)
+                settlement = dict(observed.facts)
+                if self.remote is None:
+                    settlement["payload_received"] = payload_observed
+                artifacts.put(
+                    "parent-transport-settlement.json"
+                    if self.remote is not None
+                    else "parent-driver-settlement.json",
+                    json.dumps(settlement, sort_keys=True).encode() + b"\n",
+                )
             artifacts.put(
                 "parent-input-report.json",
                 json.dumps(result, sort_keys=True).encode() + b"\n",
@@ -798,10 +936,15 @@ class ParentInputChecks:
                 ).decode()
         return bundle
 
-    def _remote_run(self, artifacts: Artifacts) -> int:
+    def _remote_run(self, artifacts: Artifacts) -> int:  # noqa: C901, PLR0912, PLR0915 - one owned remote-driver exchange retains failures and cleanup.
         """Reuse authorized SSH and the remote Docker daemon, never local GPU state."""
         if self.remote is None or self.native is None:
             message = "Parent-input remote configuration missing"
+            raise NativeError(message)
+        render_node = self.native.render_node
+        wolf_container = self.native.wolf_container
+        if render_node is None or wolf_container is None:
+            message = "Parent-input execution requires real render and Wolf settings"
             raise NativeError(message)
         docker = docker_command(self.environment)
         prefix = docker[2:] if docker[:2] == ["sudo", "-n"] else docker
@@ -829,55 +972,132 @@ class ParentInputChecks:
                     "image": self.image,
                     "build_id": self.build_id,
                     "remote_root_prefix": (
-                        "/var/tmp/gow-parent-input-" + owner + "-"  # noqa: S108 - diagnostic of exclusive mkdtemp root, not allocation.
+                        "/tmp/gp-"  # noqa: S108 - exclusive remote mkdtemp prefix, not a shared evidence directory.
                     ),
                     "runner_name": "gow-parent-pytest-" + owner,
                 }
             ).encode()
             + b"\n",
         )
-        response = self.remote.request(
-            {
-                "owner": owner,
-                "image": self.image,
-                "build_id": self.build_id,
-                "required_cases": len(PARENT_INPUT_CASES),
-                "render_node": self.native.render_node,
-                "host_root": self.native.host_root,
-                "wolf_container": self.native.wolf_container,
-                "files": self._driver_files(),
-            },
-            timeout=900,
-        )
-        files = record(response.get("files"))
+        try:
+            response = self.remote.request(
+                {
+                    "owner": owner,
+                    "image": self.image,
+                    "build_id": self.build_id,
+                    "required_cases": len(self.required_cases),
+                    "selected_cases": list(self.required_cases),
+                    "debug": self.debug,
+                    "scenario_seconds": self._timeout(600),
+                    "render_node": render_node,
+                    "host_root": self.native.host_root,
+                    "wolf_container": wolf_container,
+                    "execution_mode": self.native.execution_mode,
+                    "development_snapshot": self.native.development_snapshot,
+                    "development_mounts": list(self.native.development_mounts),
+                    "files": self._driver_files(),
+                },
+                timeout=self._timeout(900),
+            )
+        except RequestError as error:
+            original = error.facts.get("original_failure")
+            if isinstance(original, dict):
+                try:
+                    self.retain_remote_response(artifacts, original)
+                except (NativeError, OSError, ValueError) as secondary:
+                    error.add_note(
+                        "Parent remote file retention also failed: " + str(secondary)
+                    )
+                try:
+                    artifacts.put(
+                        "parent-remote-failure-private.json",
+                        json.dumps(
+                            failure_record("parent-remote", error),
+                            sort_keys=True,
+                        ).encode()
+                        + b"\n",
+                    )
+                    private = original.get("private_output")
+                    if isinstance(private, dict):
+                        for role in ("stdout", "stderr"):
+                            encoded = private.get(role)
+                            name = "pytest." + role
+                            if (
+                                isinstance(encoded, str)
+                                and not (artifacts.path / name).exists()
+                            ):
+                                if len(encoded) > 4 * ((SAMPLE_BYTES + 2) // 3):
+                                    message = (
+                                        "Parent private stream exceeds "
+                                        "its retained bound"
+                                    )
+                                    raise NativeError(message)  # noqa: TRY301 - retain the original refusal inside its owned cleanup boundary.
+                                data = base64.b64decode(encoded, validate=True)
+                                if len(data) > SAMPLE_BYTES:
+                                    message = (
+                                        "Parent private stream exceeds "
+                                        "its retained bound"
+                                    )
+                                    raise NativeError(message)  # noqa: TRY301 - retain the original refusal inside its owned cleanup boundary.
+                                artifacts.put_relative(name, data)
+                    settlement = original.get("process_settlement")
+                    if (
+                        isinstance(settlement, dict)
+                        and not (
+                            artifacts.path / "parent-driver-settlement.json"
+                        ).exists()
+                    ):
+                        artifacts.put(
+                            "parent-driver-settlement.json",
+                            json.dumps(settlement, sort_keys=True).encode() + b"\n",
+                        )
+                except (NativeError, OSError, ValueError) as secondary:
+                    error.add_note(
+                        "Parent private refusal retention also failed: "
+                        + str(secondary)
+                    )
+            raise
+        self.retain_remote_response(artifacts, response)
+        code = response.get("exit_code")
+        if type(code) is not int or not isinstance(code, int):
+            message = "Remote parent-input process outcome missing"
+            raise NativeError(message)
+        return code
+
+    @staticmethod
+    def retain_remote_response(
+        artifacts: Artifacts, response: dict[str, object]
+    ) -> None:
+        """Retain the inner process receipt and exact bytes before reducing status."""
+        files = record(response.get("files", {}))
         if len(files) > MAX_PARENT_FILES:
             message = "Parent-input evidence exceeds bound"
             raise NativeError(message)
         total = 0
+        failures: list[Exception] = []
         for name, encoded in files.items():
-            relative = Path(name)
-            if (
-                relative.is_absolute()
-                or ".." in relative.parts
-                or not relative.parts
-                or relative.as_posix() != name
-                or not isinstance(encoded, str)
-            ):
-                message = "Invalid remote parent-input evidence path"
-                raise NativeError(message)
-            data = base64.b64decode(encoded, validate=True)
-            total += len(data)
-            if total > 64 * 1024**2:
-                message = "Parent-input evidence exceeds bound"
-                raise NativeError(message)
-            target = artifacts.path / relative
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if target.exists() or target.is_symlink():
-                message = "Duplicate remote parent-input evidence"
-                raise NativeError(message)
-            with target.open("xb") as stream:
-                stream.write(data)
-            target.chmod(0o600)
+            try:
+                relative = Path(name)
+                if (
+                    relative.is_absolute()
+                    or ".." in relative.parts
+                    or not relative.parts
+                    or relative.as_posix() != name
+                    or not isinstance(encoded, str)
+                ):
+                    message = "Invalid remote parent-input evidence path"
+                    raise NativeError(message)  # noqa: TRY301 - retain the original refusal, continue other files and publish the runner receipt.
+                if len(encoded) > 4 * ((16 * 1024**2 + 2) // 3):
+                    message = "Parent-input artifact exceeds bound"
+                    raise NativeError(message)  # noqa: TRY301 - retain the original refusal, continue other files and publish the runner receipt.
+                data = base64.b64decode(encoded, validate=True)
+                total += len(data)
+                if total > 64 * 1024**2:
+                    message = "Parent-input evidence exceeds bound"
+                    raise NativeError(message)  # noqa: TRY301 - preserve the cumulative budget while collecting refusals and the runner receipt.
+                artifacts.put_relative(name, data)
+            except (NativeError, OSError, ValueError) as error:
+                failures.append(error)
         artifacts.put(
             "remote-runner.json",
             json.dumps(
@@ -889,15 +1109,37 @@ class ParentInputChecks:
             ).encode()
             + b"\n",
         )
-        code = response.get("exit_code")
-        if type(code) is not int or not isinstance(code, int):
-            message = "Remote parent-input process outcome missing"
-            raise NativeError(message)
-        return code
+        if failures:
+            for secondary in failures[1:]:
+                failures[0].add_note(
+                    "Additional parent artifact refusal: " + str(secondary)
+                )
+            raise failures[0]
 
     @staticmethod
     def _privatize(directory: Path) -> None:
         """Restore private evidence permissions without traversing symbolic links."""
+        cases = directory / "cases"
+        if cases.is_dir() and not cases.is_symlink():
+            for alias in cases.glob("*current"):
+                if not alias.is_symlink():
+                    continue
+                target = alias.readlink()
+                if not target.is_absolute():
+                    target = cases / target
+                before = alias.lstat()
+                if (
+                    target.parent == cases
+                    and target.is_dir()
+                    and not target.is_symlink()
+                    and target.name.startswith(alias.name.removesuffix("current"))
+                    and before.st_uid == os.getuid()
+                    and (alias.lstat().st_dev, alias.lstat().st_ino)
+                    == (before.st_dev, before.st_ino)
+                ):
+                    # Pytest's settled tmp_path aliases are not evidence. Never
+                    # remove arbitrary symlinks or follow an outside target.
+                    alias.unlink()
         for path in directory.rglob("*"):
             if not path.is_symlink():
                 if path.is_file():
@@ -925,6 +1167,32 @@ def _owned_container(document: str, image: str, owner: str) -> str:
     return str(container["Id"])
 
 
+_SYSTEM_MEMORY_BYTES = 4 * 1024**3
+_SYSTEM_CPUS = 2
+_SYSTEM_PIDS = 512
+
+
+def _admit_packaged_system_policy(document: str) -> None:
+    """Require the declared lower-adapter policy, separately from cleanup ownership."""
+    container = record(sequence(json.loads(document))[0])
+    config = record(container.get("Config"))
+    host = record(container.get("HostConfig"))
+    if (
+        config.get("User") != "0:0"
+        or sorted(text(value) for value in sequence(host.get("CapAdd")))
+        != sorted(ROOT_CAPABILITIES)
+        or sequence(host.get("CapDrop")) != ["ALL"]
+        or sequence(host.get("SecurityOpt")) != ["no-new-privileges"]
+        or host.get("IpcMode") != "private"
+        or host.get("Memory") != _SYSTEM_MEMORY_BYTES
+        or host.get("MemorySwap") != _SYSTEM_MEMORY_BYTES
+        or host.get("NanoCpus") != _SYSTEM_CPUS * 1_000_000_000
+        or host.get("PidsLimit") != _SYSTEM_PIDS
+    ):
+        message = "Packaged system execution policy differs"
+        raise NativeError(message)
+
+
 class PackagedChecks:
     """Own one networkless disposable container pinned to the selected image."""
 
@@ -934,39 +1202,165 @@ class PackagedChecks:
         docker: Sequence[str],
         processes: Processes,
         environment: Mapping[str, str],
+        *,
+        selectors: Sequence[str] = (),
     ) -> None:
         """Borrow trusted Docker argv, immutable image and the invocation snapshot."""
         self.image: str = image
         self.docker: tuple[str, ...] = tuple(docker)
         self.processes: Processes = processes
         self.environment: dict[str, str] = dict(environment)
+        self.selectors: tuple[str, ...] = tuple(selectors)
+
+    def _admit_image(self, directory: Path) -> None:
+        """Inspect exact local configuration before the first Docker create."""
+        observed = self.processes.run(
+            [*self.docker, "image", "inspect", self.image],
+            cwd=directory,
+            environment=self.environment,
+            timeout=30,
+        )
+        if observed.returncode != 0:
+            message = "Selected immutable image inspection failed"
+            raise NativeError(message)
+        images = sequence(json.loads(observed.stdout))
+        image = record(images[0]) if len(images) == 1 else {}
+        if image.get("Id") != self.image:
+            message = "Local Docker inspection differs from selected immutable image"
+            raise NativeError(message)
+        labels = record(record(image.get("Config")).get("Labels"))
+        selection = ImageSelection.from_record(
+            {
+                "release": labels.get("org.opencontainers.image.version"),
+                "cpu_variant": labels.get("io.gow.full-x86.cpu-variant"),
+                "display_backend": labels.get("io.gow.full-x86.display-backend"),
+            },
+        )
+        definitions = resolve_selectors((*STARTUP_CASES, *self.selectors))
+        admit_packaged_manifest(
+            labels, (case for case in definitions if case.applicable(selection))
+        )
 
     def run(self, artifacts: Artifacts) -> dict[str, object]:
-        """Create, inspect, execute checked stdin source, then verify owned absence."""
+        """Run each installed startup leaf in its own disposable owned container."""
+        try:
+            self._admit_image(artifacts.path)
+        except (NativeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            failure = "packaged-preparation-private.json"
+            artifacts.put(
+                failure,
+                json.dumps(
+                    failure_record("admit-local-image", error), sort_keys=True
+                ).encode()
+                + b"\n",
+            )
+            result: dict[str, object] = {
+                "status": "failed",
+                "image": self.image,
+                "cases": [],
+                "cleanup_complete": not isinstance(error, ProcessCleanupError),
+                "failure_evidence": failure,
+                "evidence": "packaged-check.json",
+            }
+        else:
+            result = self._run_cases(artifacts)
+        artifacts.put(
+            "packaged-check.json", json.dumps(result, sort_keys=True).encode() + b"\n"
+        )
+        return result
+
+    def _run_cases(self, artifacts: Artifacts) -> dict[str, object]:
+        """Run the startup cases only after admitting the whole selected scope."""
+        cases: list[dict[str, object]] = []
+        for identifier in STARTUP_CASES:
+            with Artifacts(
+                artifacts.path, uuid.uuid4().hex, parent=artifacts, case_id=identifier
+            ) as owned:
+                observed = self._run_case(owned, identifier)
+                cases.append(
+                    {
+                        **observed,
+                        "evidence": str(owned.path.relative_to(artifacts.path))
+                        + "/packaged-case.json",
+                    }
+                )
+            if observed.get("cleanup_complete") is not True:
+                break
+        return {
+            "status": "passed"
+            if len(cases) == len(STARTUP_CASES)
+            and all(case.get("status") == "passed" for case in cases)
+            else "failed",
+            "image": self.image,
+            "cases": cases,
+            "cleanup_complete": all(
+                case.get("cleanup_complete") is True for case in cases
+            ),
+            "evidence": "packaged-check.json",
+        }
+
+    def _run_case(self, artifacts: Artifacts, identifier: str) -> dict[str, object]:  # noqa: C901, PLR0915 - one pinned container lifetime owns command, capture, collection and cleanup.
+        """Borrow existing Docker ownership/cleanup around the installed command."""
         owner = uuid.uuid4().hex
         name = "batocera-gow-qualify-" + owner
         result: dict[str, object] = {
             "status": "failed",
             "image": self.image,
             "cleanup_complete": False,
-            "evidence": "packaged-check.json",
+            "case_id": identifier,
             "owner": owner,
             "container_name": name,
         }
         pinned: str | None = None
         create_completed = False
         process_cleanup_complete = True
+        private_operations: list[dict[str, object]] = []
 
         def command(
             arguments: list[str], data: str | None = None
         ) -> subprocess.CompletedProcess[str]:
-            return self.processes.run(
-                [*self.docker, *arguments],
-                cwd=artifacts.path,
-                environment=self.environment,
-                timeout=120,
-                data=data,
-            )
+            try:
+                observed = self.processes.run(
+                    [*self.docker, *arguments],
+                    cwd=artifacts.path,
+                    environment=self.environment,
+                    timeout=120,
+                    data=data,
+                )
+                original = getattr(self.processes, "last_exchange", None)
+                operation: dict[str, object] = {
+                    "operation": arguments[0],
+                    "returncode": observed.returncode,
+                }
+                if isinstance(original, Exchange):
+                    operation.update(
+                        stdout_base64=base64.b64encode(sample(original.stdout)).decode(
+                            "ascii"
+                        ),
+                        stderr_base64=base64.b64encode(sample(original.stderr)).decode(
+                            "ascii"
+                        ),
+                        settlement=original.facts,
+                    )
+                else:
+                    operation["original_streams"] = "unavailable"
+                private_operations.append(operation)
+            except (NativeError, OSError, subprocess.SubprocessError) as error:
+                failed = failure_record(arguments[0], error)
+                original = getattr(self.processes, "last_exchange", None)
+                if isinstance(original, Exchange):
+                    failed.update(
+                        stdout_base64=base64.b64encode(sample(original.stdout)).decode(
+                            "ascii"
+                        ),
+                        stderr_base64=base64.b64encode(sample(original.stderr)).decode(
+                            "ascii"
+                        ),
+                        settlement=original.facts,
+                    )
+                private_operations.append(failed)
+                raise
+            return observed
 
         try:
             created = command(
@@ -980,13 +1374,41 @@ class PackagedChecks:
                     "none",
                     "--pull",
                     "never",
-                    "--interactive",
+                    "--user",
+                    "0:0",
+                    "--ipc",
+                    "private",
+                    "--cap-drop",
+                    "ALL",
+                    *[
+                        argument
+                        for capability in ROOT_CAPABILITIES
+                        for argument in ("--cap-add", capability)
+                    ],
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--memory",
+                    "4294967296",
+                    "--memory-swap",
+                    "4294967296",
+                    "--cpus",
+                    "2",
+                    "--pids-limit",
+                    "512",
+                    "--env",
+                    "GOW_NATIVE_RESULTS=/home/retro/.native-evidence",
+                    "--env",
+                    "GOW_INTEGRATION_MODE=packaged",
+                    "--tmpfs",
+                    "/tmp:rw,exec,nosuid,nodev,size=32m,mode=1777",  # noqa: S108 - private bounded Docker mount.
+                    "--tmpfs",
+                    "/run:rw,exec,nosuid,nodev,size=32m,mode=0755",
                     "--workdir",
                     "/opt/gow-full-x86",
                     "--entrypoint",
-                    "python3",
+                    "/usr/bin/python3",
                     self.image,
-                    "-",
+                    *installed_command(identifier),
                 ]
             )
             create_completed = created.returncode == 0
@@ -999,22 +1421,54 @@ class PackagedChecks:
             if created.returncode:
                 message = "Packaged container create failed"
                 raise NativeError(message)  # noqa: TRY301 - report failed create after pin.
-            source = (
-                files("batocera_gow.host")
-                .joinpath("packaged_check.py")
-                .read_text(encoding="utf-8")
-            )
-            checked = command(["start", "--attach", "--interactive", pinned], source)
+            _admit_packaged_system_policy(inspected.stdout)
+            checked = command(["start", "--attach", pinned])
+            copied = command(["cp", pinned + ":/home/retro/.native-evidence/.", "-"])
+            original = getattr(self.processes, "last_exchange", None)
+            if copied.returncode or not isinstance(original, Exchange):
+                message = "Installed system evidence copy/original bytes unavailable"
+                raise NativeError(message)  # noqa: TRY301 - retain refusal before owned cleanup.
+            self._retain_archive(original.stdout, artifacts)
             observed = record(json.loads(checked.stdout))
+            probe = record(
+                json.loads(read_private_artifact(artifacts.path / "system-probe.json"))
+            )
             if checked.returncode == 0 and observed.get("status") == "passed":
-                result.update(status="passed", checks=observed)
+                definition = installed_definition(identifier)
+                selection = ImageSelection.from_record(record(probe.get("selection")))
+                admit_manifest_case(
+                    value=record(
+                        json.loads(
+                            read_private_artifact(
+                                artifacts.path / "integration-manifest.json"
+                            )
+                        )
+                    ),
+                    definition=definition,
+                    selection=selection,
+                )
+                validate_system_probe(
+                    definition=definition,
+                    row={"behavior": "passed", "selection": probe.get("selection")},
+                    probe=probe,
+                    directory=artifacts.path,
+                )
+                result.update(status="passed")
         except ProcessCleanupError as error:
             process_cleanup_complete = False
             result.update(
                 failure="owned-docker-process-cleanup-unresolved",
                 owned_process_group=error.group,
             )
-        except (NativeError, OSError, ValueError, subprocess.SubprocessError):
+        except (
+            NativeError,
+            OSError,
+            ValueError,
+            TypeError,
+            tarfile.TarError,
+            subprocess.SubprocessError,
+        ) as error:
+            private_operations.append(failure_record("packaged-system-case", error))
             result["failure"] = "packaged-check-failed"
         finally:
             result["cleanup_complete"] = self._cleanup(
@@ -1030,10 +1484,48 @@ class PackagedChecks:
             if result["cleanup_complete"] is not True:
                 result["status"] = "failed"
             artifacts.put(
-                "packaged-check.json",
+                "packaged-case.json",
                 json.dumps(result, sort_keys=True).encode() + b"\n",
             )
+            artifacts.put(
+                "packaged-private.json",
+                json.dumps({"operations": private_operations}, sort_keys=True).encode()
+                + b"\n",
+            )
         return result
+
+    @staticmethod
+    def _retain_archive(payload: bytes, artifacts: Artifacts) -> None:
+        """Publish fixed bounded regular members without extracting paths."""
+        retained: set[str] = set()
+        required = {
+            "integration-manifest.json",
+            "system-probe.json",
+            "system-operations.json",
+            "system-progress.jsonl",
+        }
+        with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+            for member in archive:
+                name = Path(member.name).as_posix().removeprefix("./")
+                if name not in required:
+                    continue
+                if (
+                    name in retained
+                    or not member.isfile()
+                    or member.size > 16 * 1024 * 1024
+                ):
+                    message = "Unsafe, duplicate or oversized installed system artifact"
+                    raise NativeError(message)
+                stream = archive.extractfile(member)
+                if stream is None:
+                    message = "Installed system artifact content unavailable"
+                    raise NativeError(message)
+                with stream:
+                    artifacts.put_relative(name, stream.read(member.size + 1))
+                retained.add(name)
+        if retained != required:
+            message = "Required installed system artifacts absent"
+            raise NativeError(message)
 
     def _cleanup(
         self,

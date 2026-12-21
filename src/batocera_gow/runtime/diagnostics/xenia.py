@@ -8,7 +8,9 @@ from batocera_gow.runtime import xenia_process
 from batocera_gow.runtime.selection import ImageSelection
 from batocera_gow.runtime.xenia_install import selected_canary_command
 
-OBSERVER = Path("/home/retro/.native-control/windows-sdl-probe.exe")
+OBSERVER = Path("/opt/gow-full-x86/windows-support/windows-sdl-probe.exe")
+# The separately installed helper owns only Canary's first-use question.
+FIRST_USE = Path("/opt/gow-full-x86/windows-support/xenia-first-use.exe")
 # Public SDL source commit, not a credential.
 SDL_REVISION = "e11183ea6caa3ae4895f4bc54cad2bbb0e365417"  # pragma: allowlist secret
 MAX_BYTES = 1024 * 1024

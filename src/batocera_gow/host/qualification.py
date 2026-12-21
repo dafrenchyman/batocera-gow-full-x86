@@ -1,24 +1,22 @@
 """Qualify one normal immutable image without building or changing deployment."""
 
 import json
+import uuid
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 from typing import Protocol
 
+from batocera_gow.host.integration_report import compose_saved_runs, validate_saved_run
+from batocera_gow.host.integration_results import failure_record
+from batocera_gow.host.integration_retention import hold_publisher, protect_evidence
 from batocera_gow.host.native_artifacts import Artifacts, read_private_artifact
 from batocera_gow.host.native_freshness import BuildSnapshot
-from batocera_gow.host.native_matrix import aggregate_regression
-from batocera_gow.host.native_preparation import (
-    NativeSession,
-    retained_coordinator_bindings,
-    validate_retained_transport,
-)
+from batocera_gow.host.native_preparation import NativeSession
 from batocera_gow.host.native_remote import NativeError, record, sequence
 from batocera_gow.host.output_retention import evidence_directory
-from batocera_gow.host.qualification_checks import validate_parent_input_binding
 from batocera_gow.provenance import PRESERVATION_SCHEMA
-from batocera_gow.runtime.media_catalog import emulator_cases
+from batocera_gow.runtime.integration_cases import get_case, resolve_selectors
 from batocera_gow.runtime.selection import ImageSelection
 
 QUALIFICATION_SCHEMA = 2
@@ -88,25 +86,6 @@ def preservation_evidence(
     }
 
 
-def _continue_case(observed: dict[str, object], name: str) -> bool:
-    """Continue only after complete cleanup and a pass or explicit media skip."""
-    if (
-        observed.get("evidence_complete") is not True
-        or observed.get("cleanup_complete") is not True
-        or observed.get("diagnostic_only") is True
-        or observed.get("interruption")
-    ):
-        return False
-    if observed.get("status") in ("passed", "skipped-no-media"):
-        return True
-    rows = observed.get("cases")
-    return isinstance(rows, list) and any(
-        record(row).get("name") == name
-        and record(row).get("status") == "skipped-no-media"
-        for row in rows
-    )
-
-
 def _review_phase_evidence(
     report_path: Path,
     report: dict[str, object],
@@ -120,21 +99,12 @@ def _review_phase_evidence(
         message = "Qualification preservation evidence changed"
         raise NativeError(message)
     local = record(phases.get("local"))
-    if local.get("status") == "passed":
-        if local.get("evidence_directory") != "measurement":
-            message = "Qualification measurement directory is invalid"
-            raise NativeError(message)
-        retained = record(local.get("evidence"))
-        for name in ("coverage.json", "coverage-run.json"):
-            observed = record(
-                json.loads(
-                    read_private_artifact(report_path.parent / "measurement" / name)
-                )
-            )
-            if retained.get(name) != observed:
-                message = "Original qualification measurement changed"
-                raise NativeError(message)
-        read_private_artifact(report_path.parent / "measurement" / ".coverage")
+    if local.get("status") == "passed" and (
+        local.get("cleanup_complete") is not True
+        or record(local.get("pytest")) != {"status": "passed", "exit_code": 0}
+    ):
+        message = "Qualification behavioral result is invalid"
+        raise NativeError(message)
     packaged = record(phases.get("packaged"))
     if (
         packaged.get("status") == "passed"
@@ -162,6 +132,7 @@ class Qualification:
         native: Callable[[], AbstractContextManager[NativeSession]],
         *,
         artifacts: Artifacts,
+        saved_runs: Sequence[Path] = (),
     ) -> None:
         """Borrow verified inputs/checks; native factory must have no eager effects."""
         self.snapshot: BuildSnapshot = snapshot
@@ -171,6 +142,7 @@ class Qualification:
         self.packaged: CheckPhase = packaged
         self.native: Callable[[], AbstractContextManager[NativeSession]] = native
         self.artifacts: Artifacts = artifacts
+        self.saved_runs: tuple[Path, ...] = tuple(saved_runs)
 
     def _check_preservation(self) -> None:
         """Recheck retained preservation results between phases."""
@@ -180,6 +152,12 @@ class Qualification:
 
     def run(self) -> dict[str, object]:
         """Stop on failure, unwind owned native resources and retain outcomes."""
+        with ExitStack() as consumers:
+            consumers.enter_context(protect_evidence(self.saved_runs))
+            return self._run(consumers)
+
+    def _run(self, consumers: ExitStack) -> dict[str, object]:
+        """Keep borrowed original evidence pinned through final publication."""
         phases: dict[str, object] = {
             "preservation": self.preservation,
             "local": {"status": "not-run"},
@@ -201,6 +179,7 @@ class Qualification:
             ],
         }
         active = "local"
+        session: NativeSession | None = None
         try:
             self._check_preservation()
             self.artifacts.put(
@@ -225,25 +204,11 @@ class Qualification:
             active = "native"
             phases["native"] = {"status": "running"}
             report["cleanup_complete"] = False
-            with self.native() as session:
-                for name in (
-                    *(
-                        ("parent-input",)
-                        if session.config.image_selection.display_backend
-                        == "stock-labwc"
-                        else ()
-                    ),
-                    "frontend",
-                    "receivers",
-                    *(
-                        case.identifier
-                        for case in emulator_cases(session.config.image_selection)
-                    ),
-                ):
-                    observed = session.run(name)
-                    if not _continue_case(observed, name):
-                        break
-            aggregate = self._native_evidence()
+            if not self.saved_runs:
+                with self.native() as session:
+                    consumers.enter_context(hold_publisher(session.artifacts))
+                    session.run("all")
+            aggregate = self._native_phase(session)
             phases["native"] = aggregate
             report["cleanup_complete"] = aggregate.get("cleanup_complete") is True
             self._check_preservation()
@@ -253,6 +218,12 @@ class Qualification:
                 and report["cleanup_complete"] is True
             ):
                 report.update(status="passed", full_qualification=True)
+            elif aggregate.get("status") in (
+                "visual review pending",
+                "incomplete",
+                "interrupted",
+            ):
+                report["status"] = aggregate["status"]
         except (
             NativeError,
             OSError,
@@ -262,7 +233,7 @@ class Qualification:
         ) as error:
             # Never persist arbitrary exception messages, argv, paths or settings.
             if active == "native":
-                phases[active] = self._native_evidence()
+                phases[active] = self._native_phase(session)
                 report["cleanup_complete"] = (
                     record(phases[active]).get("cleanup_complete") is True
                 )
@@ -288,8 +259,27 @@ class Qualification:
             )
         return report
 
+    def _native_phase(self, session: NativeSession | None) -> dict[str, object]:
+        """Record live owned cleanup separately from saved acceptance admission."""
+        phase = self._native_evidence()
+        if session is not None and (settled := session.final_report) is not None:
+            phase["cleanup_complete"] = settled.get("cleanup_complete") is True
+        return phase
+
     def _native_evidence(self) -> dict[str, object]:
         """Read the maintained session's published result, including setup failure."""
+        if self.saved_runs:
+            try:
+                aggregate = compose_saved_runs(self.saved_runs, require=("all",))
+                path = self._publish_saved_composition(aggregate)
+                return self._admit_native_evidence(aggregate=aggregate, path=path)
+            except (NativeError, OSError, ValueError) as error:
+                return {
+                    "status": "failed",
+                    "cleanup_complete": False,
+                    "failure": "invalid-explicit-saved-native",
+                    "failure_class": type(error).__name__,
+                }
         reports = list((self.artifacts.path / "native").glob("*/session-report.json"))
         if len(reports) != 1:
             return {
@@ -300,84 +290,90 @@ class Qualification:
         path = reports[0]
         try:
             return self._read_native_evidence(path)
-        except (NativeError, OSError, ValueError):
+        except (NativeError, OSError, ValueError) as error:
+            name = "native-evidence-failure-" + uuid.uuid4().hex + ".json"
+            try:
+                self.artifacts.put(
+                    name,
+                    json.dumps(failure_record("read-native-evidence", error)).encode()
+                    + b"\n",
+                )
+            except (NativeError, OSError, ValueError) as secondary:
+                error.add_note(
+                    "Native failure publication also failed: " + str(secondary)
+                )
             return {
                 "status": "failed",
                 "cleanup_complete": False,
+                "full_regression_gate": False,
+                "acceptance_complete": False,
+                "evidence_complete": False,
                 "failure": "invalid-native-aggregate",
+                "evidence": path.relative_to(self.artifacts.path).as_posix(),
+                "failure_evidence": name,
             }
+
+    def _publish_saved_composition(self, aggregate: dict[str, object]) -> Path:
+        """Publish one unchanged explicit saved-case composition exactly once."""
+        path = self.artifacts.path / "saved-native-composition.json"
+        payload = json.dumps(aggregate, sort_keys=True).encode() + b"\n"
+        if not path.exists():
+            self.artifacts.put(path.name, payload)
+        elif read_private_artifact(path) != payload:
+            message = "Explicit saved native origins changed during qualification"
+            raise NativeError(message)
+        return path
 
     def _read_native_evidence(self, path: Path) -> dict[str, object]:
         """Bind one published native result to the selected immutable build."""
-        aggregate = record(json.loads(path.read_text(encoding="utf-8")))
-        retained: dict[str, object] = {
-            key: aggregate[key]
-            for key in (
+        aggregate = validate_saved_run(path)
+        return self._admit_native_evidence(aggregate=aggregate, path=path)
+
+    def _admit_native_evidence(
+        self, *, aggregate: dict[str, object], path: Path
+    ) -> dict[str, object]:
+        """Apply exact-image/full-inventory admission to fresh and saved cases."""
+        selection = ImageSelection.from_record(aggregate)
+        rows = [record(value) for value in sequence(aggregate.get("cases"))]
+        required = {
+            case.id
+            for case in resolve_selectors(("all",))
+            if case.applicable(selection)
+        }
+        selected = {
+            str(row.get("case_id"))
+            for row in rows
+            if get_case(str(row.get("case_id"))).applicable(selection)
+        }
+        if (
+            selected != required
+            or aggregate.get("image") != self.snapshot.image
+            or aggregate.get("build_id") != self.snapshot.build_id
+        ):
+            message = "Current native inventory differs from selected immutable build"
+            raise NativeError(message)
+        retained = {
+            key: value
+            for key, value in aggregate.items()
+            if key
+            in (
                 "status",
-                "full_regression_gate",
-                "full_frontend_receiver_gate",
-                "parent_input_gate",
                 "evidence_complete",
                 "cleanup_complete",
-                "regression_matrix",
+                "acceptance_complete",
+                "manifest_version",
+                "full_frontend_receiver_gate",
                 "counts",
-                "backend_counts",
-                "emulator_exit_coverage",
-                "selected_cases",
                 "preparation",
             )
-            if key in aggregate
         }
         retained.update(
+            full_regression_gate=aggregate.get("status") == "passed"
+            and aggregate.get("acceptance_complete") is True
+            and aggregate.get("evidence_complete") is True
+            and aggregate.get("cleanup_complete") is True,
             evidence=path.relative_to(self.artifacts.path).as_posix(),
         )
-        if ImageSelection.from_record(aggregate).display_backend == "stock-labwc":
-            parent = validate_parent_input_binding(
-                path,
-                aggregate,
-                image=self.snapshot.image,
-                build_id=self.snapshot.build_id,
-            )
-            if parent.get("status") != "passed":
-                retained.update(status="failed", full_regression_gate=False)
-        reduced = aggregate_regression(
-            cases=[record(row) for row in sequence(aggregate.get("cases"))],
-            receivers=[
-                record(row) for row in sequence(aggregate.get("receiver_checks"))
-            ],
-            evidence_complete=aggregate.get("evidence_complete") is True,
-            cleanup_complete=aggregate.get("cleanup_complete") is True,
-            interrupted=bool(aggregate.get("session_error")),
-            selection=ImageSelection.from_record(aggregate),
-            parent_input=(
-                record(record(aggregate.get("reports"))["parent-input"])
-                if "parent-input" in record(aggregate.get("reports"))
-                else None
-            ),
-            image=self.snapshot.image,
-            build_id=self.snapshot.build_id,
-        )
-        if reduced.get("full_regression_gate") is not True:
-            retained.update(status="failed", full_regression_gate=False)
-        if reduced.get("full_regression_gate") is True:
-            reports = record(aggregate.get("reports"))
-            _, receiver_path = retained_coordinator_bindings(
-                session_path=path, session=aggregate, reports=reports
-            )
-            validate_retained_transport(receiver_path, record(reports.get("receivers")))
-        if (
-            aggregate.get("image") != self.snapshot.image
-            or aggregate.get("build_id") != self.snapshot.build_id
-            or aggregate.get("diagnostic_only") is True
-            or aggregate.get("experimental_overlay")
-            or any(
-                record(value).get("diagnostic_only") is True
-                or bool(record(value).get("experimental_overlay"))
-                or record(value).get("qualification_eligible") is False
-                for value in record(aggregate.get("reports")).values()
-            )
-        ):
-            retained.update(status="failed", full_regression_gate=False)
         return retained
 
     @staticmethod
@@ -397,6 +393,31 @@ class Qualification:
         No check phase, Docker operation, native preparation or target connection
         occurs here. Failed phases and original nonvisual failures stay blocking.
         """
+        with protect_evidence((report_path, *reviewed_paths)):
+            return Qualification._resume_review(
+                snapshot=snapshot,
+                report_path=report_path,
+                reviewed_paths=reviewed_paths,
+                stock_manifest=stock_manifest,
+                preservation=preservation,
+                build_id=build_id,
+                selection=selection,
+                artifacts=artifacts,
+            )
+
+    @staticmethod
+    def _resume_review(  # noqa: PLR0913 - lifetime wrapper retains the public independent authorities.
+        *,
+        snapshot: BuildSnapshot,
+        report_path: Path,
+        reviewed_paths: Sequence[Path],
+        stock_manifest: Path,
+        preservation: dict[str, object],
+        build_id: str,
+        selection: ImageSelection,
+        artifacts: Artifacts,
+    ) -> dict[str, object]:
+        """Publish only after admission while every original owner remains held."""
         original = read_private_artifact(report_path)
         report = record(json.loads(original))
         if report.get("review_resumption") is not None:

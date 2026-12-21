@@ -25,6 +25,16 @@ def parent_case(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[None
         "helper_path": "/opt/gow-full-x86/native-parent-input/parent-pointer.so",
     }
     (tmp_path / "candidate.json").write_text(json.dumps(candidate), encoding="utf-8")
+    installed = tmp_path / "stock-evidence"
+    installed.mkdir(mode=0o700)
+    manifest_path = (
+        Path(__file__).parent / "executable_fixtures/integration-manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_bytes())
+    (installed / "integration-manifest.json").write_text(
+        json.dumps(manifest),
+        encoding="utf-8",
+    )
     resource = tmp_path / "owned-resource"
     resource.mkdir()
     try:
@@ -86,6 +96,7 @@ def resource_proof(root: Path, role: str, name: str, image: str) -> None:
 
 def outcome() -> None:
     """Make failure and skip actual pytest results rather than response echoes."""
+    os.write(2, b"parent-case-private\x00\xff\n")
     fault = os.environ.get("PARENT_GATE_FAULT")
     if fault == "skip":
         pytest.skip("explicit unavailable test boundary")
@@ -138,7 +149,7 @@ def combined_files(root: Path) -> None:
     if fault == "combined-menu":
         probe["menu_chords"][0]["events"] = []
     stock = root / "stock-evidence"
-    stock.mkdir()
+    stock.mkdir(exist_ok=True)
     (stock / "emulator-probe.json").write_text(json.dumps(probe), encoding="utf-8")
     (stock / "stock-game-stop-receipt.json").write_text(
         json.dumps(receipt), encoding="utf-8"

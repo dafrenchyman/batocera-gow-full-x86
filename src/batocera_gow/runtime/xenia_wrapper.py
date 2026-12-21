@@ -25,11 +25,18 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 
+from batocera_gow.runtime.emulator_lifecycle import PrivateOutput
+from batocera_gow.runtime.project_debug import (
+    DebugPolicyError,
+    ProjectEvents,
+    debug_value,
+)
 from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.session_process import unreaped_child_identity
 from batocera_gow.runtime.stock_contract import StockContract
 
 PREFIX = Path("/userdata/system/wine-bottles/xbox360")
@@ -58,6 +65,9 @@ class WinebusReadiness:
         environment: Borrowed inherited environment. A private copy is used for
             Wine only; graphics settings and the caller's mapping are preserved.
         command_timeout: Maximum seconds for each Wine command and lock wait.
+        command_observer: Optional private evidence owner. Receives original
+            bounded bytes, exceptions and pre-cleanup/settled child facts.
+            Callback failures propagate and cannot authorize launch.
 
     A failed first-use setup remains in place and is refused on subsequent calls.
     There is no automatic repair, reset, controller requirement or success marker.
@@ -70,6 +80,7 @@ class WinebusReadiness:
         environment: Mapping[str, str] | None = None,
         *,
         command_timeout: float = 60,
+        command_observer: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
         """Select a prefix and bounded process policy without starting Wine."""
         if (
@@ -85,6 +96,7 @@ class WinebusReadiness:
         self._environment: dict[str, str] = dict(
             os.environ if environment is None else environment
         )
+        self._environment["GOW_DEBUG"] = debug_value(self._environment)
         # Wineboot can select a different INF through these variables. Its
         # timestamp would invalidate the no-implicit-update admission below.
         if any(self._environment.get(name) for name in ("WINEBUILDDIR", "WINEDATADIR")):
@@ -98,6 +110,11 @@ class WinebusReadiness:
             ("/usr/lib", "/lib32", str(wine64.parent.parent / "lib/wine"))
         )
         self._timeout: float = command_timeout
+        self._command_observer = command_observer
+        self._events: ProjectEvents = ProjectEvents(
+            component="winebus", environment=self._environment, stream=sys.stderr
+        )
+        self._stage: str = "identity"
 
     def ensure_ready(self) -> str:
         """Initialize an absent prefix once, then check live service/device state.
@@ -109,10 +126,25 @@ class WinebusReadiness:
             ReadinessError: If ownership, initialization or live validation fails.
                 Existing incomplete data is preserved and never auto-repaired.
         """
+        try:
+            result = self._ensure_ready()
+        except (ReadinessError, OSError) as error:
+            self._events.refused(self._stage, error)
+            raise
+        self._events.emit("ready", result)
+        return result
+
+    def _enter(self, stage: str) -> None:
+        self._stage = stage
+        self._events.emit(stage, "entered")
+
+    def _ensure_ready(self) -> str:
+        self._enter("identity")
         if os.getuid() == 0 or os.getuid() != os.geteuid():
             message = "Winebus readiness must run as the unprivileged application user"
             raise ReadinessError(message)
         try:
+            self._enter("lock")
             self._prefix.parent.mkdir(parents=True, exist_ok=True)
             descriptor = os.open(
                 self._prefix.parent / ("." + self._prefix.name + ".gow-winebus.lock"),
@@ -147,6 +179,7 @@ class WinebusReadiness:
                 return
 
     def _ensure_locked(self) -> str:
+        self._enter("prefix")
         try:
             info = self._prefix.lstat()
         except FileNotFoundError:
@@ -160,9 +193,11 @@ class WinebusReadiness:
             setup_environment["WINEDLLOVERRIDES"] = (
                 overrides + ";winemenubuilder.exe=;mscoree="
             ).lstrip(";")
+            self._enter("initialize")
             self._command(["wineboot.exe", "--update"], setup_environment)
             # wineboot may exit before its server flushes the registry files.
             # Wait only for this newly created prefix, never an operator session.
+            self._enter("flush")
             self._command(
                 ["-w"],
                 setup_environment,
@@ -190,6 +225,7 @@ class WinebusReadiness:
         return "ready"
 
     def _validate_files(self) -> None:
+        self._enter("files")
         # Do this before reg.exe: querying an empty directory could create a
         # prefix, which would silently repair an incomplete existing install.
         for relative in ("system.reg", "user.reg", "userdef.reg", _DRIVER):
@@ -213,6 +249,7 @@ class WinebusReadiness:
 
     def _validate_update_state(self) -> None:
         """Admit queries only when Wine has no pending automatic INF update."""
+        self._enter("update")
         try:
             descriptor = os.open(
                 self._prefix / ".update-timestamp",
@@ -258,7 +295,9 @@ class WinebusReadiness:
 
     def _validate_registry(self) -> None:
         self._validate_update_state()
+        self._enter("service")
         service = self._query(_SERVICE)
+        self._enter("root")
         root = self._query(_ROOT_DEVICE)
         expected_service = {
             "type": ("REG_DWORD", "0x1"),
@@ -311,6 +350,7 @@ class WinebusReadiness:
                 "Winebus root device is not associated with the System class driver"
             )
             raise ReadinessError(message)
+        self._enter("registration")
         association = self._query(
             r"HKLM\System\CurrentControlSet\Control\Class" + "\\" + driver[1],
         )
@@ -318,54 +358,170 @@ class WinebusReadiness:
             message = "Winebus root device has no matching installed driver association"
             raise ReadinessError(message)
 
-    def _command(
+    def _observe_command(
+        self,
+        process: subprocess.Popen[bytes],
+        observation: dict[str, object] | None,
+        errors: PrivateOutput | None,
+        *,
+        event: str,
+        error: BaseException | None,
+    ) -> None:
+        """Publish borrowed private bytes without changing guard admission."""
+        if self._command_observer is None or observation is None:
+            return
+        if errors is not None:
+            if event == "settled":
+                deadline = observation.get("deadline_monotonic")
+                remaining = (
+                    max(0.001, float(deadline) - time.monotonic())
+                    if isinstance(deadline, (int, float))
+                    else 0.001
+                )
+                errors.read_complete(timeout=remaining)
+            payload, state = errors.snapshot_original()
+            observation["stderr"] = {**state, "bytes": payload}
+        observation.update(
+            event=event,
+            exit=process.returncode,
+            original_error=error,
+            cleanup_required=event == "before-cleanup" and error is not None,
+        )
+        # Publication is secondary when the original command already refused.
+        try:
+            self._command_observer(dict(observation))
+        except Exception as publication_error:
+            if error is None:
+                raise
+            error.add_note(
+                "Wine command observation failed: "
+                f"{type(publication_error).__name__}: {str(publication_error)[:4096]}"
+            )
+
+    def _command(  # noqa: C901, PLR0912, PLR0915 - one authoritative command deadline and owned failure-cleanup boundary.
         self,
         arguments: list[str],
         environment: Mapping[str, str],
         *,
         executable: Path | None = None,
     ) -> str:
-        """Drain only bounded stdout, discard stderr and stop only this child group."""
+        """Keep guard execution authoritative and optionally retain private facts."""
+        observer = self._command_observer
+        observation: dict[str, object] | None = None
+        errors: PrivateOutput | None = None
+        error_writer = subprocess.DEVNULL
+        if observer is not None:
+            errors, error_writer = PrivateOutput.open_pipe()
+            observation = {
+                "argv": [
+                    str(self._wine64 if executable is None else executable),
+                    *arguments,
+                ],
+                "started_monotonic": time.monotonic(),
+                "timeout": self._timeout,
+            }
         try:
-            process = subprocess.Popen(  # noqa: S603 - Absolute configured Wine with fixed operation arguments.
-                [str(self._wine64 if executable is None else executable), *arguments],
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError as error:
-            message = "Cannot execute stock Wine for Xbox360 readiness"
-            raise ReadinessError(message) from error
-        completed = False
-        try:
-            response = self._read_response(process)
-        except subprocess.TimeoutExpired as error:
-            message = "Winebus readiness command timed out; launch refused"
-            raise ReadinessError(message) from error
-        except OSError as error:
-            message = "Cannot read Wine readiness response; launch refused"
-            raise ReadinessError(message) from error
-        else:
-            completed = True
-            return response
-        finally:
-            if not completed:
-                # Never use wineserver -k: an existing prefix may contain other
-                # operator processes. This group belongs to this invocation only.
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+            try:
+                process = subprocess.Popen(  # noqa: S603 - Absolute configured Wine with fixed operation arguments.
+                    [
+                        str(self._wine64 if executable is None else executable),
+                        *arguments,
+                    ],
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=error_writer,
+                    start_new_session=True,
+                )
+            except OSError as error:
+                message = "Cannot execute stock Wine for Xbox360 readiness"
+                raise ReadinessError(message) from error
+            finally:
+                if errors is not None:
+                    os.close(error_writer)
+            completed = False
+            original_error: BaseException | None = None
+            identity_error: OSError | None = None
+            try:
+                if observation is not None:
+                    observation["pid"] = process.pid
+                    try:
+                        parent, start = unreaped_child_identity(process)
+                    except OSError as error:
+                        identity_error = error
+                        observation["identity_failure"] = {
+                            "class": type(error).__name__,
+                            "message": str(error)[:4096],
+                            "errno": error.errno,
+                        }
+                    else:
+                        observation.update(parent=parent, start=start)
+                response = self._read_response(process, observation)
+            except ReadinessError as error:
+                original_error = error
+                raise
+            except subprocess.TimeoutExpired as error:
+                message = "Winebus readiness command timed out; launch refused"
+                original_error = ReadinessError(message)
+                raise original_error from error
+            except OSError as error:
+                message = "Cannot read Wine readiness response; launch refused"
+                original_error = ReadinessError(message)
+                raise original_error from error
+            else:
+                completed = True
+                if identity_error is not None:
+                    # The original reader has drained and waited. Missing
+                    # diagnostics refuse readiness, not the actual child result.
+                    original_error = ReadinessError(
+                        "Cannot establish Wine readiness child identity"
+                    )
+                    raise original_error from identity_error
+                return response
+            finally:
                 try:
-                    process.wait(timeout=1)
-                except subprocess.TimeoutExpired as error:
-                    message = "Wine readiness child did not stop after its timeout"
-                    raise ReadinessError(message) from error
+                    self._observe_command(
+                        process=process,
+                        observation=observation,
+                        errors=errors,
+                        event="before-cleanup",
+                        error=original_error,
+                    )
+                finally:
+                    if not completed:
+                        # Never terminate a global server or another prefix.
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                        try:
+                            process.wait(timeout=1)
+                        except subprocess.TimeoutExpired as error:
+                            message = (
+                                "Wine readiness child did not stop after its timeout"
+                            )
+                            raise ReadinessError(message) from error
+                    self._observe_command(
+                        process=process,
+                        observation=observation,
+                        errors=errors,
+                        event="settled",
+                        error=original_error,
+                    )
+        finally:
+            if errors is not None:
+                errors.close()
 
-    def _read_response(self, process: subprocess.Popen[bytes]) -> str:
+    def _read_response(  # noqa: C901 - sole bounded stdout reader preserves partial failure output.
+        self,
+        process: subprocess.Popen[bytes],
+        observation: dict[str, object] | None = None,
+    ) -> str:
         """Bound pipe draining even when a descendant outlives the command process."""
         output = bytearray()
         deadline = time.monotonic() + self._timeout
+        if observation is not None:
+            observation["deadline_monotonic"] = deadline
+        eof = False
+        read_failed = False
         try:
             if process.stdout is None:
                 message = "Cannot read Wine readiness response"
@@ -381,6 +537,7 @@ class WinebusReadiness:
                     for key, _ in selector.select(remaining):
                         chunk = os.read(key.fd, 8192)
                         if not chunk:
+                            eof = True
                             selector.unregister(key.fileobj)
                             continue
                         output.extend(chunk)
@@ -396,7 +553,18 @@ class WinebusReadiness:
                 )
                 raise ReadinessError(message)
             return output.decode("utf-8", errors="replace")
+        except OSError:
+            read_failed = True
+            raise
         finally:
+            if observation is not None:
+                observation["stdout"] = {
+                    "bytes": bytes(output[:_MAX_OUTPUT]),
+                    "observed_bytes": len(output),
+                    "eof": eof,
+                    "truncated": len(output) > _MAX_OUTPUT,
+                    "read_failed": read_failed,
+                }
             output.clear()
 
 
@@ -428,6 +596,7 @@ def main(
     return 1.
     """
     try:
+        os.environ["GOW_DEBUG"] = debug_value(os.environ)
         stock = StockContract(
             ImageSelection.load(IMAGE_SELECTION) if selection is None else selection
         )
@@ -438,6 +607,9 @@ def main(
         os.execv(  # noqa: S606 - Absolute stock launcher.
             stock_launcher, [stock_launcher, *sys.argv[1:]]
         )
+    except DebugPolicyError as error:
+        sys.stderr.write("Xenia Winebus readiness: " + str(error) + ".\n")
+        return 1
     except ReadinessError as error:
         sys.stderr.write("Xenia Winebus readiness: " + str(error) + ".\n")
         return 1

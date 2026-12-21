@@ -11,7 +11,9 @@ def main() -> None:
     Path(__file__).with_suffix(".pid").write_text(str(os.getpid()), encoding="utf-8")
     mode, operation, action, image = sys.argv[1:]
     assert (operation, action) == ("image", "save")
-    assert image in ("sha256:fixture", "sha256:" + "a" * 64)
+    assert image == "sha256:fixture" or (
+        image.startswith("sha256:") and len(image) == 71
+    )
     if mode in ("raw-limit", "raw-over", "encoded-over"):
         count = 4096 + int(mode == "raw-over")
         data = os.urandom(count) if mode == "encoded-over" else b"\0" * count

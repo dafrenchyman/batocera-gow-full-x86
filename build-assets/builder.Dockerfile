@@ -1,5 +1,5 @@
 ARG DEBIAN_BASE=debian:trixie
-FROM ${DEBIAN_BASE}
+FROM ${DEBIAN_BASE} AS toolchain
 ENV DEBIAN_FRONTEND=noninteractive \
     LIBGUESTFS_BACKEND=direct \
     LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
@@ -22,6 +22,10 @@ RUN tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 uv-x86_64-unk
     && UV_PYTHON_DOWNLOADS=automatic uv python install cpython-3.12.8-linux-x86_64-gnu \
     && uv python list --only-installed > /builder-python.tsv \
     && uv --version > /builder-uv.txt
+RUN apt-get update && apt-get install -y --no-install-recommends wayland-protocols \
+    && rm -rf /var/lib/apt/lists/* \
+    && dpkg-query -W -f='${Package}\t${Version}\n' > /builder-packages.tsv
+FROM toolchain AS builder
 WORKDIR /opt/project-source
 COPY pyproject.toml uv.lock .python-version LICENSE ./
 COPY src ./src

@@ -239,11 +239,20 @@ def test_complete_interaction_still_requires_independent_visual_review() -> None
     """Keep title/menu/title evidence separate and label assisted completion."""
     clock = Clock()
     runtime = MrBoomRuntime(clock)
+    deadlines: list[float] = []
+
+    def before_output(deadline: float) -> None:
+        assert runtime.observations == 0
+        deadlines.append(deadline)
+        clock.sleep(0.25)
+
     result = MrBoomLifecycle(
         runtime=runtime,
         clock=clock,
         selection=ImageSelection("44", "v3", "stock-labwc"),
+        before_output=before_output,
     ).run()
+    assert deadlines == [40.0]
     assert runtime.captures == [
         "mrboom-title",
         "mrboom-menu-open-1",

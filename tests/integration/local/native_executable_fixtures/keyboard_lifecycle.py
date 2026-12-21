@@ -685,8 +685,10 @@ def exercise(root: Path, fault: str) -> dict[str, object]:
                 keyboard, "device_identity", lambda _: ("event-local-keyboard", 0)
             )
         )
-        boundary.enter_context(patch.object(keyboard, "_bits", model.bits))
-        boundary.enter_context(patch.object(keyboard, "_monitor", lambda: model))
+        boundary.enter_context(patch.object(keyboard, "read_ioctl_bits", model.bits))
+        boundary.enter_context(
+            patch.object(keyboard, "open_udev_monitor", lambda: model)
+        )
         # pidfd_getfd/UI_GET_SYSNAME cannot attest a pipe as UInput. Only this
         # creator-inspection boundary is modeled; holder/process pins stay real.
         boundary.enter_context(

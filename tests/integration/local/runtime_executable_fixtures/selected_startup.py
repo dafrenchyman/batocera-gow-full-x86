@@ -9,6 +9,7 @@ from pathlib import Path
 from types import ModuleType
 
 from batocera_gow.runtime import startup
+from batocera_gow.runtime.project_debug import debug_value
 from batocera_gow.runtime.selection import profile_selection
 
 
@@ -30,6 +31,7 @@ class NoLegacyIntegration(importlib.abc.MetaPathFinder):
 
 
 if __name__ == "__main__":
+    os.environ["GOW_DEBUG"] = debug_value(os.environ)
     sys.meta_path.insert(0, NoLegacyIntegration())
     sys.stdout.write(json.dumps({"before_exec_pid": os.getpid()}) + "\n")
     sys.stdout.flush()

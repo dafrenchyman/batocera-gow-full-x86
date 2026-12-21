@@ -26,10 +26,29 @@ from batocera_gow.host.remote_payload.activation import ActivationError
 from batocera_gow.host.remote_payload.activity import ActivityError
 from batocera_gow.host.remote_payload.contracts import UI_REVISION
 from batocera_gow.host.remote_payload.json_data import Json, decode, record, sequence
-from batocera_gow.runtime.mounted_media import ContentRoots
+from batocera_gow.runtime import resources
+from batocera_gow.runtime.diagnostics.emulator_probe import EmulatorProbe
+from batocera_gow.runtime.integration_cases import native_session_command
+from batocera_gow.runtime.media_catalog import load_catalog
+from batocera_gow.runtime.mounted_media import (
+    ContentRoots,
+    inspect_media,
+    read_selection,
+    select_media,
+    write_selection,
+)
+from batocera_gow.runtime.selection import profile_selection
+from batocera_gow.runtime.stock_contract import StockContract
 from tests.integration.local.publication_fixtures import (
     publication_build,
     publication_receipt,
+)
+
+from .audio_fixtures import (
+    audio_health,
+    fixture_rows,
+    pulse_idle_fallback,
+    pulse_response,
 )
 
 IMAGE = "sha256:" + "a" * 64
@@ -209,6 +228,8 @@ def allow_snapshot(
     containers: list[Json],
     lobbies: list[Json],
     wolf: dict[str, Json],
+    *,
+    idle_pulse: bool = False,
 ) -> None:
     """Supply raw discovery observations, including stopped containers."""
     boundary.api.update(
@@ -225,18 +246,23 @@ def allow_snapshot(
         for v in environment
         if str(v).startswith("XDG_RUNTIME_DIR=")
     )
-    for kind in ("sinks", "sources"):
+    server = "unix:" + runtime + "/pulse-socket"
+    response = (
+        pulse_idle_fallback(server=server, owner=26)
+        if idle_pulse
+        else pulse_response(server)
+    )
+    for kind in ("info", "sinks", "sources", "modules"):
         boundary.docker(
             "exec",
             str(wolf["Id"]),
             "timeout",
             "5",
             "pactl",
-            "--server=unix:" + runtime + "/pulse-socket",
-            "list",
-            "short",
-            kind,
-            output="0\tfixture-audio\tmodule-null-sink.c\ts16le 2ch 48000Hz\tRUNNING\n",
+            "--server=" + server,
+            "--format=json",
+            *(["info"] if kind == "info" else ["list", kind]),
+            output=json.dumps(response[kind]),
         )
 
 
@@ -280,8 +306,7 @@ def test_native_snapshot_minimizes_private_api_and_container_data(
             "wolf_started": WOLF_STARTED,
             "wolf_running": True,
             "pulse_socket": True,
-            "pulse_sinks": 1,
-            "pulse_sources": 1,
+            "pulse_audio": audio_health("unix:/socket-root/session/pulse-socket"),
         },
         "session_count": 2,
         "lobbies": [
@@ -345,29 +370,71 @@ def test_native_allocation_refuses_unproven_root_or_identity(
     assert not (tmp_path / "test-runs" / CASE).exists()
 
 
-def test_native_lease_seed_and_revocation_use_only_pinned_control(
+@pytest.mark.parametrize("image_profile", ["batocera-v43.1-generic", "batocera-v44-v3"])
+def test_native_seed_replays_the_exact_record_at_the_default_guest_path(
+    native_run: tuple[dict[str, object], Path, ProcessTranscript],
+    monkeypatch: pytest.MonkeyPatch,
+    pytestconfig: pytest.Config,
+    image_profile: str,
+) -> None:
+    """The strict guest reader accepts the disposable home's actual seeded record."""
+    request, home, boundary = native_run
+    allow_owned(boundary, home)
+    packaged = profile_selection(image_profile)
+    catalog = pytestconfig.rootpath / "tests/assets/media"
+    catalog /= StockContract(packaged).catalog_asset
+    roms = home / "userdata/roms"
+    (roms / "nes").mkdir(parents=True)
+    (roms / "nes/a.nes").write_bytes(b"other eligible content")
+    (roms / "nes/b.nes").write_bytes(b"recorded content")
+    exact = select_media(
+        inspect_media(load_catalog(catalog, selection=packaged).system("nes"), roms),
+        lambda count: count - 1,
+    )
+    assert exact.entry == "nes/b.nes"
+    saved = home.parent.parent / "saved.json"
+    write_selection(saved, exact)
+    requested = json.loads(saved.read_bytes())
+    request.update(packaged.record())
+    request.update(action="seed_selection", system="nes", selection=requested)
+
+    control = home / ".native-control"
+    control_before = control.stat()
+    assert native_remote.Operations(request).dispatch() == {"seeded": True}
+    probe = EmulatorProbe(home / ".native-evidence", image_selection=packaged)
+    seeded = home / probe.reproduction.relative_to("/home/retro")
+    assert json.loads(seeded.read_bytes()) == requested
+    for path, mode in ((seeded, 0o600), (seeded.parent, 0o700)):
+        info = path.stat()
+        assert (info.st_uid, info.st_gid) == (request["uid"], request["gid"])
+        assert stat.S_IMODE(info.st_mode) == mode
+    with monkeypatch.context() as app:
+        if os.getuid() == 0:
+            # A root test runner can read the bytes; model only the reader's app UID.
+            app.setattr(os, "getuid", lambda: int(str(request["uid"])))
+        assert (
+            read_selection(seeded, roms, catalog_path=catalog, image_selection=packaged)
+            == exact
+        )
+    control_after = control.stat()
+    assert native_remote.identity(control_after) == native_remote.identity(
+        control_before
+    )
+    assert stat.S_IMODE(control_after.st_mode) == stat.S_IMODE(control_before.st_mode)
+    assert list(control.iterdir()) == []
+    with pytest.raises(FileExistsError):
+        native_remote.Operations(request).dispatch()
+    assert json.loads(seeded.read_bytes()) == requested
+
+
+def test_native_lease_and_revocation_use_only_pinned_control(
     native_run: tuple[dict[str, object], Path, ProcessTranscript],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep case selection private and exclusive; revoke renewable input permission."""
+    """Revoke the renewable root input permission without touching app state."""
     request, home, boundary = native_run
     allow_owned(boundary, home)
     monkeypatch.setattr(time, "monotonic", lambda: 100.0)
-    request.update(
-        action="seed_selection",
-        system="nes",
-        selection={"schema": 1, "system": "nes", "selected": "private-media"},
-    )
-    assert native_remote.Operations(request).dispatch() == {"seeded": True}
-    selection = home / ".native-control/selection.json"
-    assert json.loads(selection.read_text(encoding="utf-8")) == {
-        "schema": 1,
-        "system": "nes",
-        "selected": "private-media",
-    }
-    assert stat.S_IMODE(selection.stat().st_mode) == 0o600
-    with pytest.raises(FileExistsError):
-        native_remote.Operations(request).dispatch()
     request.update(action="lease", lease_seconds=7)
     assert native_remote.Operations(request).dispatch() == {"confirmed": True}
     lease = home / ".native-control/lease"
@@ -380,7 +447,65 @@ def test_native_lease_seed_and_revocation_use_only_pinned_control(
     native_remote.Operations(request).dispatch()
     native_remote.Operations(request).dispatch()
     assert not lease.exists()
-    assert selection.exists()
+
+
+@pytest.mark.parametrize(
+    "terminal", ["stopped", "published-report", "unsafe-report", "unknown-state"]
+)
+def test_emulator_lease_withholds_renewal_at_the_exact_terminal_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    """A terminal request revokes the old grant without reading report bytes."""
+    tmp_path.chmod(0o700)
+    case_id = "local-contract-nes-fceumm"
+    home = tmp_path / "test-runs" / case_id
+    request = native_request(tmp_path, "allocate")
+    request.update(case_id=case_id, root_pin=native_remote.identity(tmp_path.stat()))
+    request["pin"] = native_remote.Operations(request).dispatch()["pin"]
+    boundary = ProcessTranscript()
+    monkeypatch.setattr(subprocess, "run", boundary)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    container = native_container(home)
+    config = record(container["Config"])
+    command: list[Json] = [*native_session_command("nes/fceumm")]
+    config["Cmd"] = command
+    container["Config"] = config
+    container["State"] = {"Running": True, "Paused": False, "Status": "running"}
+    boundary.docker("inspect", CONTAINER, output=[container])
+    request.update(
+        action="lease",
+        canonical_id="nes/fceumm",
+        lease_seconds=7,
+        startup_resolved=True,
+    )
+    report = home / ".native-evidence/emulator-probe.json"
+    partial = report.with_suffix(".json.partial")
+    partial.write_bytes(b"unfinished")
+    assert native_remote.Operations(request).dispatch() == {"confirmed": True}
+    lease = home / ".native-control/lease"
+    assert json.loads(lease.read_bytes()) == {"expires": 107.0}
+    partial.unlink()
+    if terminal == "stopped":
+        container["State"] = {"Running": False, "Paused": False, "Status": "exited"}
+    elif terminal == "published-report":
+        resources.publish_bytes(report, b"{broken JSON")
+    elif terminal == "unsafe-report":
+        report.symlink_to("absent-target")
+    else:
+        container["State"] = {"Status": "unknown"}
+    boundary.docker("inspect", CONTAINER, output=[container])
+    request["lease_seconds"] = 9
+    if terminal == "unknown-state":
+        with pytest.raises(native_remote.NativeError, match="Incomplete Docker"):
+            native_remote.Operations(request).dispatch()
+        assert json.loads(lease.read_bytes()) == {"expires": 107.0}
+    else:
+        assert native_remote.Operations(request).dispatch() == {
+            "confirmed": False,
+            "completed": True,
+        }
+        assert not lease.exists()
+    assert not (lease.parent / "lease-next").exists()
 
 
 @pytest.mark.parametrize("damage", ["image", "token", "home", "case", "schema"])
@@ -418,6 +543,29 @@ def test_native_seed_refuses_mismatched_resource_or_replay(
         native_remote.NativeError, match=r"identity mismatch|selected-case"
     ):
         native_remote.Operations(request).dispatch()
+    assert list((home / ".native-control").iterdir()) == []
+    assert not (home / ".native-replay").exists()
+
+
+def test_native_seed_refuses_preexisting_replay_symlink(
+    native_run: tuple[dict[str, object], Path, ProcessTranscript],
+) -> None:
+    """A preexisting redirect cannot seed outside the pinned disposable home."""
+    request, home, boundary = native_run
+    allow_owned(boundary, home)
+    outside = home.parent.parent / "outside"
+    outside.mkdir(mode=0o700)
+    replay = home / ".native-replay"
+    replay.symlink_to(outside, target_is_directory=True)
+    request.update(
+        action="seed_selection",
+        system="nes",
+        selection={"schema": 1, "system": "nes"},
+    )
+    with pytest.raises(FileExistsError):
+        native_remote.Operations(request).dispatch()
+    assert replay.is_symlink()
+    assert list(outside.iterdir()) == []
     assert list((home / ".native-control").iterdir()) == []
 
 
@@ -571,6 +719,7 @@ def test_native_create_keeps_private_payload_off_argv_and_checks_state_identity(
         "name": CASE,
         "profile_id": "fixture-profile",
         "pin": "private-lobby-pin",
+        "runner": {"mounts": []},
     }
     boundary.api["lobbies/create"] = {"success": True, "lobby_id": "allocated-7"}
     request.update(action="create", payload=payload)
@@ -737,7 +886,7 @@ def test_native_image_status_never_loads_or_pulls_unqualified_image(
         assert native_remote.Operations(request).dispatch() == (
             {"present": False}
             if damage == "absent"
-            else {"present": True, "image": IMAGE}
+            else {"present": True, "image": IMAGE, "identity": None}
         )
     assert all(
         call[0][1:3] in (("image", "ls"), ("image", "inspect"))
@@ -788,36 +937,43 @@ def test_native_json_boundary_sanitizes_os_failure_and_disarms_timer(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """The JSON entry point reports a category and errno, never exception text."""
+    """Keep the public error safe while the private response preserves the OS cause."""
     request = native_request(tmp_path, "image_status")
     boundary = ProcessTranscript()
     boundary.failures[("docker", "image", "ls", "--quiet", "--no-trunc")] = OSError(
         errno.EACCES, "private-path"
     )
     monkeypatch.setattr(subprocess, "run", boundary)
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
     # The owner of a real process alarm is the process; this in-process test borrows it.
     timers: list[float] = []
     monkeypatch.setattr(signal, "signal", lambda _signum, _handler: None)
     monkeypatch.setattr(
         signal, "setitimer", lambda _kind, seconds: timers.append(seconds)
     )
-    assert native_remote.main() == 1
+    with io.TextIOWrapper(
+        io.BytesIO(json.dumps(request).encode()), encoding="utf-8"
+    ) as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        assert native_remote.main() == 1
     output = capsys.readouterr()
-    assert json.loads(output.out) == {
-        "ok": False,
-        "operation_failure": {
-            "category": "native",
-            "code": "external-unavailable",
-            "errno": None,
-        },
-        "error": (
-            "Native operation failed closed; "
-            "inspect the reported phase and owned identities."
-        ),
+    response = record(json.loads(output.out))
+    assert response["ok"] is False
+    assert response["operation_failure"] == {
+        "category": "native",
+        "code": "external-unavailable",
+        "errno": None,
     }
-    assert timers == [20.0, 0]
-    assert "private-path" not in output.out + output.err
+    assert response["error"] == (
+        "Native operation failed closed; "
+        "inspect the reported phase and owned identities."
+    )
+    private = record(response["private_failure"])
+    cause = record(sequence(private["causes"])[0])
+    assert cause["class"] == "PermissionError"
+    assert cause["errno"] == errno.EACCES
+    assert "private-path" in str(cause["message"])
+    assert "private-path" not in str(response["error"]) + output.err
+    assert timers == [15, 20, 0]
 
 
 @pytest.fixture
@@ -869,13 +1025,30 @@ def deployment(
         privileged=True,
     )
     boundary.docker("ps", "-aq", output="", privileged=True)
-    boundary.docker("restart", "wolf-wolf-1", privileged=True)
+    boundary.outputs[("systemctl", "restart", "wolf.service")] = ""
     boundary.api.update(
         sessions={"success": True, "sessions": []},
         lobbies={"success": True, "lobbies": []},
         profiles={"success": True, "profiles": []},
     )
     monkeypatch.setattr(subprocess, "run", boundary)
+
+    def managed_snapshot(*, root: Path) -> dict[str, Json]:
+        assert root == service.config.parent.parent
+        return {"fixture": "managed-service-caller"}
+
+    def managed_restart(
+        expected: dict[str, Json],
+        *,
+        root: Path,
+    ) -> dict[str, Json]:
+        assert expected == managed_snapshot(root=root)
+        operations.command(["systemctl", "restart", "wolf.service"])
+        return expected
+
+    # Actual service identity/process checks have their own real process fixture.
+    monkeypatch.setattr(operations, "managed_wolf_snapshot", managed_snapshot)
+    monkeypatch.setattr(operations, "restart_managed_wolf", managed_restart)
     request: dict[str, Json] = {
         "action": "prepare",
         "image": IMAGE,
@@ -887,6 +1060,7 @@ def deployment(
         "cpu_variant": "generic",
         "display_backend": "xwayland-openbox",
         "required_bytes": 0,
+        "service": {"fixture": "managed-service-caller"},
     }
     return service, request, boundary
 
@@ -939,7 +1113,7 @@ def test_deployment_prepare_and_registration_transaction_preserve_private_state(
         "deployment",
     ]
     assert [call[0] for call in boundary.calls].count(
-        ("sudo", "-n", "docker", "restart", "wolf-wolf-1")
+        ("systemctl", "restart", "wolf.service")
     ) == 1
 
 
@@ -967,7 +1141,7 @@ def test_deployment_activation_refuses_or_records_failed_restart_truthfully(
     elif failure == "revision":
         request["ui_revision"] = "f" * 40
     else:
-        boundary.failures[("sudo", "-n", "docker", "restart", "wolf-wolf-1")] = 1
+        boundary.failures[("systemctl", "restart", "wolf.service")] = 1
     expected = service.config.read_bytes()
     with pytest.raises((ActivationError, ActivityError, operations.RemoteError)):
         service.dispatch(request)
@@ -978,7 +1152,7 @@ def test_deployment_activation_refuses_or_records_failed_restart_truthfully(
         assert service.config.read_text(encoding="utf-8") == "new = 'private-value'\n"
         assert saved["registered"] is True
         assert saved["activated"] is False
-        del boundary.failures[("sudo", "-n", "docker", "restart", "wolf-wolf-1")]
+        del boundary.failures[("systemctl", "restart", "wolf.service")]
         request["expected_config"] = "new = 'private-value'\n"
         assert service.dispatch(request)["changed"] is False
         assert (
@@ -990,7 +1164,9 @@ def test_deployment_activation_refuses_or_records_failed_restart_truthfully(
     else:
         assert service.config.read_bytes() == expected
         assert saved["registered"] is False
-        assert not any(call[0][3:4] == ("restart",) for call in boundary.calls)
+        assert not any(
+            call[0][:2] == ("systemctl", "restart") for call in boundary.calls
+        )
     assert not any(
         path.name.startswith(".gow-") for path in service.root.parent.iterdir()
     )
@@ -1079,132 +1255,18 @@ def test_deployment_diagnostics_refuse_partial_collision_and_preserve_foreign_fi
     assert not partial.exists()
 
 
-def test_native_transfer_writes_exact_bytes_and_refuses_bad_offsets_or_size(
+@pytest.mark.parametrize("action", ["image_chunk", "image_load"])
+def test_removed_chunk_launch_forms_refuse_without_creating_an_archive(
     native_run: tuple[dict[str, object], Path, ProcessTranscript],
+    action: str,
 ) -> None:
-    """Write contiguous private chunks and refuse loading incomplete archives."""
+    """Only the maintained bounded continuous stream may deliver a new image."""
     request, home, boundary = native_run
-    request.update(
-        action="image_chunk", offset=0, data=base64.b64encode(b"first-").decode("ascii")
-    )
-    assert native_remote.Operations(request).dispatch() == {"offset": 6}
-    archive = home / ".native-image.tar"
-    assert archive.read_bytes() == b"first-"
-    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
-    request.update(offset=6, data=base64.b64encode(b"second").decode("ascii"))
-    assert native_remote.Operations(request).dispatch() == {"offset": 12}
-    assert archive.read_bytes() == b"first-second"
-    request["offset"] = 7
-    with pytest.raises(native_remote.NativeError, match="transfer identity changed"):
+    request.update(action=action, offset=0, data="YQ==")
+    before = sorted(path.name for path in home.iterdir())
+    with pytest.raises(native_remote.NativeError, match="Unknown native operation"):
         native_remote.Operations(request).dispatch()
-    request.update(action="image_load", offset=13)
-    with pytest.raises(native_remote.NativeError, match="transfer identity changed"):
-        native_remote.Operations(request).dispatch()
-    assert archive.read_bytes() == b"first-second"
-    assert boundary.calls == []
-
-
-def test_native_transfer_accepts_full_chunk_and_refuses_oversize_without_appending(
-    native_run: tuple[dict[str, object], Path, ProcessTranscript],
-) -> None:
-    """Admit a full finite chunk, preserving its bytes after oversized continuation."""
-    request, home, boundary = native_run
-    payload = bytes(range(256)) * (256 * 1024)
-    request.update(
-        action="image_chunk", offset=0, data=base64.b64encode(payload).decode("ascii")
-    )
-    assert native_remote.Operations(request).dispatch() == {"offset": 67108864}
-    archive = home / ".native-image.tar"
-    assert archive.read_bytes() == payload
-    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
-    request.update(
-        offset=67108864, data=base64.b64encode(payload + b"x").decode("ascii")
-    )
-    with pytest.raises(native_remote.NativeError, match="bounded storage"):
-        native_remote.Operations(request).dispatch()
-    assert archive.read_bytes() == payload
-    assert boundary.calls == []
-
-
-def test_native_transfer_final_storage_byte_is_writable_but_cannot_overflow(
-    native_run: tuple[dict[str, object], Path, ProcessTranscript],
-) -> None:
-    """Use a sparse owned archive to exercise the actual 32 GiB write boundary."""
-    request, home, boundary = native_run
-    archive = home / ".native-image.tar"
-    with archive.open("wb") as stream:
-        stream.truncate(34359738367)
-    request.update(action="image_chunk", offset=34359738367, data="YQ==")
-    assert native_remote.Operations(request).dispatch() == {"offset": 34359738368}
-    request.update(offset=34359738368, data="Yg==")
-    with pytest.raises(native_remote.NativeError, match="bounded storage"):
-        native_remote.Operations(request).dispatch()
-    assert archive.stat().st_size == 34359738368
-    with archive.open("rb") as stream:
-        stream.seek(-2, os.SEEK_END)
-        assert stream.read() == b"\x00a"
-    assert boundary.calls == []
-
-
-@pytest.mark.parametrize("replacement", ["hardlink", "symlink", "fifo", "marker"])
-def test_native_transfer_refuses_changed_owned_files_without_touching_foreign_bytes(
-    native_run: tuple[dict[str, object], Path, ProcessTranscript],
-    replacement: str,
-) -> None:
-    """Reject changed ownership or non-private archive types before appending."""
-    request, home, boundary = native_run
-    request.update(action="image_chunk", offset=0, data="YQ==")
-    assert native_remote.Operations(request).dispatch() == {"offset": 1}
-    archive = home / ".native-image.tar"
-    foreign = home.parent / "operator.bin"
-    foreign.write_bytes(b"operator")
-    if replacement == "hardlink":
-        os.link(archive, home.parent / "foreign-link")
-    elif replacement == "symlink":
-        archive.unlink()
-        archive.symlink_to(foreign)
-    elif replacement == "fifo":
-        archive.unlink()
-        os.mkfifo(archive)
-    else:
-        (home / ".native-owner").write_bytes(b"changed-owner")
-    request.update(offset=1, data="Yg==")
-    with pytest.raises((native_remote.NativeError, OSError)):
-        native_remote.Operations(request).dispatch()
-    assert foreign.read_bytes() == b"operator"
-    if replacement in {"hardlink", "marker"}:
-        assert archive.read_bytes() == b"a"
-    assert boundary.calls == []
-
-
-@pytest.mark.parametrize("data", ["", "not base64!", "YQ", None, 7])
-def test_native_transfer_invalid_chunk_data_cannot_modify_partial_archive(
-    native_run: tuple[dict[str, object], Path, ProcessTranscript],
-    data: object,
-) -> None:
-    """Malformed or absent encoded bytes cannot alter an accepted partial upload."""
-    request, home, boundary = native_run
-    request.update(action="image_chunk", offset=0, data="YQ==")
-    assert native_remote.Operations(request).dispatch() == {"offset": 1}
-    request.update(offset=1, data=data)
-    with pytest.raises((native_remote.NativeError, ValueError)):
-        native_remote.Operations(request).dispatch()
-    assert (home / ".native-image.tar").read_bytes() == b"a"
-    assert boundary.calls == []
-
-
-@pytest.mark.parametrize("offset", [-1, True, 32 * 1024**3 + 1])
-def test_native_transfer_rejects_invalid_storage_bounds_before_file_creation(
-    native_run: tuple[dict[str, object], Path, ProcessTranscript],
-    offset: int,
-) -> None:
-    """Negative, boolean and over-limit offsets cannot reserve or alter files."""
-    request, home, boundary = native_run
-    request.update(action="image_chunk", offset=offset, data="YQ==")
-    with pytest.raises(
-        native_remote.NativeError, match="bounded image transfer offset"
-    ):
-        native_remote.Operations(request).dispatch()
+    assert sorted(path.name for path in home.iterdir()) == before
     assert not (home / ".native-image.tar").exists()
     assert boundary.calls == []
 
@@ -1227,14 +1289,157 @@ def test_native_collect_keeps_valid_completed_evidence_when_a_sibling_is_unsafe(
         action="collect",
         files=["startup.json", "frontend-probe.json", "frontend-ready.png"],
     )
-    assert native_remote.Operations(request).dispatch() == {
-        "files": {"startup.json": "eyJzdGF0dXMiOiJyZWFkeSJ9"},
-        "unavailable": ["frontend-probe.json"],
-    }
+    result = native_remote.Operations(request).dispatch()
+    assert result["files"] == {"startup.json": "eyJzdGF0dXMiOiJyZWFkeSJ9"}
+    assert result["unavailable"] == ["frontend-probe.json"]
+    failures = sequence(result["collection_failures"])
+    assert len(failures) == 1
+    failure = record(failures[0])
+    assert failure["operation"] == "read-selected-artifact"
+    assert failure["name"] == "frontend-probe.json"
+    assert failure["class"] == "NativeError"
+    assert failure["errno"] is None
+    assert isinstance(failure["message"], str)
+    assert failure["message"]
     request["files"] = ["../.native-owner"]
     with pytest.raises(native_remote.NativeError, match="selected evidence name"):
         native_remote.Operations(request).dispatch()
     assert startup.read_bytes() == b'{"status":"ready"}'
+    assert boundary.calls == []
+
+
+@pytest.mark.parametrize("release", ["43.1", "44"])
+@pytest.mark.parametrize(
+    ("canonical_id", "legacy_name"),
+    [
+        ("duckstation/opengl", "psx-duckstation"),
+        ("duckstation/vulkan", "psx-duckstation-vulkan"),
+    ],
+)
+def test_native_collect_transfers_original_duckstation_actor_and_boundary(
+    native_run: tuple[dict[str, object], Path, ProcessTranscript],
+    release: str,
+    canonical_id: str,
+    legacy_name: str,
+) -> None:
+    """Both renderer routes keep private receipt bytes before final publication."""
+    request, original_home, boundary = native_run
+    case_id = "local-contract-001-" + legacy_name
+    request.update(action="allocate", case_id=case_id, canonical_id=canonical_id)
+    if release == "44":
+        request.update(release=release, cpu_variant="v3", display_backend="stock-labwc")
+    request["pin"] = native_remote.Operations(request).dispatch()["pin"]
+    evidence = original_home.with_name(case_id) / ".native-evidence"
+    owner = evidence.stat()
+    actor_name = "duckstation-provider-actor.json"
+    originals = {
+        actor_name: b'{ "pid": 42, "start": 127 }\n',
+        "emulator-before-chord.json": b'{ "phase": "before-chord" }\n',
+        "source-log-containment.json": b'{ "status": "contained" }\n',
+        "duckstation-source-log-private.json": b'{ "bounded": true }\n',
+    }
+    for name, payload in originals.items():
+        artifact = evidence / name
+        artifact.write_bytes(payload)
+        artifact.chmod(0o600)
+        os.chown(artifact, owner.st_uid, owner.st_gid)
+    request.update(action="collect", files=[*originals, "emulator-probe.json"])
+    expected = {
+        name: base64.b64encode(payload).decode("ascii")
+        for name, payload in originals.items()
+    }
+    assert native_remote.Operations(request).dispatch() == {
+        "files": expected,
+        "unavailable": [],
+        "collection_failures": [],
+    }
+
+    actor = evidence / actor_name
+    actor.chmod(0o644)
+    refused = native_remote.Operations(request).dispatch()
+    expected.pop(actor_name)
+    assert refused["files"] == expected
+    assert refused["unavailable"] == [actor_name]
+    assert record(sequence(refused["collection_failures"])[0])["operation"] == (
+        "read-selected-artifact"
+    )
+    actor.chmod(0o600)
+    with actor.open("r+b") as stream:
+        stream.truncate(65537)
+    oversized = native_remote.Operations(request).dispatch()
+    assert oversized["files"] == expected
+    assert oversized["unavailable"] == [actor_name]
+
+    request["files"] = [actor_name]
+    other_renderer = (
+        "duckstation/vulkan"
+        if canonical_id == "duckstation/opengl"
+        else "duckstation/opengl"
+    )
+    for rejected in (
+        {**request, "canonical_id": "frontend/full"},
+        {**request, "canonical_id": other_renderer},
+        {**request, "release": "unknown"},
+    ):
+        with pytest.raises(native_remote.NativeError, match="case or release"):
+            native_remote.Operations(rejected).dispatch()
+    request["files"] = ["duckstation-provider.json"]
+    with pytest.raises(
+        native_remote.NativeError, match="Invalid selected evidence name"
+    ):
+        native_remote.Operations(request).dispatch()
+    assert boundary.calls == []
+
+
+@pytest.mark.parametrize("release", ["43.1", "44"])
+def test_native_collect_transfers_only_canary_private_winebus_receipts(
+    native_run: tuple[dict[str, object], Path, ProcessTranscript], release: str
+) -> None:
+    """Transfer existing original bytes for the declared positive case only."""
+    request, original_home, boundary = native_run
+    case_id = "local-contract-001-xbox360-xenia-canary"
+    request.update(action="allocate", case_id=case_id, canonical_id="xenia/canary")
+    if release == "44":
+        request.update(release=release, cpu_variant="v3", display_backend="stock-labwc")
+    request["pin"] = native_remote.Operations(request).dispatch()["pin"]
+    evidence = original_home.with_name(case_id) / ".native-evidence"
+    owner = evidence.stat()
+    originals = {
+        f"winebus-{phase}-private.json": json.dumps({"phase": phase}).encode() + b"\n"
+        for phase in ("fresh-warm", "cold-warm", "settled-cold")
+    }
+    for name, payload in originals.items():
+        artifact = evidence / name
+        artifact.write_bytes(payload)
+        artifact.chmod(0o600)
+        os.chown(artifact, owner.st_uid, owner.st_gid)
+    request.update(action="collect", files=list(originals))
+    result = native_remote.Operations(request).dispatch()
+    expected = {
+        name: base64.b64encode(data).decode() for name, data in originals.items()
+    }
+    assert result["files"] == expected
+    assert result["unavailable"] == []
+    assert result["collection_failures"] == []
+
+    name = "winebus-settled-cold-private.json"
+    (evidence / name).chmod(0o644)
+    result = native_remote.Operations(request).dispatch()
+    expected.pop(name)
+    assert result["files"] == expected
+    assert result["unavailable"] == [name]
+    for change in (
+        {"canonical_id": "frontend/full"},
+        {"canonical_id": "xenia/canary/refusal/withhold-readiness"},
+        {"release": "unknown"},
+    ):
+        with pytest.raises(native_remote.NativeError, match="case or release"):
+            native_remote.Operations({**request, **change}).dispatch()
+    request["files"] = ["winebus-fresh-warm-00-private.json"]
+    with pytest.raises(
+        native_remote.NativeError, match="Invalid selected evidence name"
+    ):
+        native_remote.Operations(request).dispatch()
     assert boundary.calls == []
 
 
@@ -2086,8 +2291,7 @@ def test_native_preflight_derives_pinned_roots_and_effective_runtime_capabilitie
                 "wolf_started": WOLF_STARTED,
                 "wolf_running": True,
                 "pulse_socket": True,
-                "pulse_sinks": 1,
-                "pulse_sources": 1,
+                "pulse_audio": audio_health("unix:/socket-root/session/pulse-socket"),
             },
             "session_count": 0,
             "lobbies": [],
@@ -2294,3 +2498,669 @@ def test_deployment_native_home_requires_registered_matching_release(
     marker.write_text('{"release":"43.1"}', encoding="utf-8")
     assert service.dispatch(request)["owned"] is True
     assert sentinel.read_text(encoding="utf-8") == "persistent-state"
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "configured-missing", "query-failed", "query-malformed"]
+)
+def test_logical_audio_health_uses_configured_routes_and_retains_failed_query_operands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_wolf: dict[str, Json],
+    fault: str,
+) -> None:
+    """Real response protocol must not replace a configured route with a default."""
+    boundary = ProcessTranscript()
+    allow_snapshot(boundary=boundary, containers=[], lobbies=[], wolf=healthy_wolf)
+    observed = [native_remote.record(healthy_wolf)]
+    if fault == "configured-missing":
+        backing = str(record(sequence(healthy_wolf["Mounts"])[0])["Source"])
+        observed.append(
+            {
+                "Config": {
+                    "Env": [
+                        "PULSE_SERVER=/socket-root/session/pulse-socket",
+                        "PULSE_SINK=missing-configured-sink",
+                        "PULSE_SOURCE=missing-configured-sink.monitor",
+                    ]
+                },
+                "State": {"Running": True},
+                "Mounts": [
+                    {
+                        "Source": backing + "/session/pulse-socket",
+                        "Destination": "/socket-root/session/pulse-socket",
+                    }
+                ],
+            }
+        )
+    query = next(key for key in boundary.outputs if key[-1] == "sources")
+    if fault == "query-failed":
+        boundary.failures[query] = 125
+    elif fault == "query-malformed":
+        boundary.outputs[query] = "original malformed response"
+    monkeypatch.setattr(subprocess, "run", boundary)
+    health = native_remote.Operations(
+        native_request(tmp_path, "snapshot")
+    ).service_health(observed)
+    audio = native_remote.record(health["pulse_audio"])
+    assert audio["healthy"] is (fault == "none")
+    if fault in ("query-failed", "query-malformed"):
+        raw = native_remote.record(audio["raw"])
+        result = native_remote.record(native_remote.record(raw["queries"])["sources"])
+        assert result["status"] == (125 if fault == "query-failed" else 0)
+        assert result["stdout"] == (
+            "private-output"
+            if fault == "query-failed"
+            else "original malformed response"
+        )
+        assert result["stderr"] == ("private-error" if fault == "query-failed" else "")
+
+
+@pytest.mark.parametrize("state", ["stopped", "running", "already-absent", "foreign"])
+def test_snapshot_resamples_only_a_vanished_owned_audio_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_wolf: dict[str, Json],
+    state: str,
+) -> None:
+    """Reinspect Docker and Pulse together without losing the rejected reads."""
+    boundary = ProcessTranscript()
+    lobby = "12345678-1234-1234-1234-123456789abc"
+    request = native_request(tmp_path, "snapshot")
+    request.update(lobby_id=lobby, runner={})
+    outgoing = "virtual_sink_" + lobby if state != "foreign" else "foreign_sink"
+    initially_absent = state in ("already-absent", "foreign")
+    disappeared = state != "running"
+    owned = native_container(tmp_path / "test-runs" / CASE)
+    owned["State"] = {"Running": True}
+    config = record(owned["Config"])
+    config["Env"] = [f"PULSE_SINK={outgoing}", f"PULSE_SOURCE={outgoing}.monitor"]
+    owned["Config"] = config
+    allow_snapshot(boundary, [] if initially_absent else [owned], [], healthy_wolf)
+    wolf = str(healthy_wolf["Id"])
+    boundary.docker("inspect", wolf, output=[healthy_wolf])
+    snapshots = 0
+
+    def run(
+        args: list[str], **options: Unpack[RunOptions]
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal snapshots
+        reply = boundary(args, **options)
+        if args[:2] == ["docker", "ps"]:
+            snapshots += 1
+            if snapshots > 1 and disappeared:
+                return subprocess.CompletedProcess(args, 0, wolf + "\n", "")
+        if snapshots == 1 and "--format=json" in args:
+            if args[-1] == "info":
+                info = record(json.loads(reply.stdout))
+                info.update(
+                    default_sink_name=outgoing,
+                    default_source_name=outgoing + ".monitor",
+                )
+                return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
+            if args[-1] == "sinks":
+                (sink,) = sequence(json.loads(reply.stdout))
+                rows = [sink, {**record(sink), "name": outgoing, "index": 99}]
+                return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
+        return reply
+
+    monkeypatch.setattr(subprocess, "run", run)
+    snapshot = native_remote.Operations(request).snapshot()
+    health = native_remote.record(snapshot["health"])
+    if state == "foreign":
+        assert native_remote.record(health["pulse_audio"])["healthy"] is False
+        assert "pulse_transition" not in snapshot
+        return
+    transition = native_remote.record(snapshot["pulse_transition"])
+    assert transition["admitted"] is disappeared
+    assert transition["reobserved_owned_lobby_present"] is False
+    assert transition["reobserved_owned_container_running"] is not disappeared
+    discarded = native_remote.record(transition["discarded_health"])
+    assert native_remote.record(health["pulse_audio"])["healthy"] is disappeared
+    assert native_remote.record(discarded["pulse_audio"])["healthy"] is not disappeared
+    containers = native_remote.sequence(snapshot["containers"])
+    assert len(containers) == (1 if disappeared else 2)
+
+
+def _script_withdrawn_pulse_lists(
+    first: ProcessTranscript, *, outgoing: str, fault: str
+) -> dict[str, tuple[str, ...]]:
+    """Keep stale defaults in info while modeling the new endpoint listings."""
+    queries = {argv[-1]: argv for argv in first.outputs if "pactl" in argv}
+    info = record(decode(first.outputs[queries["info"]]))
+    info.update(default_sink_name=outgoing, default_source_name=outgoing + ".monitor")
+    first.outputs[queries["info"]] = json.dumps(info)
+    (source,) = fixture_rows(
+        {"sources": decode(first.outputs[queries["sources"]])}, "sources"
+    )
+    source["state"] = "RUNNING"
+    if fault == "bad-fallback-link":
+        source["monitor_source"] = outgoing
+    sources = [] if fault == "missing-fallback" else [source]
+    if fault == "duplicate-fallback":
+        sources.append({**source, "index": 99})
+    first.outputs[queries["sources"]] = json.dumps(sources)
+    if fault == "query-failed":
+        first.failures[queries["modules"]] = 125
+    return queries
+
+
+@pytest.fixture
+def pulse_withdrawal_lobby() -> tuple[dict[str, Json], dict[str, Json]]:
+    """Give the raw Wolf lobby row and its expected public snapshot row."""
+    identity: dict[str, Json] = {
+        "id": "12345678-1234-1234-1234-123456789abc",
+        "name": CASE,
+        "pin_required": True,
+        "runner": {"name": "fixture-runner"},
+    }
+    return (
+        {
+            **identity,
+            "started_by_profile_id": "fixture-profile",
+            "connected_sessions": ["fixture-session"],
+        },
+        {**identity, "profile": "fixture-profile", "connected": 1},
+    )
+
+
+def _assert_original_pulse_queries(
+    *,
+    audio: dict[str, object],
+    boundary: ProcessTranscript,
+    queries: dict[str, tuple[str, ...]],
+) -> None:
+    raw = native_remote.record(audio["raw"])
+    originals = native_remote.record(raw["queries"])
+    for kind, argv in queries.items():
+        assert originals[kind] == {
+            "status": 0,
+            "stdout": boundary.outputs[argv],
+            "stderr": "",
+        }
+
+
+def _assert_admitted_pulse_snapshot(
+    *,
+    snapshot: dict[str, object],
+    lobbies: list[Json],
+    boundary: ProcessTranscript,
+    queries: dict[str, tuple[str, ...]],
+) -> None:
+    transition = native_remote.record(snapshot["pulse_transition"])
+    assert transition["admitted"] is True
+    assert snapshot["lobbies"] == lobbies
+    assert transition["reobserved_owned_lobby_present"] is bool(lobbies)
+    assert transition["reobserved_owned_container_running"] is False
+    discarded = native_remote.record(transition["discarded_health"])
+    rejected = native_remote.record(discarded["pulse_audio"])
+    assert rejected["healthy"] is False
+    _assert_original_pulse_queries(audio=rejected, boundary=boundary, queries=queries)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "owned-departs",
+        "foreign-default",
+        "unrelated-route",
+        "duplicate-route",
+        "bad-fallback-link",
+        "duplicate-fallback",
+        "missing-fallback",
+        "query-failed",
+        "lobby-remains",
+    ],
+)
+def test_snapshot_reobserves_after_both_owned_pulse_endpoints_withdraw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_wolf: dict[str, Json],
+    pulse_withdrawal_lobby: tuple[dict[str, Json], dict[str, Json]],
+    fault: str,
+) -> None:
+    """Keep the original split read and the real lobby row after restoration."""
+    lobby_row, listed = pulse_withdrawal_lobby
+    lobby = str(lobby_row["id"])
+    request = native_request(tmp_path, "snapshot")
+    request.update(lobby_id=lobby, runner=lobby_row["runner"])
+    outgoing = "virtual_sink_" + lobby if fault != "foreign-default" else "foreign_sink"
+    containers: list[Json] = []
+    if fault in ("owned-departs", "unrelated-route", "duplicate-route"):
+        route = "protected_sink" if fault == "unrelated-route" else outgoing
+        app = native_container(tmp_path / "test-runs" / CASE)
+        if fault != "owned-departs":
+            app["Id"] = "c" * 64
+        config = record(app["Config"])
+        config["Env"] = [
+            "PULSE_SERVER=/socket-root/session/pulse-socket",
+            f"PULSE_SINK={route}",
+            f"PULSE_SOURCE={route}.monitor",
+        ]
+        app.update(
+            Config=config,
+            State={"Running": True},
+            Mounts=[*sequence(app["Mounts"]), *sequence(healthy_wolf["Mounts"])],
+        )
+        containers.append(app)
+    lobby_remains = fault == "lobby-remains"
+    before_lobbies: list[Json] = (
+        [{**lobby_row, "connected_sessions": []}] if lobby_remains else []
+    )
+    lobbies: list[Json] = [lobby_row] if lobby_remains else []
+    first, fresh = ProcessTranscript(), ProcessTranscript()
+    allow_snapshot(
+        boundary=first,
+        containers=containers,
+        lobbies=before_lobbies,
+        wolf=healthy_wolf,
+        idle_pulse=True,
+    )
+    allow_snapshot(
+        boundary=fresh,
+        containers=[],
+        lobbies=lobbies,
+        wolf=healthy_wolf,
+        idle_pulse=True,
+    )
+    queries = _script_withdrawn_pulse_lists(first, outgoing=outgoing, fault=fault)
+    snapshots = 0
+
+    def run(
+        args: list[str], **options: Unpack[RunOptions]
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal snapshots
+        if "http://localhost/api/v1/sessions" in args:
+            snapshots += 1
+        return (first if snapshots == 1 else fresh)(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    snapshot = native_remote.Operations(request).snapshot()
+    health = native_remote.record(snapshot["health"])
+    audio = native_remote.record(health["pulse_audio"])
+    accepted = fault in ("none", "owned-departs", "lobby-remains")
+    assert audio["healthy"] is accepted
+    if accepted:
+        assert snapshots == 2
+        _assert_admitted_pulse_snapshot(
+            snapshot=snapshot,
+            lobbies=[listed] if lobby_remains else [],
+            boundary=first,
+            queries=queries,
+        )
+    else:
+        assert snapshots == 1
+        assert "pulse_transition" not in snapshot
+
+
+def _module_first_containers(
+    home: Path, wolf: dict[str, Json], outgoing: str, fault: str
+) -> list[Json]:
+    """Script the Docker observations that accompany the split Pulse read."""
+    containers: list[Json] = []
+    if fault in ("owned-app", "wrong-app-id", "unrelated-app-route", "multiple-apps"):
+        route = "protected_sink" if fault == "unrelated-app-route" else outgoing
+        app = native_container(home)
+        app.update(
+            Config={
+                **record(app["Config"]),
+                "Env": [
+                    "PULSE_SERVER=/socket-root/session/pulse-socket",
+                    f"PULSE_SINK={route}",
+                    f"PULSE_SOURCE={route}.monitor",
+                ],
+            },
+            State={"Running": True},
+            Mounts=[*sequence(app["Mounts"]), *sequence(wolf["Mounts"])],
+        )
+        if fault in ("owned-app", "multiple-apps"):
+            containers.append(app)
+        if fault != "owned-app":
+            containers.append({**app, "Id": "c" * 64})
+    if fault == "lobby-remains":
+        stopped = native_container(home)
+        stopped["Config"] = {
+            **record(stopped["Config"]),
+            "Env": [f"PULSE_SINK={outgoing}", f"PULSE_SOURCE={outgoing}.monitor"],
+        }
+        containers.append(stopped)
+    return containers
+
+
+def _script_module_first_pulse_lists(
+    first: ProcessTranscript, *, outgoing: str, fault: str
+) -> dict[str, tuple[str, ...]]:
+    """Keep the old endpoint rows alongside the new module list."""
+    queries = _script_withdrawn_pulse_lists(first, outgoing=outgoing, fault=fault)
+    (sink,) = fixture_rows(pulse_response(), "sinks")
+    (source,) = fixture_rows(pulse_response(), "sources")
+    sink.update(name=outgoing, monitor_source=outgoing + ".monitor")
+    source.update(name=outgoing + ".monitor", monitor_source=outgoing)
+    if fault == "bad-link":
+        source["owner_module"] = 99
+    sinks = [sink, {**sink, "index": 99}] if fault == "duplicate" else [sink]
+    first.outputs[queries["sinks"]] = json.dumps(sinks)
+    first.outputs[queries["sources"]] = json.dumps([source])
+    return queries
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "foreign-default",
+        "lobby-remains",
+        "bad-link",
+        "duplicate",
+        "owned-app",
+        "wrong-app-id",
+        "unrelated-app-route",
+        "multiple-apps",
+    ],
+)
+def test_snapshot_reobserves_after_owned_pulse_module_withdraws_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_wolf: dict[str, Json],
+    pulse_withdrawal_lobby: tuple[dict[str, Json], dict[str, Json]],
+    fault: str,
+) -> None:
+    """Endpoint lists can predate the module list during owned shutdown."""
+    lobby_row, listed = pulse_withdrawal_lobby
+    lobby = str(lobby_row["id"])
+    request = native_request(tmp_path, "snapshot")
+    request.update(lobby_id=lobby, runner=lobby_row["runner"])
+    outgoing = "foreign_sink" if fault == "foreign-default" else "virtual_sink_" + lobby
+    first, fresh = ProcessTranscript(), ProcessTranscript()
+    lobby_remains = fault == "lobby-remains"
+    containers = _module_first_containers(
+        tmp_path / "test-runs" / CASE, healthy_wolf, outgoing, fault
+    )
+    lobbies: list[Json] = [lobby_row] if lobby_remains else []
+    before_lobbies: list[Json] = (
+        [{**lobby_row, "connected_sessions": []}] if lobby_remains else []
+    )
+    allow_snapshot(
+        boundary=first,
+        containers=containers,
+        lobbies=before_lobbies,
+        wolf=healthy_wolf,
+        idle_pulse=True,
+    )
+    allow_snapshot(
+        boundary=fresh,
+        containers=containers if lobby_remains else [],
+        lobbies=lobbies,
+        wolf=healthy_wolf,
+        idle_pulse=True,
+    )
+    queries = _script_module_first_pulse_lists(first, outgoing=outgoing, fault=fault)
+    snapshots = 0
+
+    def run(
+        args: list[str], **options: Unpack[RunOptions]
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal snapshots
+        if "http://localhost/api/v1/sessions" in args:
+            snapshots += 1
+        return (first if snapshots == 1 else fresh)(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    snapshot = native_remote.Operations(request).snapshot()
+    health = native_remote.record(snapshot["health"])
+    accepted = fault in ("none", "lobby-remains", "owned-app")
+    audio = native_remote.record(health["pulse_audio"])
+    assert audio["healthy"] is accepted
+    if accepted:
+        assert snapshots == 2
+        _assert_admitted_pulse_snapshot(
+            snapshot=snapshot,
+            lobbies=[listed] if lobby_remains else [],
+            boundary=first,
+            queries=queries,
+        )
+        if fault == "owned-app":
+            assert [record(row)["id"] for row in sequence(snapshot["containers"])] == [
+                WOLF_ID
+            ]
+            fresh_queries = {
+                argv[-1]: argv for argv in fresh.outputs if "pactl" in argv
+            }
+            _assert_original_pulse_queries(
+                audio=audio, boundary=fresh, queries=fresh_queries
+            )
+        if lobby_remains:
+            owned, _wolf = sequence(snapshot["containers"])
+            assert record(owned)["id"] == CONTAINER
+            assert record(owned)["running"] is False
+    else:
+        assert snapshots == 1
+        assert "pulse_transition" not in snapshot
+        if fault in ("wrong-app-id", "unrelated-app-route", "multiple-apps"):
+            failure = native_remote.record(audio["failure"])
+            assert (
+                failure["message"] == "Configured audio module is missing or ambiguous"
+            )
+            _assert_original_pulse_queries(audio=audio, boundary=first, queries=queries)
+
+
+def _script_nondefault_pulse_split(
+    first: ProcessTranscript, outgoing: str, fault: str | None
+) -> dict[str, tuple[str, ...]]:
+    """Keep the protected replies and script a split in the owned endpoint reads."""
+    queries = {argv[-1]: argv for argv in first.outputs if "pactl" in argv}
+    if fault in ("pair-withdrawn", "pair-withdrawn-still-running"):
+        return queries
+    (sink,) = fixture_rows(pulse_response(), "sinks")
+    (source,) = fixture_rows(pulse_response(), "sources")
+    sink.update(
+        name=outgoing, monitor_source=outgoing + ".monitor", owner_module=743, index=741
+    )
+    source.update(
+        name=outgoing + ".monitor", monitor_source=outgoing, owner_module=743, index=742
+    )
+    if fault == "wrong-surviving-link":
+        sink["monitor_source"] = "foreign.monitor"
+    absent = {
+        "source-withdrawn": "sources",
+        "wrong-surviving-link": "sources",
+        "sink-withdrawn": "sinks",
+    }
+    for kind, row in (("sinks", sink), ("sources", source)):
+        if absent.get(fault or "") != kind:
+            key = queries[kind]
+            protected = sequence(decode(first.outputs[key]))
+            first.outputs[key] = json.dumps([*protected, row])
+    return queries
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "protected-drift",
+        "foreign-app",
+        "exited",
+        "paused",
+        "source-withdrawn",
+        "sink-withdrawn",
+        "pair-withdrawn",
+        "pair-withdrawn-still-running",
+        "wrong-surviving-link",
+    ],
+)
+def test_snapshot_reobserves_nondefault_owned_module_withdrawal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_wolf: dict[str, Json],
+    pulse_withdrawal_lobby: tuple[dict[str, Json], dict[str, Json]],
+    fault: str | None,
+) -> None:
+    """Retain a protected default while the owned non-default module is withdrawn."""
+    lobby, _ = pulse_withdrawal_lobby
+    outgoing = "virtual_sink_" + str(lobby["id"])
+    request = native_request(tmp_path, "snapshot")
+    request.update(lobby_id=lobby["id"], runner=lobby["runner"])
+    first, fresh = ProcessTranscript(), ProcessTranscript()
+    containers = _module_first_containers(
+        tmp_path / "test-runs" / CASE,
+        healthy_wolf,
+        outgoing,
+        "wrong-app-id" if fault == "foreign-app" else "owned-app",
+    )
+    if fault in ("exited", "paused"):
+        state: dict[str, Json] = {
+            "Running": False,
+            "Paused": fault == "paused",
+            "Status": fault,
+        }
+        containers[0] = {**record(containers[0]), "State": state}
+    allow_snapshot(first, containers, [lobby], healthy_wolf)
+    allow_snapshot(
+        fresh,
+        containers if fault == "pair-withdrawn-still-running" else [],
+        [],
+        healthy_wolf,
+    )
+    for boundary in (first, fresh):
+        (modules,) = (key for key in boundary.outputs if key[-1] == "modules")
+        module_rows = sequence(decode(boundary.outputs[modules]))
+        boundary.outputs[modules] = json.dumps(
+            [*module_rows, {"name": "module-always-sink", "argument": ""}]
+        )
+    queries = _script_nondefault_pulse_split(first, outgoing, fault)
+    if fault == "protected-drift":
+        key = queries["sinks"]
+        (protected,) = sequence(decode(fresh.outputs[key]))
+        fresh.outputs[key] = json.dumps(
+            [{**record(protected), "description": "Different protected sink"}]
+        )
+    snapshots = 0
+
+    def run(
+        args: list[str], **options: Unpack[RunOptions]
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal snapshots
+        if "http://localhost/api/v1/sessions" in args:
+            snapshots += 1
+        return (first if snapshots == 1 else fresh)(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    snapshot = native_remote.Operations(request).snapshot()
+    if fault in (
+        None,
+        "exited",
+        "source-withdrawn",
+        "sink-withdrawn",
+        "pair-withdrawn",
+    ):
+        transition = native_remote.record(snapshot["pulse_transition"])
+        assert transition["admitted"] is True
+        assert snapshot["lobbies"] == []
+        assert transition["reobserved_owned_container_running"] is False
+        health = native_remote.record(transition["discarded_health"])
+        audio = native_remote.record(health["pulse_audio"])
+        assert audio["healthy"] is (fault == "exited")
+        assert snapshots == 2
+    else:
+        audio = native_remote.record(record(snapshot["health"])["pulse_audio"])
+        assert audio["healthy"] is (fault == "paused")
+        if fault in ("foreign-app", "paused", "wrong-surviving-link"):
+            assert "pulse_transition" not in snapshot
+            assert snapshots == 1
+        else:
+            assert record(snapshot["pulse_transition"])["admitted"] is False
+            assert snapshots == 2
+    _assert_original_pulse_queries(audio=audio, boundary=first, queries=queries)
+
+
+@pytest.mark.parametrize(
+    "fault", ["running-container", "wolf-restarted", "missing-unrelated-route"]
+)
+def test_snapshot_rejects_unsafe_pulse_reobservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_wolf: dict[str, Json],
+    pulse_withdrawal_lobby: tuple[dict[str, Json], dict[str, Json]],
+    fault: str,
+) -> None:
+    """A still-listed lobby cannot excuse a running container or changed health."""
+    lobby_row, listed = pulse_withdrawal_lobby
+    lobby = str(lobby_row["id"])
+    outgoing = "virtual_sink_" + lobby
+    request = native_request(tmp_path, "snapshot")
+    request.update(lobby_id=lobby, runner=lobby_row["runner"])
+    first, fresh = ProcessTranscript(), ProcessTranscript()
+    containers: list[Json] = []
+    if fault == "running-container":
+        # Without a socket binding, audio discovery can pass despite this row.
+        owned = native_container(tmp_path / "test-runs" / CASE)
+        owned["Config"] = {
+            **record(owned["Config"]),
+            "Env": [f"PULSE_SINK={outgoing}", f"PULSE_SOURCE={outgoing}.monitor"],
+        }
+        owned["State"] = {"Running": True, "Paused": False, "Status": "running"}
+        containers.append(owned)
+    restarted_at = "2026-12-11T12:00:00Z"
+    fresh_wolf: dict[str, Json] = healthy_wolf
+    if fault == "wolf-restarted":
+        fresh_wolf = {
+            **healthy_wolf,
+            "State": {**record(healthy_wolf["State"]), "StartedAt": restarted_at},
+        }
+    allow_snapshot(
+        boundary=first,
+        containers=containers,
+        lobbies=[lobby_row],
+        wolf=healthy_wolf,
+        idle_pulse=True,
+    )
+    allow_snapshot(
+        boundary=fresh,
+        containers=containers,
+        lobbies=[lobby_row],
+        wolf=fresh_wolf,
+        idle_pulse=True,
+    )
+    queries = _script_withdrawn_pulse_lists(first, outgoing=outgoing, fault="none")
+    if fault == "missing-unrelated-route":
+        argv = queries["info"]
+        info = record(decode(fresh.outputs[argv]))
+        info.update(
+            default_sink_name="unrelated_sink",
+            default_source_name="unrelated_sink.monitor",
+        )
+        fresh.outputs[argv] = json.dumps(info)
+    snapshots = 0
+
+    def run(
+        args: list[str], **options: Unpack[RunOptions]
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal snapshots
+        if "http://localhost/api/v1/sessions" in args:
+            snapshots += 1
+        return (first if snapshots == 1 else fresh)(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    snapshot = native_remote.Operations(request).snapshot()
+    assert snapshots == 2
+    assert snapshot["lobbies"] == [listed]
+    health = record(snapshot["health"])
+    assert health["wolf_started"] == WOLF_STARTED
+    rejected = native_remote.record(health["pulse_audio"])
+    assert rejected["healthy"] is False
+    _assert_original_pulse_queries(audio=rejected, boundary=first, queries=queries)
+    transition = record(snapshot["pulse_transition"])
+    assert transition["admitted"] is False
+    assert transition["reobserved_owned_lobby_present"] is True
+    assert transition["reobserved_owned_container_running"] is (
+        fault == "running-container"
+    )
+    discarded = record(transition["discarded_health"])
+    assert discarded["wolf_started"] == (
+        restarted_at if fault == "wolf-restarted" else WOLF_STARTED
+    )
+    assert record(discarded["pulse_audio"])["healthy"] is (
+        fault != "missing-unrelated-route"
+    )

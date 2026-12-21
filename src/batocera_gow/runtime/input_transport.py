@@ -17,6 +17,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Protocol
 
+from .integration_cases import emulator_probe_command
 from .resources import RUNTIME_ROOT
 from .udev_input import UdevPublisher
 
@@ -151,8 +152,18 @@ class ProcessTree:
 
     def __init__(self, child: ProcessRoot) -> None:
         """Pin the borrowed child process without taking ownership of its Popen."""
-        root = OwnedProcess(child.pid)
-        self.records: dict[int, OwnedProcess] = {root.pid: root}
+        self._root: OwnedProcess = OwnedProcess(child.pid)
+        self.records: dict[int, OwnedProcess] = {child.pid: self._root}
+
+    def direct_child(self, process: OwnedProcess) -> bool:
+        """Check the original parent against the still-owned session process."""
+        root = self._root
+        return (
+            process.parent == root.pid
+            and self.records.get(process.pid) is process
+            and self.records.get(root.pid) is root
+            and root.valid()
+        )
 
     def scan(self, *, retained: Collection[OwnedProcess] = ()) -> None:
         """Retire exited pins and admit live descendants, including new sessions.
@@ -355,7 +366,7 @@ class Source:
         self.creator: int | None = creator_fd
         self.sysname: str = name
         self.suite_command: list[str] | None = (
-            ["/usr/bin/python3", "/opt/gow-full-x86/emulator_probe.py"]
+            emulator_probe_command(RUNTIME_ROOT)
             if suite and not session_owned
             else None
         )

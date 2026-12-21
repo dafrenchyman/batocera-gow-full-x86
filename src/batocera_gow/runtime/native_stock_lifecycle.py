@@ -24,7 +24,7 @@ from .input_transport import (
     process_stat,
     verify_application,
 )
-from .native_keyboard import _bits, _monitor, process_receipt
+from .native_keyboard import open_udev_monitor, process_receipt, read_ioctl_bits
 from .resources import RUNTIME_ROOT
 from .selection import profile_selection
 from .session_timing import inspect_retroarch_hotkey_delay
@@ -40,12 +40,30 @@ HOOK_PROCESS_ARGUMENTS = 7
 
 COLD_XENIA_LAUNCH = 2
 _SELECTION = profile_selection("batocera-v44-v3")
+_PF_EXITING = 0x00000004
+
+
+def _pinned_task_exiting(process: OwnedProcess) -> bool:
+    """Detect procfs teardown before the original pidfd becomes readable."""
+    try:
+        raw = Path(f"/proc/{process.pid}/stat").read_text(encoding="utf-8")
+        fields = raw[raw.rindex(")") + 2 :].split()
+        return int(fields[19]) == process.start and bool(int(fields[6]) & _PF_EXITING)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+class ArgumentsPendingError(ValueError):
+    """The process has no readable argv at this observation."""
 
 
 def command_line(pid: int) -> list[str]:
     """Read bounded actual argv, never trust a request's claimed ancestry."""
     with Path(f"/proc/{pid}/cmdline").open("rb") as stream:
         payload = stream.read(MAX_PACKET + 1)
+    if not payload:
+        msg = "Process arguments not yet observable"
+        raise ArgumentsPendingError(msg)
     if len(payload) > MAX_PACKET or not payload.endswith(b"\0"):
         msg = "Missing or oversized process arguments"
         raise ValueError(msg)
@@ -380,8 +398,8 @@ class StockGameLifecycle:
             argv = command_line(accepted.pid)
             selected = self._selected_emulator(accepted.pid, argv)
         except ValueError as error:
-            # Only procfs argument/environment decoding is recoverable after exit.
-            if accepted.valid():
+            # The kernel can release argv before publishing pidfd exit readiness.
+            if accepted.valid() and not _pinned_task_exiting(accepted):
                 raise
             raise ProcessLookupError(accepted.pid) from error
         if not accepted.valid():
@@ -487,6 +505,10 @@ class StockGameLifecycle:
                 )
                 return
             self.emulator, self.emulator_identity = candidates.pop()
+        except ArgumentsPendingError:
+            # During exec, the new exe can be visible before argv. Defer the
+            # whole discovery pass so a second match cannot hide that candidate.
+            return
         finally:
             for candidate, _identity in candidates:
                 candidate.close()
@@ -604,7 +626,9 @@ class StockGameLifecycle:
             if self.final.reader is None:
                 msg = "Final keyboard neutral-state reader disappeared"
                 raise RuntimeError(msg)  # noqa: TRY301 - publish independent failure evidence and elapsed bound.
-            while _bits(self.final.reader, 0x80604518, 96):
+            while read_ioctl_bits(
+                descriptor=self.final.reader, request=0x80604518, size=96
+            ):
                 if time.monotonic() >= started + STOP_REQUEST_SECONDS - 1.0:
                     msg = "Final keyboard remained held after stock exit"
                     raise TimeoutError(msg)
@@ -648,13 +672,13 @@ class StockGameLifecycle:
                 ):
                     msg = "Stock callback process identity changed before notification"
                     raise PermissionError(msg)
-                if self.final.reader is None or _bits(
-                    self.final.reader, 0x80604518, 96
+                if self.final.reader is None or read_ioctl_bits(
+                    descriptor=self.final.reader, request=0x80604518, size=96
                 ):
                     msg = "Final keyboard became held before metadata CHANGE"
                     raise PermissionError(msg)
 
-            monitor = _monitor()
+            monitor = open_udev_monitor()
             receipt["notification"] = self.final.udev.refresh(
                 deadline=started + STOP_REQUEST_SECONDS - 0.25, guard=unchanged
             )

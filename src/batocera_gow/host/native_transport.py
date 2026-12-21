@@ -10,6 +10,10 @@ import signal
 from collections.abc import Mapping
 
 from batocera_gow.host.native_remote import NativeError, record, sequence, text
+from batocera_gow.runtime.diagnostics.renderer_provider_contract import (
+    ProviderError,
+    validate_provider_evidence,
+)
 from batocera_gow.runtime.input_transport import INPUT_DEVICE_MAJOR
 from batocera_gow.runtime.native_ordinary import ROOT as SHORTCUT_ROOT
 from batocera_gow.runtime.native_ordinary import ROUTE_NAME
@@ -1382,3 +1386,14 @@ def validate_native_transport(
         )
         raise NativeError(message)
     return [{"name": name, "status": "passed"} for name in TRANSPORT_CASES]
+
+
+def validate_duckstation_provider(
+    evidence: object,
+    report: Mapping[str, object],
+) -> None:
+    """Require retained same-actor provider brackets in either stock release."""
+    try:
+        validate_provider_evidence(evidence, report)
+    except ProviderError as error:
+        raise NativeError(str(error)) from error

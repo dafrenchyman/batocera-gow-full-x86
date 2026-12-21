@@ -22,6 +22,22 @@ Regression tests must begin upstream of the changed boundary and observe applica
 
 Report evidence separately for keyboard, mouse and gamepad. Device discovery, a rendered frame, a synthetic shortcut or passing controller gameplay is not proof of the other input classes. Local/owned-compositor tests establish their stated boundary; real Moonlight video/audio/input and reconnect require client observations. Get the affected mechanics working first, then apply the lifecycle's full-suite and final-hook gates. Current compliance gaps belong in the owning ticket, not weakened assertions or claims that every emulator was tested.
 
+### Common input regression checks
+
+When a focused input case fails after a combined run passed, compare them on
+the same exact resident image, with the same debug setting and fresh disposable
+state. Check whether an earlier case moved the pointer, established focus or
+changed the stock context. A combined pass does not qualify the isolated case.
+Make any necessary setup explicit and prove the consumer still receives the
+original input sequence with that setup alone.
+
+When the stock shortcut reaches the final input device but the app sees
+nothing, inspect the compositor's target at the event boundary before changing
+controller mappings. Keyboard focus and an X11 pointer query before the click
+do not prove LabWC delivered the click. Keep the decisive boundary evidence
+in baseline private integration reports, even with debug off. Use verbose
+debug events for supplemental project decisions, not raw input capture.
+
 ## Preferred override mechanisms
 
 Use the narrowest mechanism that reaches the demonstrated failure while preserving stock behavior:
@@ -95,6 +111,56 @@ Initialize only an absent prefix, as the application user, under the prefix's re
 Before querying an existing prefix, require readable registry/driver files and a numeric `.update-timestamp` matching the packaged `wine.inf` modification time. This only admits the live query: a stale or missing marker can cause even `reg.exe` to initialize Wine implicitly. Reject redirected Wine build/data paths when their update compatibility cannot be established. Every admitted prefix still needs live service type/image/start policy, root-device class/hardware/service association, backing driver-class registration and readable Winebus driver checks. Ordinary Wine queries can perform session/registry bookkeeping; this is not a zero-write inspection.
 
 Healthy prefixes launch without `wineboot --update`. Incomplete or incompatible existing prefixes stop with a diagnostic and require separately authorized operator-managed repair or migration. Do not remove the guard, write a success marker or reset the prefix to turn a failed check into a pass. [Disposable real-Wine verification](../research/xenia-controller-discovery.md#device-free-implementation-verification) establishes structural readiness and refusal behavior without a controller; it does not establish Windows device recognition or Xenia guest input.
+
+## Startup-selected project diagnostics
+
+Resolve strict `GOW_DEBUG=0|1` before startup effects, defaulting absence to off.
+Carry the selected value through explicit bridge/application environments,
+privilege-drop exec and project wrappers. Keep it fixed for the application
+session, with no persistent userdata setting or live toggle. [Runtime activation](../../README.md#startup-selected-project-diagnostics)
+owns the operator instructions and writer limits.
+
+Project events use the existing stderr channel with fixed allowlisted fields
+and values, bounded lines and bounded total output. Exclude raw argv,
+environments, configurations, credentials, private media paths and child bytes.
+Keep raw attributed diagnostics in separately protected evidence. Optional
+events must not block on stderr, change its shared open-file-description flags
+or permissions, or depend on reopening a restricted pipe after privilege drop.
+Use a private single-buffer pipe and per-call nonblocking Linux splice for
+inherited pipes. For the v44 stock launcher's Unix stream socket, use one
+per-call nonblocking send of the whole bounded line. Do not enable network
+socket output.
+Disable events for full, unavailable or unsupported sinks without a blocking
+fallback, retry, helper service or descriptor propagation through stock launchers.
+Ordinary actionable errors and required failure evidence remain available off.
+
+The flag must not change stock verbosity, selected renderer/platform,
+configuration, input, recovery, owned handles, process lifetime, deadlines or
+success predicates. Test parsing, real exec/environment propagation, refusal
+and privacy locally, then fresh affected startup/wrapper/input behavior with
+debug off and on for each supported stock selection. One selection or a local
+fixture cannot qualify the other selection's installed behavior.
+
+## Test-only emulator launch supervision
+
+Consider a test-only supervisor (Linux child subreaper) when the stock
+launcher can exit while an orphaned helper can still write to a required
+log. Use it only for cases that need to prove the whole launch tree has
+exited. Do not use it for ordinary gameplay, enable it with `GOW_DEBUG`, or
+use it in a test meant to prove that container PID 1 adopts and reaps
+orphans. The supervisor would take over that role.
+
+Keep the stock launcher, generated arguments and environment unchanged.
+Retain the original launcher's exit status and prove natural settlement
+before teardown, within the existing deadline. The supervisor reports
+process settlement; the collector reads the bounded private log separately.
+Do not accept file EOF or forced cleanup as proof that the writers exited.
+Test with a real orphan that can still write after the launcher exits.
+
+The [DuckStation experiment](../completed/specs/optional-image-debug/research/ticket03-retained-smoke-blockers.md#spike-placement-at-creation-or-direct-output)
+shows when this option helps and why a named pipe was not an equivalent
+replacement. It is local evidence, not packaged qualification or a global
+runner option.
 
 ## Comments and verification
 

@@ -1,3 +1,6 @@
+# pyright: reportImportCycles=false
+# CLI imports NativeSession/LocalTransport and Coordinator imports its system
+# adapter only at invocation, after their shared native definitions initialize.
 """Opt-in native frontend, receiver and selected stock-emulator verification.
 
 Host tests inject transport and clock at the lifecycle boundary. Actual native
@@ -8,6 +11,7 @@ installed helper or saved private request.
 import argparse
 import base64
 import binascii
+import errno
 import json
 import os
 import re
@@ -15,33 +19,75 @@ import shlex
 import signal
 import stat
 import struct
-import subprocess
 import sys
 import time
 import uuid
 import zlib
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from importlib.resources import files
 from pathlib import Path
-from typing import Protocol
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, cast
 
+from batocera_gow.host.audio_health import (
+    AudioObservationError,
+    PulseRoutePresentError,
+    PulseSample,
+    require_absent_pulse_route,
+    require_inspected_pulse_route,
+    require_pulse_case_preservation,
+    require_running_pulse_route,
+    require_service_health,
+)
 from batocera_gow.host.common import docker_command
+from batocera_gow.host.development_snapshot import validate_development_mounts
+from batocera_gow.host.execution_context import observe as observe_host_context
+from batocera_gow.host.integration_results import (
+    RunContext,
+    admit_launcher_refusal,
+    admit_source_log_containment,
+    admit_source_log_settlement,
+    aggregate_status,
+    failure_record,
+    reduce_case,
+)
+from batocera_gow.host.integration_retention import (
+    DiagnosticEvidenceExpiredError,
+    RetentionPolicy,
+    RetirementIncompleteError,
+    admit_retired_report,
+    preview_retention,
+    protect_evidence,
+    refuse_new_review,
+    review_artifacts,
+    workflow_retention,
+)
 from batocera_gow.host.media_qualification import (
     CaseIdentity,
     NativeObservations,
     Qualification,
     evaluate_qualification,
-    load_cases,
 )
-from batocera_gow.host.native_artifacts import Artifacts, read_private_artifact
-from batocera_gow.host.native_freshness import BuildSnapshot, DockerImages
+from batocera_gow.host.native_artifacts import (
+    Artifacts,
+    read_private_artifact,
+    retain_emergency_failure,
+)
+from batocera_gow.host.native_delivery import deliver_image
+from batocera_gow.host.native_freshness import (
+    BuildSnapshot,
+    DockerImages,
+    LocalImages,
+    stock_inspection_scope,
+)
+from batocera_gow.host.native_image_archive import IMAGE_BYTE_CEILING, image_byte_limit
 from batocera_gow.host.native_matrix import (
     CONTEXT_FIELDS,
     MRBOOM_CAPTURES,
     NO_MEDIA,
-    RECEIVER_CASES,
-    VISUAL_CASES,
     XEMU_CAPTURES,
     XEMU_CASE,
     XENIA_CAPTURES,
@@ -63,27 +109,60 @@ from batocera_gow.host.native_matrix import (
 from batocera_gow.host.native_remote import (
     EMULATOR_BOUNDARY_FILES,
     MAX_TRANSPORT_STDERR_BYTES,
+    STOCK_GAME_RECEIPT_CASES,
     TRANSPORT_STDERR_FILES,
+    XENIA_WINEBUS_EVIDENCE,
     InspectionError,
     NativeError,
+    StorageAdmissionError,
     number,
     operation_failure,
     record,
+    required_stock_game_receipt_phases,
     sequence,
     startup_observation,
     text,
+    text_number,
 )
-from batocera_gow.host.native_transport import validate_native_transport
+from batocera_gow.host.native_replay import load_replay
+from batocera_gow.host.native_request import (
+    MAX_RECOVERY_TIMEOUT_SECONDS,
+    Exchange,
+    RecoveryDeadline,
+    RequestError,
+    exchange,
+    sample,
+)
+from batocera_gow.host.native_transport import (
+    validate_duckstation_provider,
+    validate_native_transport,
+)
 from batocera_gow.host.output_retention import evidence_directory
 from batocera_gow.host.qualification_checks import (
-    ParentInputChecks,
-    SystemProcesses,
     retained_parent_input,
 )
+from batocera_gow.host.renderer_provider_observation import (
+    ObservationResult,
+    ProviderCommandTransport,
+    ProviderObservation,
+    ProviderObservationError,
+)
+from batocera_gow.host.renderer_provider_remote import PROVIDER_UNAVAILABLE_REASONS
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.host.ssh_config import SSHConfig
 from batocera_gow.provenance import BUILD_MANIFEST_SCHEMA, PRESERVATION_SCHEMA
+from batocera_gow.runtime.diagnostics.renderer_provider_contract import ProviderError
 from batocera_gow.runtime.diagnostics.xenia import observed_input
+from batocera_gow.runtime.integration_cases import (
+    MANIFEST_VERSION,
+    RECEIVER_CASES,
+    CaseDefinition,
+    admit_manifest_case,
+    get_case,
+    native_session_command,
+    resolve_selectors,
+)
+from batocera_gow.runtime.integration_logs import SOURCE_LOG_BYTES, SOURCE_LOG_ROOT
 from batocera_gow.runtime.media_catalog import (
     DUCKSTATION_PACKAGE_SOURCE,
     EMULATOR_CASES,
@@ -92,8 +171,6 @@ from batocera_gow.runtime.media_catalog import (
     Catalog,
     EmulatorCase,
     emulator_case,
-    emulator_cases,
-    emulator_tier,
     load_catalog,
 )
 from batocera_gow.runtime.mounted_media import (
@@ -104,10 +181,15 @@ from batocera_gow.runtime.mounted_media import (
     MediaError,
 )
 from batocera_gow.runtime.native_transport_diagnostic import TRANSPORT_CASES
+from batocera_gow.runtime.project_debug import debug_value
 from batocera_gow.runtime.resolution_adapter import ProducerMode
 from batocera_gow.runtime.selection import ImageSelection, profile_selection
 from batocera_gow.runtime.stock_contract import StockContract
 from batocera_gow.runtime.xenia_install import selected_canary_command
+
+if TYPE_CHECKING:
+    from batocera_gow.host.cleanup import WorkflowCleanup
+    from batocera_gow.host.native_preparation import NativeSession
 
 UINT32_MAX = (1 << 32) - 1
 DEVICE_ID_FIELDS = 2
@@ -130,6 +212,9 @@ KEYBOARD_FINAL_CREATORS = 2
 KEY_SPACE = 57
 MAX_TRANSPORT_PROOF_BYTES = 65536
 MAX_TRANSPORT_PUBLICATIONS = 11
+_NATIVE_REPORT_SCHEMA = 3
+_MAX_RETENTION_RESOURCES = 1024
+_XEMU_CONFIG_PATH = "/userdata/system/configs/xemu/xemu.toml"
 
 EMULATOR_CONTROLS = (
     "none",
@@ -221,36 +306,79 @@ class SystemClock:
         time.sleep(seconds)
 
 
-class SSHTransport:
-    """Deliver the standalone helper verbatim, keeping requests only in memory."""
+class DeliveredTransport(ABC):
+    """One checked request protocol shared by SSH and fixed local delivery."""
 
-    def __init__(self, config: SSHConfig, payload: str) -> None:
-        """Borrow validated SSH settings and the checked standalone helper source."""
-        self.config: SSHConfig
-        self.payload: str
-        self.config, self.payload = config, payload
+    def __init__(self) -> None:
+        """Start with no borrowed process exchange or inferred target authority."""
+        self.last_exchange: Exchange | None = None
+
+    @abstractmethod
+    def observation_command(self) -> list[str]:
+        """Require a concrete checked-helper command from the target transport."""
+        raise NotImplementedError
+
+    def control_prefix(self) -> bytes:
+        """Return checked source framing, empty for the fixed local loader."""
+        return b""
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
-        """Bound the SSH child and discard arbitrary remote output on failure."""
-        command = "sudo -n python3 -I -B -c " + shlex.quote(self.payload)
+        """Require a bounded payload, actual child exit, both EOFs and settlement."""
+        return self._request(value, timeout)
+
+    def request_before(
+        self, value: dict[str, object], deadline: RecoveryDeadline
+    ) -> dict[str, object]:
+        """Use only the remaining recovery budget for the helper and settlement."""
+        self.last_exchange = None
+        return self._request(
+            value={**value, "timeout": deadline.helper_timeout()},
+            timeout=deadline.remaining(),
+            recovery_deadline=deadline,
+        )
+
+    def _request(
+        self,
+        value: dict[str, object],
+        timeout: float,
+        *,
+        recovery_deadline: RecoveryDeadline | None = None,
+    ) -> dict[str, object]:
+        self.last_exchange = None
         try:
-            result = subprocess.run(  # noqa: S603 - validated SSH argv; only the maintained helper is quoted into the remote command.
-                [*self.config.argv(), command],
-                input=json.dumps(value),
-                text=True,
-                capture_output=True,
+            result = exchange(
+                command=self.observation_command(),
+                payload=self.control_prefix() + json.dumps(value).encode("utf-8"),
                 timeout=timeout,
-                check=False,
+                recovery_deadline=recovery_deadline,
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            msg = "SSH unavailable or deadline expired"
-            raise NativeError(msg) from error
+        except RequestError as error:
+            self.last_exchange = error.exchange
+            raise
         try:
             response = record(json.loads(result.stdout))
         except (ValueError, NativeError) as error:
-            msg = "Missing or malformed delivered-helper response"
-            raise NativeError(msg) from error
-        if result.returncode or response.get("ok") is not True:
+            retained = Exchange(
+                stdout=sample(result.stdout),
+                stderr=result.stderr,
+                facts={**result.facts, "control_lost": True},
+            )
+            self.last_exchange = retained
+            message = "Missing or malformed delivered-helper response"
+            raise RequestError(message, retained) from error
+        result = Exchange(
+            stdout=sample(result.stdout),
+            stderr=result.stderr,
+            facts={**result.facts, "payload_received": True},
+        )
+        self.last_exchange = result
+        if result.facts.get("returncode") != 0 or response.get("ok") is not True:
+            if "storage_failure" in response:
+                message = "Native storage admission refused"
+                raise StorageAdmissionError(
+                    message,
+                    record(response["storage_failure"]),
+                )
             if value.get("action") == "integrity" and response.get("ok") is False:
                 try:
                     failure = InspectionError(
@@ -269,10 +397,103 @@ class SSHTransport:
                 )
                 if failure_details["errno"] is not None:
                     description += " errno=" + str(failure_details["errno"])
-                raise NativeError("Remote operation failed closed: " + description)
-            msg = "Remote operation failed closed"
-            raise NativeError(msg)
+                raise RequestError(
+                    "Native operation failed closed: " + description,
+                    result,
+                    record(response.get("private_failure", {})),
+                )
+            message = "Native operation failed closed"
+            raise RequestError(
+                message,
+                result,
+                record(response.get("private_failure", {})),
+            )
         return record(response.get("result"))
+
+    def stream_image(
+        self, images: LocalImages, value: dict[str, object], timeout: float
+    ) -> dict[str, object]:
+        """Deliver one admitted exact local image through maintained SSH framing."""
+        if not isinstance(images, DockerImages):
+            message = "Continuous delivery requires the configured local Docker owner"
+            raise NativeError(message)
+        return deliver_image(
+            producer=[*images.command, "image", "save", text(value.get("image"))],
+            receiver=self.observation_command(),
+            request=value,
+            timeout=timeout,
+            control_prefix=self.control_prefix(),
+        )
+
+
+class SSHTransport(DeliveredTransport):
+    """Deliver maintained modules through the configured exact SSH boundary."""
+
+    target_kind = "ssh"
+    target_identity = None
+
+    def __init__(self, config: SSHConfig, payload: str) -> None:
+        """Borrow validated SSH settings and checked sources, never request code."""
+        super().__init__()
+        self.config = config
+        self.target = config.target
+        self.payload = payload
+        resources = files("batocera_gow.host")
+        runtime = files("batocera_gow.runtime")
+        bundle = {
+            "helper": payload,
+            "qualification_process": resources.joinpath(
+                "qualification_process.py"
+            ).read_text(encoding="utf-8"),
+            "parent_input_remote": resources.joinpath(
+                "parent_input_remote.py"
+            ).read_text(encoding="utf-8"),
+            "development_remote": resources.joinpath("development_remote.py").read_text(
+                encoding="utf-8"
+            ),
+            "audio_health": resources.joinpath("audio_health.py").read_text(
+                encoding="utf-8"
+            ),
+            "native_image_archive": resources.joinpath(
+                "native_image_archive.py"
+            ).read_text(encoding="utf-8"),
+            "output_references": resources.joinpath("output_references.py").read_text(
+                encoding="utf-8"
+            ),
+            "cleanup_target": resources.joinpath("cleanup_target.py").read_text(
+                encoding="utf-8"
+            ),
+            "selection": runtime.joinpath("selection.py").read_text(encoding="utf-8"),
+            "integration_cases": runtime.joinpath("integration_cases.py").read_text(
+                encoding="utf-8"
+            ),
+            "renderer_provider_contract": files("batocera_gow.runtime.diagnostics")
+            .joinpath("renderer_provider_contract.py")
+            .read_text(encoding="utf-8"),
+            "renderer_provider": files("batocera_gow.runtime.diagnostics")
+            .joinpath("renderer_provider.py")
+            .read_text(encoding="utf-8"),
+            "renderer_provider_remote": resources.joinpath(
+                "renderer_provider_remote.py"
+            ).read_text(encoding="utf-8"),
+        }
+        encoded = base64.b64encode(zlib.compress(json.dumps(bundle).encode("utf-8")))
+        if len(encoded) + 1 > 4 * 1024**2:
+            message = "Checked native source frame exceeds its finite bound"
+            raise NativeError(message)
+        self.source_frame = b"GOWSRC1\n" + len(encoded).to_bytes(4, "big") + encoded
+        loader = resources.joinpath("native_payload.py").read_text(encoding="utf-8")
+        self.remote_command = (
+            "sudo -n python3 -I -B -c " + shlex.quote(loader) + " --stdin-bundle"
+        )
+
+    def observation_command(self) -> list[str]:
+        """Use the same checked SSH loader for requests and owned observers."""
+        return [*self.config.argv(), self.remote_command]
+
+    def control_prefix(self) -> bytes:
+        """Deliver checked modules on stdin before private control/image bytes."""
+        return self.source_frame
 
 
 @dataclass(frozen=True)
@@ -287,6 +508,7 @@ class Budgets:
     cleanup: float = 90
     poll: float = 0.5
     lease: float = 10
+    invocation: float = 86400
 
     def __post_init__(self) -> None:
         """Require finite deadlines and leases longer than observation intervals."""
@@ -307,6 +529,7 @@ class Budgets:
             "cleanup": self.cleanup,
             "poll": self.poll,
             "lease": self.lease,
+            "invocation": self.invocation,
         }
 
 
@@ -319,35 +542,100 @@ class NativeConfig:
     stock_sha256: str
     roots: ContentRoots | None
     inventory: dict[str, object]
-    render_node: str
-    video_caps: str
+    render_node: str | None
+    video_caps: str | None
     infrastructure: tuple[str, ...] = ()
     host_root: str = "/etc/wolf"
-    local_root: str = "/etc/wolf"
-    wolf_container: str = "wolf"
-    api_socket: str = "/var/run/wolf/wolf.sock"
-    profile: str = "user"
+    local_root: str | None = "/etc/wolf"
+    wolf_container: str | None = "wolf"
+    api_socket: str | None = "/var/run/wolf/wolf.sock"
+    profile: str | None = "user"
     uid: int = 1000
     gid: int = 1000
-    tier: str = "frontend-receivers"
+    selectors: tuple[str, ...] = ("frontend/full", "receivers")
     budgets: Budgets = Budgets()
     selection: dict[str, object] | None = None
     negative_control: str = "none"
     case_selections: dict[str, dict[str, object]] = field(default_factory=dict)
+    replay_origins: dict[str, dict[str, object]] = field(default_factory=dict)
     qualified_inputs: dict[str, QualifiedInput] = field(default_factory=dict)
-    expanded_selection: tuple[str, ...] = ()
     project_root: Path = field(kw_only=True)
     image_selection: ImageSelection = field(kw_only=True)
     build_id: str = field(kw_only=True)
     catalog: Catalog = field(kw_only=True)
+    target_kind: str = field(kw_only=True)
+    target: str = field(kw_only=True)
+    target_identity: Mapping[str, str] | None = field(kw_only=True)
+    local_namespace: dict[str, object] | None = field(default=None, kw_only=True)
     receiver_case: str | None = None
     requested_mode: ProducerMode = field(
         default_factory=lambda: ProducerMode(width=1280, height=720, refresh=60)
     )
     frontend_scope: str = field(default="full", kw_only=True)
     mrboom_display: str = field(default="", kw_only=True)
-    windows_sdl_probe: Path | None = field(default=None, kw_only=True)
     retained_review: bool = field(default=False, kw_only=True)
+    session_required: bool = field(default=True, kw_only=True)
+    debug: str = field(default="0", kw_only=True)
+    execution_mode: str = field(default="packaged", kw_only=True)
+    development_snapshot: str | None = field(default=None, kw_only=True)
+    development_mounts: tuple[dict[str, str], ...] = field(default=(), kw_only=True)
+    image_byte_limit: int = field(default=IMAGE_BYTE_CEILING, kw_only=True)
+
+    def context_record(self) -> dict[str, object]:
+        """Capture exact private cleanup inputs, never an activation grant."""
+        return {
+            "image": self.image,
+            "source": self.source,
+            "stock_sha256": self.stock_sha256,
+            "build_id": self.build_id,
+            "target_kind": self.target_kind,
+            "target": self.target,
+            "target_identity": dict(self.target_identity)
+            if self.target_identity is not None
+            else None,
+            "local_namespace": self.local_namespace,
+            **self.image_selection.record(),
+            "inventory": self.inventory,
+            "selectors": list(self.selectors),
+            "debug": self.debug,
+            "execution_mode": self.execution_mode,
+            "development_snapshot": self.development_snapshot,
+            "development_mounts": list(self.development_mounts),
+            "roots": {"roms": self.roots.roms, "bios": self.roots.bios}
+            if self.roots is not None
+            else None,
+            "render_node": self.render_node,
+            "video_caps": self.video_caps,
+            "host_root": self.host_root,
+            "local_root": self.local_root,
+            "wolf_container": self.wolf_container,
+            "api_socket": self.api_socket,
+            "infrastructure": list(self.infrastructure),
+            "profile": self.profile,
+            "uid": self.uid,
+            "gid": self.gid,
+            "session_required": self.session_required,
+            "image_byte_limit": self.image_byte_limit,
+            "catalog": asdict(self.catalog),
+            "budgets": self.budgets.as_dict(),
+            "project_root": str(self.project_root),
+        }
+
+    def _validate_paths(self) -> None:
+        """Require canonical literal paths without interpreting source authority."""
+        for value in (
+            self.host_root,
+            self.local_root,
+            self.api_socket,
+            self.render_node,
+        ):
+            if value is None:
+                continue
+            path = Path(value)
+            text(value)
+            if not path.is_absolute() or str(path) != value or ".." in path.parts:
+                msg = "Native paths must be canonical absolute literals"
+                raise NativeError(msg)
 
     def _validate_identity(self) -> None:
         """Require exact build identity, literal paths and non-root execution."""
@@ -361,70 +649,83 @@ class NativeConfig:
         if re.fullmatch(r"[a-f0-9]{32}", self.build_id) is None:
             msg = "Selected image build ID required"
             raise NativeError(msg)
-        for value in (
-            self.host_root,
-            self.local_root,
-            self.api_socket,
-            self.render_node,
-        ):
-            path = Path(value)
-            text(value)
-            if not path.is_absolute() or str(path) != value or ".." in path.parts:
-                msg = "Native paths must be canonical absolute literals"
-                raise NativeError(msg)
-        if (
-            self.uid <= 0
-            or self.gid <= 0
-            or self.tier
-            not in (
-                "frontend-receivers",
-                "frontend-smoke",
-                "receiver-smoke",
-                "regression",
-                "expanded",
-                *(case.tier for case in EMULATOR_CASES),
+        if type(self.session_required) is not bool:
+            message = "Explicit image or session admission is required"
+            raise NativeError(message)
+        try:
+            image_byte_limit(self.image_byte_limit)
+        except ValueError as error:
+            message = "Invalid native invocation image byte envelope"
+            raise NativeError(message) from error
+        if self.session_required and any(
+            value is None
+            for value in (
+                self.local_root,
+                self.wolf_container,
+                self.api_socket,
+                self.profile,
+                self.render_node,
+                self.video_caps,
             )
         ):
-            msg = "Non-root identity and explicit native tier required"
-            raise NativeError(msg)
+            message = "Session admission requires its real display and Wolf settings"
+            raise NativeError(message)
+        self._validate_paths()
+        if self.uid <= 0 or self.gid <= 0:
+            message = "Non-root integration identity required"
+            raise NativeError(message)
+        if not self.selectors and self.session_required:
+            message = "At least one integration selector is required"
+            raise NativeError(message)
+        required = self.minimum_invocation_seconds(self.selectors)
+        if self.budgets.invocation < required:
+            message = (
+                "Foreground invocation limit cannot fit selected "
+                "preparation, cases and settlement"
+            )
+            raise NativeError(message)
+
+    def minimum_invocation_seconds(self, selectors: Sequence[str]) -> float:
+        """Admit serial phase ceilings without extending any scenario deadline."""
+        required = 900.0 + 3 * self.budgets.call
+        for definition in resolve_selectors(selectors) if selectors else ():
+            if not definition.applicable(self.image_selection):
+                continue
+            required += (
+                900.0 + self.budgets.evidence + self.budgets.cleanup
+                if definition.adapter == "parent-input"
+                else 3 * self.budgets.call
+                + self.budgets.create
+                + self.budgets.startup
+                + self.budgets.scenario
+                + self.budgets.evidence
+                + self.budgets.cleanup
+            )
+        return required
 
     def _validate_matrix_selection(self) -> None:
-        """Require complete matrix inventory and identical DuckStation replay inputs."""
-        for name, selection in self.case_selections.items():
-            declaration = emulator_case(name)
-            if self.tier not in ("regression", "expanded") or (
+        """Require declared private replay inputs and paired renderer identity."""
+        paired = []
+        for identifier, selection in self.case_selections.items():
+            definition = get_case(identifier)
+            if definition.probe != "emulator":
+                message = "Replay selection requires an exact emulator case"
+                raise NativeError(message)
+            declaration = emulator_case(definition.legacy_name)
+            if (
                 selection.get("schema") != 1
                 or selection.get("system") != declaration.system
             ):
-                msg = "Per-case reproduction does not match matrix tier"
-                raise NativeError(msg)
-        required_cases = (
-            emulator_cases(self.image_selection)
-            if self.tier == "regression"
-            else tuple(emulator_case(name) for name in self.qualified_inputs)
-            if self.tier == "expanded"
-            else ()
-        )
-        if any(
-            path not in self.inventory
-            for declaration in required_cases
-            for path in declaration.inventory_paths(self.image_selection)
-        ):
-            msg = "Selected stock backend inventory is incomplete"
-            raise NativeError(msg)
-        if self.tier != "expanded" and (
-            self.qualified_inputs or self.expanded_selection
-        ):
-            msg = "Qualification selection requires expanded tier"
-            raise NativeError(msg)
-        gl = self.case_selections.get("psx-duckstation")
-        vk = self.case_selections.get("psx-duckstation-vulkan")
-        if gl is not None and vk is not None and gl != vk:
-            msg = "Full DuckStation variants require the same selected media"
-            raise NativeError(msg)
+                message = "Per-case reproduction differs from selected backend"
+                raise NativeError(message)
+            if definition.legacy_name in ("psx-duckstation", "psx-duckstation-vulkan"):
+                paired.append(selection)
+        if paired and any(selection != paired[0] for selection in paired[1:]):
+            message = "Full DuckStation variants require the same selected media"
+            raise NativeError(message)
 
     def _validate_selection(self) -> None:
-        """Bind replay and qualified cases to their stock declarations and tier."""
+        """Bind replay and qualified inputs to actual stock declarations."""
         if self.mrboom_display not in ("wayland", "x11"):
             msg = "MrBoom display route must be wayland or x11"
             raise NativeError(msg)
@@ -434,46 +735,31 @@ class NativeConfig:
         ):
             msg = "Legacy MrBoom requires the selected X11 display route"
             raise NativeError(msg)
-        if self.negative_control not in EMULATOR_CONTROLS or (
-            emulator_tier(self.tier) is None
-            and (self.selection is not None or self.negative_control != "none")
-        ):
-            msg = "Emulator inputs/controls require explicit emulator smoke"
-            raise NativeError(msg)
-        selected_case = emulator_tier(self.tier)
-        if (
-            self.roots is None
-            and self.image_selection.display_backend != "stock-labwc"
-            and not self.retained_review
-            and (selected_case is None or selected_case.system != "mrboom")
-        ):
-            msg = "External media roots are required outside shipped MrBoom smoke"
-            raise NativeError(msg)
-        if selected_case is not None and selected_case not in emulator_cases(
-            self.image_selection
-        ):
-            msg = "Selected emulator case is unavailable for this image profile"
-            raise NativeError(msg)
-        if selected_case is not None:
-            stock_declaration = self.catalog.system(selected_case.system)
+        if self.negative_control not in EMULATOR_CONTROLS:
+            message = "Unknown emulator refusal control"
+            raise NativeError(message)
+        selected = [
+            case
+            for case in resolve_selectors(self.selectors)
+            if case.applicable(self.image_selection) and case.probe == "emulator"
+        ]
+        for definition in selected:
+            declaration = emulator_case(definition.legacy_name)
+            stock_declaration = self.catalog.system(declaration.system)
             if (
-                selected_case.backend,
-                selected_case.core,
+                declaration.backend,
+                declaration.core,
             ) not in stock_declaration.backends:
-                msg = "Implemented case differs from stock declaration"
-                raise NativeError(msg)
-            if self.selection is not None and (
-                self.selection.get("schema") != 1
-                or self.selection.get("system") != selected_case.system
-            ):
-                msg = "Reproduction system does not match selected case"
-                raise NativeError(msg)
-            if any(
-                path not in self.inventory
-                for path in selected_case.inventory_paths(self.image_selection)
-            ):
-                msg = "Selected stock backend inventory is incomplete"
-                raise NativeError(msg)
+                message = "Implemented case differs from stock declaration"
+                raise NativeError(message)
+        if self.selection is not None and (
+            len(selected) != 1
+            or self.selection.get("schema") != 1
+            or self.selection.get("system")
+            != emulator_case(selected[0].legacy_name).system
+        ):
+            message = "Reproduction requires one exact selected emulator leaf"
+            raise NativeError(message)
         self._validate_matrix_selection()
 
     def _validate_boundary(self) -> None:
@@ -483,8 +769,10 @@ class NativeConfig:
         ):
             msg = "Infrastructure exemptions require exact immutable Docker IDs"
             raise NativeError(msg)
-        text(self.video_caps)
-        text(self.profile)
+        if self.video_caps is not None:
+            text(self.video_caps)
+        if self.profile is not None:
+            text(self.profile)
         if not self.inventory:
             msg = "Packaged stock inventory required"
             raise NativeError(msg)
@@ -498,18 +786,55 @@ class NativeConfig:
             ):
                 msg = "Canonical packaged paths and metadata records required"
                 raise NativeError(msg)
-        if self.wolf_container.startswith("-"):
+        if self.wolf_container is not None and self.wolf_container.startswith("-"):
             msg = "Wolf container must be an identity, not an option"
             raise NativeError(msg)
-        text(self.wolf_container)
-        if self.receiver_case is not None and (
-            self.receiver_case not in RECEIVER_CASES or self.tier != "receiver-smoke"
-        ):
-            msg = "A receiver selector requires its explicit receiver tier"
-            raise NativeError(msg)
+        if self.wolf_container is not None:
+            text(self.wolf_container)
+        if self.receiver_case is not None and self.receiver_case not in RECEIVER_CASES:
+            message = "Unknown receiver scenario"
+            raise NativeError(message)
 
     def __post_init__(self) -> None:
         """Reject invalid frozen native configuration before transport effects."""
+        debug_value({"GOW_DEBUG": self.debug})
+        if (
+            self.target_kind not in ("local", "ssh")
+            or not self.target
+            or (
+                self.target_kind == "ssh"
+                and (
+                    self.target_identity is not None or self.local_namespace is not None
+                )
+            )
+            or (
+                self.target_kind == "local"
+                and (
+                    self.target != "local"
+                    or self.target_identity is None
+                    or set(self.target_identity) != {"machine_id"}
+                    or re.fullmatch(r"[a-f0-9]{32}", self.target_identity["machine_id"])
+                    is None
+                )
+            )
+        ):
+            message = "Invalid explicit target boundary"
+            raise NativeError(message)
+        if self.target_identity is not None:
+            object.__setattr__(
+                self, "target_identity", MappingProxyType(dict(self.target_identity))
+            )
+        if self.execution_mode not in ("packaged", "development"):
+            message = "Unknown integration execution mode"
+            raise NativeError(message)
+        if self.execution_mode == "packaged" and (
+            self.development_snapshot or self.development_mounts
+        ):
+            message = "Packaged execution refuses development mounts"
+            raise NativeError(message)
+        if bool(self.development_snapshot) != bool(self.development_mounts):
+            message = "A coherent snapshot requires its full generated mount set"
+            raise NativeError(message)
         if self.mrboom_display == "":
             object.__setattr__(
                 self,
@@ -533,13 +858,14 @@ class NativeConfig:
         ):
             message = "Native catalog differs from selected stock release"
             raise NativeError(message)
-        self._validate_selection()
+        if self.session_required:
+            self._validate_selection()
         self._validate_boundary()
 
 
 @dataclass(frozen=True)
-class _RetainedEvidence:
-    """Read-only coordinator dependencies for revalidating a historical probe."""
+class RetainedEvidence:
+    """Borrow an evidence directory without publication or execution authority."""
 
     path: Path
 
@@ -740,7 +1066,7 @@ def selected_probe_evidence(probe: dict[str, object]) -> dict[str, object]:
         # Public summary serialization still applies the normal sanitizer.
         retained = _mrboom_probe_evidence(probe, retained)
         if probe.get("backend") == "xenia-canary" and (
-            probe.get("status") != "failed"
+            probe.get("status") == "passed"
             or isinstance(probe.get("xenia_sessions"), list)
         ):
             retained["xenia_sessions"] = _xenia_session_evidence(probe)
@@ -760,6 +1086,74 @@ def selected_probe_evidence(probe: dict[str, object]) -> dict[str, object]:
     retained_consumption = record(retained["native_device_consumption"])
     retained_consumption["environment"] = selected
     retained["native_device_consumption"] = retained_consumption
+    return retained
+
+
+def _retain_xemu_config_paths(
+    probe: dict[str, object], retained: dict[str, object]
+) -> None:
+    """Preserve only the original fixed path in the two Xbox proof fields."""
+    for section, key in (
+        ("disposable_state", "config"),
+        ("native_device_consumption", "config_path"),
+    ):
+        original, projected = probe.get(section), retained.get(section)
+        if not isinstance(original, dict) or not isinstance(projected, dict):
+            continue
+        observed = original.get(key)
+        if observed == _XEMU_CONFIG_PATH:
+            projected[key] = observed
+        else:
+            projected.pop(key, None)
+
+
+def _private_probe_evidence(probe: dict[str, object]) -> dict[str, object]:
+    """Project private structured proof while retaining original error causes."""
+    retained = selected_probe_evidence(probe)
+
+    def project(value: object, parent: str = "") -> object:
+        if isinstance(value, list):
+            return [project(item, parent) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if parent == "environment":
+            return value
+        return {
+            str(key): project(item, str(key))
+            for key, item in value.items()
+            if not (
+                re.search(
+                    r"(?i)(?:^|_)(?:env(?:iron(?:ment)?)?|config(?:uration)?|settings)(?:$|_)",
+                    str(key),
+                )
+                and not isinstance(item, (bool, int, float))
+                and not (key == "environment" and parent == "native_device_consumption")
+            )
+        }
+
+    for key in (
+        "errors",
+        "original_failure",
+        "diagnostic_failures",
+        "cleanup_failures",
+    ):
+        if key in probe:
+            retained[key] = probe[key]
+    retained = record(project(retained))
+    if probe.get("system") == "mrboom" and probe.get("backend") == "libretro":
+        # This disposable launch selects the generated config with no appends.
+        # Admit the original ordered stack, never arbitrary configuration paths.
+        timing = probe.get("session_timing")
+        inspection = timing.get("inspection") if isinstance(timing, dict) else None
+        expected = ["/userdata/system/configs/retroarch/retroarchcustom.cfg"]
+        if isinstance(inspection, dict) and inspection.get("config_files") == expected:
+            retained_timing = record(retained["session_timing"])
+            retained_inspection = record(retained_timing["inspection"])
+            retained_inspection["config_files"] = inspection["config_files"]
+            retained_timing["inspection"] = retained_inspection
+            retained["session_timing"] = retained_timing
+    elif probe.get("system") == "xbox" and probe.get("backend") == "xemu":
+        _retain_xemu_config_paths(probe, retained)
     return retained
 
 
@@ -839,6 +1233,9 @@ class NativeCase:
     lobby_id: str | None = None
     container_id: str | None = None
     create_dispatched: bool = False
+    pulse_inspection: dict[str, object] | None = None
+    pulse_absence: dict[str, object] | None = None
+    pulse_exits: list[dict[str, object]] = field(default_factory=list)
     startup_resolved: bool = False
     gate_open: bool = False
     report: dict[str, object] | None = None
@@ -861,25 +1258,36 @@ class NativeCase:
     transport_expected: dict[str, object] = field(default_factory=dict)
     stock_game_stop_receipt: dict[str, object] | None = None
     interruption: str | None = None
+    canonical_id: str | None = None
+    reached_stages: list[str] = field(default_factory=list)
+    original_failure: dict[str, object] | None = None
+    diagnostic_failures: list[dict[str, object]] = field(default_factory=list)
+    blocked_reason: str | None = None
+    behavior_passed: bool = False
+    provider_observer: ProviderObservation | None = None
+    provider_settled: bool = False
 
 
 class Coordinator:
     """Own finite frontend/receiver transitions and independent bounded cleanup."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - Recovery shares time across separate coordinators.
         self,
         config: NativeConfig,
         transport: Transport,
         clock: Clock,
-        artifacts: Artifacts | _RetainedEvidence,
+        artifacts: Artifacts | RetainedEvidence,
         run_id: str,
+        *,
+        recovery_deadline: RecoveryDeadline | None = None,
     ) -> None:
         """Borrow lifecycle boundaries and own this run's observations."""
         self.config: NativeConfig
         self.transport: Transport
         self.clock: Clock
-        self.artifacts: Artifacts | _RetainedEvidence
+        self.artifacts: Artifacts | RetainedEvidence
         self.run_id: str
+        self._recovery_deadline: RecoveryDeadline | None = recovery_deadline
         self.config, self.transport, self.clock, self.artifacts, self.run_id = (
             config,
             transport,
@@ -887,7 +1295,11 @@ class Coordinator:
             artifacts,
             run_id,
         )
+        self.report_artifact_root: Path = artifacts.path
         self.wolf_id: str | None = None
+        self.service_health_observations: list[str] = []
+        self._pulse_samples: list[PulseSample] = []
+        self._previous_pulse_sample: PulseSample | None = None
         self.service_health: dict[str, object] = {}
         self.interrupted: str | None = None
         self.replay_selections: dict[str, dict[str, object]] = dict(
@@ -900,21 +1312,36 @@ class Coordinator:
         self.parent_input: dict[str, object] | None = None
         self.parent_input_evidence: str | None = None
         self.parent_input_environment: Mapping[str, str] = dict(os.environ)
+        self.context: RunContext | None = None
+        self.retention_snapshot: dict[str, object] | None = None
+        self.original_retention: dict[str, object] | None = None
+        self.original_retention_upload: dict[str, object] | None = None
+        self.active_definition: CaseDefinition | None = None
+        self.invocation_deadline = clock.now() + config.budgets.invocation
 
-    def selection_for(self, name: str) -> dict[str, object] | None:
-        """Resolve exactly one case's replay input, never reroll a failed selection."""
-        qualified = self.config.qualified_inputs.get(name)
-        counterpart = {
-            "psx-duckstation": "psx-duckstation-vulkan",
-            "psx-duckstation-vulkan": "psx-duckstation",
-        }.get(name, "")
-        return (
-            qualified.selection
-            if qualified is not None
-            else self.replay_selections.get(
-                name, self.replay_selections.get(counterpart, self.config.selection)
+    def selection_for(self, identifier: str) -> dict[str, object] | None:
+        """Resolve a canonical recipe's request without collapsing shared backends."""
+        definition = get_case(identifier)
+        if definition.probe != "emulator":
+            return None
+        qualified = self.config.qualified_inputs.get(definition.legacy_name)
+        if qualified is not None:
+            return qualified.selection
+        if identifier in self.replay_selections:
+            return self.replay_selections[identifier]
+        if definition.legacy_name in ("psx-duckstation", "psx-duckstation-vulkan"):
+            paired = next(
+                (
+                    selection
+                    for case_id, selection in self.replay_selections.items()
+                    if get_case(case_id).legacy_name
+                    in ("psx-duckstation", "psx-duckstation-vulkan")
+                ),
+                None,
             )
-        )
+            if paired is not None:
+                return paired
+        return self.config.selection
 
     def _qualified_case_row(
         self, path: Path, identity: CaseIdentity
@@ -923,7 +1350,9 @@ class Coordinator:
         report_bytes = read_private_artifact(path.parent / "report.json")
         report = record(json.loads(report_bytes))
         if (
-            report.get("status") != "passed"
+            report.get("schema") != _NATIVE_REPORT_SCHEMA
+            or report.get("status") not in ("passed", "failed", "visual review pending")
+            or report.get("cleanup_complete") is not True
             or report.get("image") != self.config.image
             or report.get("build_id") != self.config.build_id
             or report.get("publication_error")
@@ -935,7 +1364,7 @@ class Coordinator:
         rows = [
             record(row)
             for row in sequence(report.get("cases"))
-            if record(row).get("name") == identity.case
+            if record(row).get("legacy_name", record(row).get("name")) == identity.case
         ]
         if len(rows) != 1:
             msg = "Qualified case is missing or duplicated"
@@ -967,6 +1396,11 @@ class Coordinator:
     ) -> tuple[dict[str, object], dict[str, str]]:
         """Read retained artifacts and recover complete native proof."""
         captures = record(row.get("captures"))
+        relative = Path(text(row.get("artifact_directory")))
+        if relative.is_absolute() or ".." in relative.parts:
+            message = "Qualified artifacts escape their original case"
+            raise NativeError(message)
+        directory = path.parent / relative
         probe_name = identity.case + "-emulator-probe.json"
         if probe_name not in captures:
             msg = "Required qualified final emulator-probe capture missing"
@@ -977,13 +1411,13 @@ class Coordinator:
             if not re.fullmatch(r"[a-z0-9_-]+\.(json|png|log)", name):
                 msg = "Invalid qualified artifact identity"
                 raise NativeError(msg)
-            data = read_private_artifact(path.parent / name)
+            data = read_private_artifact(directory / name)
             if name.endswith(".png"):
                 png_identity(data)
             verified[name] = name
             if name == probe_name:
                 probe = record(json.loads(data))
-        if probe is None or sanitize(probe) != summary:
+        if probe is None or probe != summary:
             msg = "Qualified final probe differs from persisted summary"
             raise NativeError(msg)
         if emulator_case(identity.case).backend in (
@@ -1001,6 +1435,49 @@ class Coordinator:
             )
             raise NativeError(msg)
         return probe, verified
+
+    def _retired_qualification(
+        self,
+        path: Path,
+        identity: CaseIdentity,
+        row: dict[str, object],
+        summary: dict[str, object],
+        admitted: dict[str, object],
+    ) -> QualifiedInput:
+        """Admit only originally approved retired exact-input qualification."""
+        context = record(
+            json.loads(read_private_artifact(path.parent / "run-context.json"))
+        )
+        if (
+            admit_retired_report(
+                path=path.parent / "report.json", report=admitted, context=context
+            )
+            is None
+        ):
+            message = "Qualified retired evidence lacks original approval"
+            raise NativeError(message)
+        relative = Path(text(row.get("artifact_directory")))
+        if relative.is_absolute() or ".." in relative.parts:
+            message = "Qualified case escapes original evidence"
+            raise NativeError(message)
+        selection = read_reproduction_record(
+            path.parent / relative / (identity.case + "-selection.json")
+        )
+        if (
+            case_identity(
+                name=identity.case,
+                probe=summary,
+                image=self.config.image,
+                selection=self.config.image_selection,
+                build_id=self.config.build_id,
+            )
+            != identity
+            or selection.get("identity") != identity.media
+            or selection.get("system") != identity.system
+        ):
+            message = "Retired qualification differs from its original exact input"
+            raise NativeError(message)
+        return QualifiedInput(identity, selection, summary, str(path))
 
     def load_qualification(self, path: Path) -> QualifiedInput:
         """Revalidate a selected private proof and every retained evidence artifact.
@@ -1035,21 +1512,40 @@ class Coordinator:
         ):
             msg = "Selected stock backend inventory is incomplete"
             raise NativeError(msg)
+        report_path = path.parent / "report.json"
+        from batocera_gow.host.integration_report import validate_saved_run  # noqa: PLC0415 - saved admission reuses the coordinator for retained native proof.
+
+        admitted = validate_saved_run(report_path)
         row, summary = self._qualified_case_row(path, identity)
+        if (path.parent / "retention-completion.json").exists():
+            return self._retired_qualification(
+                path=path,
+                identity=identity,
+                row=row,
+                summary=summary,
+                admitted=admitted,
+            )
         probe, verified = self._qualified_probe(path, identity, row, summary)
         if identity.case == XENIA_CASE or (
             identity.case == XEMU_CASE
             and self.config.image_selection.display_backend == "stock-labwc"
         ):
-            _consume_review(
+            validate_retained_review(
                 report_path=path.parent / "original-report.json",
                 reviewed_path=path.parent / "report.json",
                 stock_inventory=self.config.inventory,
                 project_root=self.config.project_root,
             )
-        historical = self.make_case(identity.case)
+        relative = Path(text(row.get("artifact_directory")))
+        if relative.is_absolute() or ".." in relative.parts:
+            message = "Qualified case escapes original evidence"
+            raise NativeError(message)
+        directory = path.parent / relative
+        historical = NativeCase(
+            name=identity.case, case_id="", token="", payload={}, runner={}
+        )
         historical.report, historical.captures = probe, verified
-        historical.evidence_directory = path.parent
+        historical.evidence_directory = directory
         if (
             self.config.image_selection.display_backend == "stock-labwc"
             and identity.case
@@ -1064,7 +1560,7 @@ class Coordinator:
             historical.stock_game_stop_receipt = record(
                 json.loads(
                     read_private_artifact(
-                        path.parent / (identity.case + "-stock-game-stop-receipt.json")
+                        directory / (identity.case + "-stock-game-stop-receipt.json")
                     )
                 )
             )
@@ -1082,7 +1578,7 @@ class Coordinator:
             msg = "Qualification identity differs from observed inputs"
             raise NativeError(msg)
         selection = read_reproduction_record(
-            path.parent / (identity.case + "-selection.json")
+            directory / (identity.case + "-selection.json")
         )
         if (
             selection.get("identity") != identity.media
@@ -1091,6 +1587,60 @@ class Coordinator:
             msg = "Qualified replay identity differs"
             raise NativeError(msg)
         return QualifiedInput(identity, selection, probe, str(path))
+
+    def _original_retention_request(
+        self,
+        case: NativeCase,
+        request: dict[str, object],
+    ) -> dict[str, object] | None:
+        """Carry original saved authority, never a freshly relabeled observation."""
+        original = self.original_retention
+        if original is None and self.context is not None:
+            matches = [
+                record(value)
+                for value in sequence(self.context.state.get("retention_originals", []))
+                if record(value).get("case_id") == case.case_id
+            ]
+            if len(matches) > 1:
+                message = "Original resource authority is ambiguous"
+                raise NativeError(message)
+            original = matches[0] if matches else None
+        if original is None or not isinstance(original.get("target_identity"), dict):
+            return None
+        keys = (
+            "case_id",
+            "token",
+            "pin",
+            "root_pin",
+            "image",
+            "build_id",
+            "host_root",
+            "target_kind",
+            "target",
+        )
+        if any(original.get(key) != request.get(key) for key in keys):
+            message = "Original resource authority differs from its saved request"
+            raise NativeError(message)
+        return original
+
+    def _retention_upload_request(self, case: NativeCase) -> dict[str, object] | None:
+        """Keep allocation and completed-upload facts as distinct original epochs."""
+        if self.original_retention_upload is not None:
+            return self.original_retention_upload
+        if self.context is None:
+            return None
+        snapshot = self.context.state.get("retention_snapshot")
+        if not isinstance(snapshot, dict):
+            return None
+        owners = [
+            record(value)
+            for value in record(self.context.state.get("owned_requests")).values()
+            if record(value).get("case_id") == case.case_id
+        ]
+        if len(owners) > 1:
+            message = "Original upload authority is ambiguous"
+            raise NativeError(message)
+        return {"request": owners[0], "snapshot": snapshot} if owners else None
 
     def base(self, action: str, case: NativeCase | None = None) -> dict[str, object]:
         """Assemble only required request fields, never the host environment."""
@@ -1104,12 +1654,23 @@ class Coordinator:
             "stock_sha256": c.stock_sha256,
             "build_id": c.build_id,
             **c.image_selection.record(),
+            "target_kind": c.target_kind,
+            "target": c.target,
+            "target_identity": dict(c.target_identity)
+            if c.target_identity is not None
+            else None,
+            "local_namespace": c.local_namespace,
+            "image_byte_limit": c.image_byte_limit,
+            "image_entry_limit": max(262144, len(c.inventory) * 2),
             "host_root": c.host_root,
             "local_root": c.local_root,
             "uid": c.uid,
             "gid": c.gid,
             "profile": c.profile,
             "root_pin": self.preflight.get("root_pin"),
+            "execution_mode": c.execution_mode,
+            "development_snapshot": c.development_snapshot,
+            "development_mounts": list(c.development_mounts),
         }
         result["render_node"] = c.render_node
         result["content_roots"] = (
@@ -1127,7 +1688,15 @@ class Coordinator:
                 runner=case.runner,
                 lobby_pin=case.payload.get("pin"),
                 startup_resolved=case.startup_resolved or not case.create_dispatched,
+                canonical_id=case.canonical_id,
             )
+            if action != "retention_inspect":
+                original = self._original_retention_request(case, result)
+                if original is not None:
+                    result["retention_original"] = original
+                    upload = self._retention_upload_request(case)
+                    if upload is not None:
+                        result["retention_upload"] = upload
             if (
                 case.name == "frontend"
                 and c.image_selection.display_backend == "stock-labwc"
@@ -1143,6 +1712,342 @@ class Coordinator:
                 )
         return result
 
+    def _publish_artifact(self, name: str, data: bytes) -> None:
+        """Stop new cases on local evidence failure without suppressing cleanup."""
+        try:
+            self.artifacts.put(name, data)
+        except (NativeError, OSError, ValueError):
+            self.interrupted = "Private evidence publication failed"
+            if self.cases:
+                self.cases[-1].interruption = self.interrupted
+            raise
+
+    def _exchange_evidence(
+        self,
+        action: str,
+        *,
+        failed: bool,
+        case: NativeCase | None,
+    ) -> dict[str, object]:
+        """Retain attributed original protocol/error bytes before another call."""
+        captured = getattr(self.transport, "last_exchange", None)
+        if not isinstance(captured, Exchange):
+            return {}
+        facts = dict(captured.facts)
+        if not failed and not captured.stderr:
+            return facts
+        prefix = "operation-" + str(len(self.timings)).zfill(6)
+        prefix += "-failed" if failed else "-observed"
+        references: dict[str, str] = {}
+        failures: list[dict[str, object]] = []
+        for stream, payload in (
+            ("stdout", captured.stdout if failed else b""),
+            ("stderr", captured.stderr),
+        ):
+            if not payload:
+                continue
+            name = prefix + "-" + stream + ".log"
+            try:
+                self._publish_artifact(name, payload)
+                references[stream] = name
+            except (NativeError, OSError, ValueError) as error:
+                failures.append(
+                    failure_record(
+                        "retain-protocol-" + stream,
+                        error,
+                        {"operation": action, "source_role": "owned-native-helper"},
+                    )
+                )
+        facts.update(artifacts=references, retention_failures=failures)
+        try:
+            self._publish_artifact(
+                prefix + "-process.json",
+                json.dumps(facts, sort_keys=True).encode() + b"\n",
+            )
+        except (NativeError, OSError, ValueError) as error:
+            failures.append(failure_record("retain-protocol-process", error))
+        if case is not None:
+            case.diagnostic_failures.extend(failures)
+        return facts
+
+    def _adopt_local_namespace(self, result: dict[str, object]) -> None:
+        """Keep original returned authority before fallible evidence publication."""
+        namespace = record(result.get("local_namespace"))
+        if (
+            self.config.target_kind != "local"
+            or {**namespace, "pin": None} != self.config.local_namespace
+            or not isinstance(namespace.get("pin"), dict)
+            or result.get("effective_identity") != {"uid": 0, "gid": 0}
+        ):
+            message = "Local allocation did not return its original root pin"
+            raise NativeError(message)
+        self.config = replace(self.config, local_namespace=namespace)
+        if self.context is not None:
+            self.context.state["local_namespace"] = namespace
+            self.context.state["local_effective_identity"] = result[
+                "effective_identity"
+            ]
+            self.context.state["configuration"] = self.config.context_record()
+
+    def _remember_retention_resources(self, case: NativeCase) -> None:
+        """Commit bounded original pins before mutable resource claims disappear."""
+        if self.context is None or not case.pin:
+            return
+        originals = sequence(self.context.state.get("retention_originals", []))
+        if len(originals) >= _MAX_RETENTION_RESOURCES:
+            message = "Original retention resource inventory exceeds its bound"
+            raise NativeError(message)
+        original = self.base("retention_inspect", case)
+        original["retention_snapshot"] = self.retention_snapshot
+        original["target_identity"] = self.preflight.get(
+            "retention_target_identity",
+            original.get("target_identity"),
+        )
+        shared = self.preflight.get("wolf_id")
+        if not shared:
+            original["local_root"] = original["host_root"]
+        original["retention_resources"] = {
+            "containers": [case.container_id] if case.container_id else [],
+            "lobbies": [case.lobby_id] if case.lobby_id else [],
+            "development_snapshot": self.config.development_snapshot,
+            "shared_container": shared,
+        }
+        previous = next(
+            (
+                record(value)
+                for value in originals
+                if record(value).get("case_id") == case.case_id
+            ),
+            None,
+        )
+        if previous is not None:
+            for key in (
+                "case_id",
+                "token",
+                "pin",
+                "root_pin",
+                "image",
+                "build_id",
+                "host_root",
+                "target_identity",
+            ):
+                if previous.get(key) != original.get(key):
+                    message = "Original retention resource identity changed"
+                    raise NativeError(message)
+            resources = record(original["retention_resources"])
+            old_resources = record(previous.get("retention_resources"))
+            for key in ("containers", "lobbies"):
+                resources[key] = sorted(
+                    {
+                        text(value)
+                        for value in (
+                            *sequence(old_resources.get(key)),
+                            *sequence(resources[key]),
+                        )
+                    }
+                )
+            originals = [
+                value
+                for value in originals
+                if record(value).get("case_id") != case.case_id
+            ]
+        originals.append(original)
+        self.context.state["retention_originals"] = originals
+        self.context.commit()
+
+    def retention_pass(self) -> list[dict[str, object]]:
+        """Reconcile owned diagnostics only within this current authorized target."""
+        if not isinstance(self.artifacts, Artifacts):
+            message = "Retention requires the actual private artifact owner"
+            raise NativeError(message)
+        return workflow_retention(
+            artifacts=self.artifacts,
+            project_root=self.config.project_root,
+            environment=os.environ,
+            request=self.transport.request,
+            target=self.config.target,
+            target_kind=self.config.target_kind,
+            host_root=self.config.host_root,
+        )
+
+    def _checkpoint_call(
+        self,
+        *,
+        action: str,
+        request: dict[str, object],
+        facts: dict[str, object],
+        case: NativeCase | None,
+        cleanup_action: bool,
+    ) -> tuple[dict[str, object] | None, str]:
+        """Save original resource requests before dispatching an effect."""
+        owners: dict[str, object] | None = None
+        role = ""
+        if self.context is not None:
+            if case is not None:
+                saved = self.context.state.setdefault("owned_requests", {})
+                if not isinstance(saved, dict):
+                    message = "Invalid foreground ownership context"
+                    raise NativeError(message)
+                owners = saved
+                role = (
+                    case.name
+                    if case.name
+                    in (
+                        "image-reservation",
+                        "image-transfer",
+                    )
+                    else "session-case"
+                )
+                owners[role] = {
+                    **request,
+                    "name": case.name,
+                    "canonical_id": case.canonical_id,
+                    "payload": case.payload,
+                    "create_dispatched": case.create_dispatched,
+                    "startup_resolved": case.startup_resolved,
+                    "transport_binding": case.transport_binding,
+                    "keyboard_binding": case.keyboard_binding,
+                    "configuration": self.config.context_record(),
+                }
+            try:
+                self.context.entered(
+                    action,
+                    stage=self.phase,
+                    case_id=case.canonical_id if case else None,
+                    facts=facts,
+                )
+            except (NativeError, OSError, ValueError) as error:
+                if not cleanup_action:
+                    raise
+                if case is not None:
+                    case.diagnostic_failures.append(
+                        failure_record("checkpoint-cleanup", error)
+                    )
+        return owners, role
+
+    def _adopt_call_result(
+        self,
+        action: str,
+        result: dict[str, object],
+        case: NativeCase | None,
+        owners: dict[str, object] | None,
+        role: str,
+    ) -> None:
+        """Adopt returned capabilities before fallible local evidence publication."""
+        # Adopt returned capabilities before any fallible local publication.
+        if action == "image_local_root_create":
+            self._adopt_local_namespace(result)
+        if action == "image_development_freeze" and isinstance(
+            result.get("retention_snapshot"), dict
+        ):
+            self.retention_snapshot = record(result["retention_snapshot"])
+            if self.context is not None:
+                self.context.state["retention_snapshot"] = self.retention_snapshot
+        if case is not None:
+            if action in ("allocate", "image_allocate"):
+                case.pin = record(result.get("pin"))
+            if action == "image_system_create":
+                case.container_id = text(result.get("container_id"))
+            if action == "create":
+                case.lobby_id = text(result.get("lobby_id"))
+            self._remember_retention_resources(case)
+            if owners is not None:
+                owner = record(owners[role])
+                owner.update(
+                    pin=case.pin,
+                    container_id=case.container_id,
+                    lobby_id=case.lobby_id,
+                )
+                owner["startup_resolved"] = case.startup_resolved
+                owners[role] = owner
+                if (
+                    action in ("remove_state", "image_remove_state")
+                    and result.get("removed") is True
+                ):
+                    del owners[role]
+
+    def _complete_call(
+        self,
+        *,
+        action: str,
+        deadline: float,
+        cleanup_action: bool,
+        case: NativeCase | None,
+        observed: dict[str, object],
+    ) -> None:
+        """Require timely retained evidence before completing the call checkpoint."""
+        self._require_call_deadline(
+            action, deadline, case, cleanup_action=cleanup_action
+        )
+        if observed.get("retention_failures") and not cleanup_action:
+            message = "Required private protocol output was not retained"
+            raise NativeError(message)
+        if self.context is not None:
+            try:
+                self.context.completed(action, observed)
+            except (NativeError, OSError, ValueError) as error:
+                if not cleanup_action:
+                    raise
+                if case is not None:
+                    case.diagnostic_failures.append(
+                        failure_record("checkpoint-cleanup", error)
+                    )
+
+    def _require_call_deadline(
+        self,
+        action: str,
+        deadline: float,
+        case: NativeCase | None,
+        *,
+        cleanup_action: bool,
+    ) -> None:
+        if self.clock.now() >= deadline:
+            if not cleanup_action and self.clock.now() >= self.invocation_deadline:
+                self.interrupted = "Foreground invocation deadline expired"
+                if case is not None:
+                    case.interruption = self.interrupted
+            raise NativeError("Deadline expired during " + action)
+
+    def _record_call_failure(
+        self,
+        action: str,
+        error: Exception,
+        facts: dict[str, object],
+        case: NativeCase | None,
+    ) -> None:
+        """Preserve original failures before secondary checkpoint errors."""
+        facts["process"] = self._exchange_evidence(
+            action,
+            failed=True,
+            case=case,
+        )
+        if (
+            isinstance(error, RequestError)
+            and record(error.facts["transport"]).get("control_lost") is True
+        ):
+            self.interrupted = "Native control stream settlement is unknown"
+            if case is not None:
+                case.interruption = self.interrupted
+        original = failure_record(action, error, facts)
+        if case is not None:
+            if case.original_failure is None:
+                case.original_failure = original
+            elif action == "collect" and self.phase.endswith(":cleanup"):
+                case.diagnostic_failures.append(original)
+        self._checkpoint_failure(action, error, facts)
+
+    def _checkpoint_failure(
+        self,
+        action: str,
+        error: Exception,
+        facts: dict[str, object] | None = None,
+    ) -> None:
+        if self.context is not None:
+            try:
+                self.context.failed(action, error, facts)
+            except (NativeError, OSError, ValueError) as secondary:
+                error.add_note("Failure checkpoint also failed: " + str(secondary))
+
     def call(
         self,
         action: str,
@@ -1150,24 +2055,101 @@ class Coordinator:
         case: NativeCase | None = None,
         **values: object,
     ) -> dict[str, object]:
-        """Enforce deadline boundaries before and after every external call."""
+        """Checkpoint ownership before effects; require independently settled I/O."""
+        cleanup_action = self.phase.endswith(":cleanup") or action in (
+            "revoke",
+            "stop_lobby",
+            "stop_container",
+            "remove_container",
+            "remove_state",
+            "image_remove_state",
+            "image_system_stop",
+            "image_system_cleanup",
+            "image_development_retire",
+            "image_local_root_remove",
+        )
         started = self.clock.now()
+        recovery = self._recovery_deadline
+        if recovery is not None:
+            if action == "collect" and deadline < recovery.expires_at:
+                recovery = RecoveryDeadline(deadline)
+            deadline = recovery.expires_at
+        elif not cleanup_action:
+            deadline = min(deadline, self.invocation_deadline)
         remaining = deadline - started
         if remaining <= 0:
+            if not cleanup_action and started >= self.invocation_deadline:
+                self.interrupted = "Foreground invocation deadline expired"
+                if case is not None:
+                    case.interruption = self.interrupted
             raise NativeError("Deadline expired before " + action)
-        duration = min(
-            remaining,
-            self.config.budgets.create
-            if action == "create"
-            else self.config.budgets.call,
-        )
+        duration = remaining
+        if recovery is None:
+            per_call = (
+                self.config.budgets.create
+                if action in ("create", "image_system_create")
+                else self.config.budgets.call
+            )
+            duration = min(remaining, per_call)
         request = self.base(action, case)
-        request.update(values, timeout=max(0.001, duration - min(0.5, duration / 10)))
+        request.update(values)
+        if recovery is None:
+            request["timeout"] = max(0.001, duration - min(0.5, duration / 10))
+        facts: dict[str, object] = {
+            "started": started,
+            "deadline": deadline,
+            "remaining": remaining,
+            "call_budget": duration,
+            "invocation_deadline": self.invocation_deadline,
+            "roles": {
+                "state": case.pin,
+                "container": case.container_id,
+                "lobby": case.lobby_id,
+            }
+            if case is not None
+            else {},
+        }
+        owners, role = self._checkpoint_call(
+            action=action,
+            request=request,
+            facts=facts,
+            case=case,
+            cleanup_action=cleanup_action,
+        )
         try:
-            result = self.transport.request(request, duration)
-            if self.clock.now() >= min(deadline, started + duration):
-                raise NativeError("Deadline expired during " + action)
-            return result
+            result = (
+                self.transport.request(request, duration)
+                if recovery is None
+                else recovery.request(self.transport, request)
+            )
+            call_deadline = (
+                deadline if recovery is not None else min(deadline, started + duration)
+            )
+            # A late response does not settle ownership. Timely capabilities
+            # must still be available for cleanup if local retention fails.
+            self._require_call_deadline(
+                action, call_deadline, case, cleanup_action=cleanup_action
+            )
+            self._adopt_call_result(
+                action=action,
+                result=result,
+                case=case,
+                owners=owners,
+                role=role,
+            )
+            observed = self._exchange_evidence(action, failed=False, case=case)
+            self._complete_call(
+                action=action,
+                deadline=call_deadline,
+                cleanup_action=cleanup_action,
+                case=case,
+                observed=observed,
+            )
+        except (NativeError, OSError, ValueError, InterruptedError) as error:
+            self._record_call_failure(
+                action=action, error=error, facts=facts, case=case
+            )
+            raise
         finally:
             self.timings.append(
                 {
@@ -1179,6 +2161,7 @@ class Coordinator:
                     "call_budget": duration,
                 }
             )
+        return result
 
     def _snapshot_rows(
         self, deadline: float, case: NativeCase | None
@@ -1191,35 +2174,41 @@ class Coordinator:
         lobbies = [record(v) for v in sequence(snapshot.get("lobbies"))]
         containers = [record(v) for v in sequence(snapshot.get("containers"))]
         health = record(snapshot.get("health"))
-        pulse_counts = [health.get(key) for key in ("pulse_sinks", "pulse_sources")]
+        transition = snapshot.get("pulse_transition")
+        if transition is not None:
+            self.artifacts.put(
+                "pulse-transition-" + uuid.uuid4().hex + ".json",
+                json.dumps(record(transition)).encode("utf-8") + b"\n",
+            )
+        observation = "service-health-" + uuid.uuid4().hex + ".json"
+        self.artifacts.put(observation, json.dumps(health).encode("utf-8") + b"\n")
+        origin = (
+            (self.artifacts.path / observation)
+            .relative_to(self.report_artifact_root)
+            .as_posix()
+        )
+        self.service_health_observations.append(origin)
         if (
-            health.get("wolf_id") != self.wolf_id
-            or not isinstance(health.get("wolf_started"), str)
-            or not health["wolf_started"]
-            or health.get("wolf_running") is not True
-            or health.get("pulse_socket") is not True
-            or any(type(count) is not int or count <= 0 for count in pulse_counts)
-            or (
-                self.service_health
-                and any(
-                    health.get(key) != self.service_health.get(key)
-                    for key in ("wolf_id", "wolf_started")
-                )
+            self.active_definition is not None
+            and self.active_definition.adapter == "session"
+        ):
+            phase = self.phase.removeprefix(self.active_definition.legacy_name + ":")
+            self._pulse_samples.append(PulseSample(phase, origin, health))
+        try:
+            require_service_health(health)
+        except AudioObservationError as error:
+            message = "Native Wolf/Pulse health or service identity failed"
+            raise NativeError(message) from error
+        if health.get("wolf_id") != self.wolf_id or (
+            self.service_health
+            and any(
+                health.get(key) != self.service_health.get(key)
+                for key in ("wolf_id", "wolf_started")
             )
         ):
             msg = "Native Wolf/Pulse health or service identity failed"
             raise NativeError(msg)
-        self.service_health = {
-            key: health[key]
-            for key in (
-                "wolf_id",
-                "wolf_started",
-                "wolf_running",
-                "pulse_socket",
-                "pulse_sinks",
-                "pulse_sources",
-            )
-        }
+        self.service_health = health
         return snapshot, lobbies, containers
 
     def _owned_containers(
@@ -1342,39 +2331,100 @@ class Coordinator:
             if enforce_ownership:
                 msg = "Owned native resource collision detected"
                 raise InterruptedError(msg)
+        if (
+            enforce_ownership
+            and case is not None
+            and owned_lobbies
+            and owned_containers
+            and owned_containers[0].get("running") is True
+        ):
+            try:
+                require_running_pulse_route(self.service_health, case.lobby_id)
+            except AudioObservationError as error:
+                self.interrupted = str(error)
+                raise InterruptedError(self.interrupted) from error
+        self._record_pulse_exit(case, owned_lobbies, owned_containers)
         return {"lobbies": owned_lobbies, "containers": owned_containers}
+
+    def _record_pulse_exit(
+        self,
+        case: NativeCase | None,
+        owned_lobbies: list[dict[str, object]],
+        owned_containers: list[dict[str, object]],
+    ) -> None:
+        """Retain exact Docker exit state from the paired Pulse snapshot."""
+        if (
+            case is not None
+            and self.phase == case.name + ":scenario"
+            and owned_lobbies
+            and owned_containers
+            and (actor := owned_containers[0]).get("running") is False
+            and actor.get("paused") is False
+            and actor.get("status") == "exited"
+        ):
+            case.pulse_exits.append(
+                {
+                    "origin": self.service_health_observations[-1],
+                    "lobby_id": owned_lobbies[0]["id"],
+                    "container_id": actor["id"],
+                    "running": actor["running"],
+                    "paused": actor["paused"],
+                    "status": actor["status"],
+                }
+            )
 
     def _validate_case_requirements(self, name: str) -> None:
         """Refuse unavailable selected-case dependencies before creating identities."""
         if name not in ("frontend", "receivers"):
             emulator_case(name)
-        if name == XENIA_CASE and self.config.windows_sdl_probe is None:
-            msg = (
-                "Selected Xenia case requires an explicitly supplied "
-                "Windows SDL observer"
-            )
-            raise NativeError(msg)
         if self.config.roots is None and name not in (
             "frontend",
             "receivers",
             "mrboom-mrboom",
         ):
             msg = "External media roots are required for the selected emulator"
-            raise NativeError(msg)
+            raise MediaError(msg)
+
+    def _configure_case_options(
+        self,
+        options: dict[str, object],
+        definition: CaseDefinition,
+    ) -> None:
+        """Declare bounded source logs and the fixed installed dispatcher command."""
+        c = self.config
+        if definition.source_log_directories:
+            host = options["HostConfig"]
+            if not isinstance(host, dict):
+                message = "Invalid case host configuration"
+                raise NativeError(message)
+            host["Tmpfs"] = {
+                str(SOURCE_LOG_ROOT): (
+                    f"rw,noexec,nosuid,nodev,size={SOURCE_LOG_BYTES},"
+                    f"uid={c.uid},gid={c.gid},mode=0700"
+                ),
+            }
+        options["Cmd"] = native_session_command(definition.id)
 
     def make_case(self, name: str) -> NativeCase:
         """Use independent homes and collision-resistant capability identities."""
+        if not self.config.session_required:
+            message = "Image-only admission cannot create a session case"
+            raise NativeError(message)
         self._validate_case_requirements(name)
         c = self.config
-        case_id = self.run_id + "-" + name
+        case_id = self.run_id + "-" + str(len(self.cases) + 1).zfill(3) + "-" + name
         token = uuid.uuid4().hex + uuid.uuid4().hex
         env = [
             "LANG=en_US.UTF-8",
             "LC_ALL=en_US.UTF-8",
+            "GOW_DEBUG=" + c.debug,
+            "GOW_INTEGRATION_MODE=" + c.execution_mode,
             "GOW_NATIVE_RESULTS=/home/retro/.native-evidence",
             "GOW_NATIVE_LEASE=/home/retro/.native-control/lease",
             "GOW_NATIVE_FRONTEND_TIMEOUT=" + str(c.budgets.scenario),
         ]
+        if c.development_snapshot is not None:
+            env.append("GOW_DEVELOPMENT_SNAPSHOT=" + c.development_snapshot)
         if (
             name == "frontend"
             and c.image_selection.display_backend == "stock-labwc"
@@ -1400,11 +2450,13 @@ class Coordinator:
                 "CapAdd": ["NET_ADMIN", "SYS_NICE", "SYS_PTRACE"],
             },
         }
+        definition = self.active_definition
+        if definition is None:
+            message = "Resolved integration recipe required before allocation"
+            raise NativeError(message)
+        self._configure_case_options(options, definition)
         if name == "receivers":
-            options["Cmd"] = [
-                "/usr/bin/python3",
-                "/opt/gow-full-x86/transport_probe.py",
-            ]
+            # Scenario selection is owned by the installed shared dispatcher.
             env.extend(
                 [
                     "GOW_INPUT_TRIAL_RESULTS=/home/retro/.native-evidence",
@@ -1424,15 +2476,11 @@ class Coordinator:
             if c.receiver_case is not None:
                 env.append("GOW_INPUT_TRIAL_CASE=" + c.receiver_case)
         if any(case.identifier == name for case in EMULATOR_CASES):
-            options["Cmd"] = [
-                "/usr/bin/python3",
-                "/opt/gow-full-x86/emulator_probe.py",
-            ]
             env.append("GOW_EMULATOR_NEGATIVE_CONTROL=" + c.negative_control)
             env.append("GOW_EMULATOR_CASE=" + name)
             if name == "mrboom-mrboom":
                 env.append("GOW_MRBOOM_DISPLAY=" + c.mrboom_display)
-            if self.selection_for(name) is not None:
+            if self.selection_for(definition.id) is not None:
                 env.append("GOW_EMULATOR_REPRODUCE=1")
         runner: dict[str, object] = {
             "type": "docker",
@@ -1442,7 +2490,11 @@ class Coordinator:
                 c.roots.wolf_mounts()
                 if c.roots is not None and name != "mrboom-mrboom"
                 else []
-            ),
+            )
+            + [
+                mount["source"] + ":" + mount["destination"] + ":ro"
+                for mount in c.development_mounts
+            ],
             "devices": ["/dev/uinput:/dev/uinput:rwm"],
             "env": env,
             "ports": [],
@@ -1468,11 +2520,12 @@ class Coordinator:
             "client_settings": {"run_uid": c.uid, "run_gid": c.gid},
         }
         return NativeCase(
-            name,
-            case_id,
-            token,
-            payload,
-            runner,
+            name=name,
+            case_id=case_id,
+            token=token,
+            payload=payload,
+            runner=runner,
+            canonical_id=definition.id,
         )
 
     def _validate_container_process(
@@ -1484,19 +2537,10 @@ class Coordinator:
             record(container.get("HostConfig")),
         )
         state = record(container.get("State"))
-        expected_command = (
-            ["/opt/gow-full-x86/frontend.sh"]
-            if case.name == "frontend"
-            else [
-                "/usr/bin/python3",
-                "/opt/gow-full-x86/"
-                + (
-                    "emulator_probe.py"
-                    if any(item.identifier == case.name for item in EMULATOR_CASES)
-                    else "transport_probe.py"
-                ),
-            ]
-        )
+        if case.canonical_id is None:
+            message = "Canonical integration recipe missing"
+            raise NativeError(message)
+        expected_command = native_session_command(case.canonical_id)
         if (
             config.get("Entrypoint") != ENTRYPOINT
             or config.get("Cmd") != expected_command
@@ -1505,6 +2549,14 @@ class Coordinator:
         ):
             msg = "Effective image/command/supervisor mismatch"
             raise NativeError(msg)
+        debug_entries = [
+            value
+            for value in sequence(config.get("Env", []))
+            if text(value).startswith("GOW_DEBUG=")
+        ]
+        if debug_entries != ["GOW_DEBUG=" + self.config.debug]:
+            message = "Effective container debug policy differs from selection"
+            raise NativeError(message)
         added_caps = [
             text(v).removeprefix("CAP_") for v in sequence(host.get("CapAdd"))
         ]
@@ -1521,16 +2573,13 @@ class Coordinator:
             msg = "Effective namespace/capability/seccomp/shared-memory mismatch"
             raise NativeError(msg)
 
-    def _validate_container_mounts(  # noqa: C901 - independently refuse every effective mount mismatch.
+    def _validate_content_mounts(
         self,
         case: NativeCase,
-        container: dict[str, object],
+        mounts: list[EffectiveMount],
         inspection: dict[str, object],
     ) -> None:
-        """Require exact homes and read-only content without source shadows."""
-        mounts = [
-            EffectiveMount.from_docker(v) for v in sequence(container.get("Mounts"))
-        ]
+        """Keep shipped content unshadowed and external content read-only."""
         if case.name == "mrboom-mrboom" or self.config.roots is None:
             if inspection.get("content_roots") is not None or any(
                 Path(mount.destination).is_relative_to("/home/retro/userdata/roms")
@@ -1544,6 +2593,23 @@ class Coordinator:
             ContentRoots(
                 text(canonical_roots.get("roms")), text(canonical_roots.get("bios"))
             ).validate_mounts(mounts)
+
+    def _validate_container_mounts(  # noqa: C901 - independently refuse every effective mount mismatch.
+        self,
+        case: NativeCase,
+        container: dict[str, object],
+        inspection: dict[str, object],
+    ) -> None:
+        """Require exact homes and read-only content without source shadows."""
+        mounts = [
+            EffectiveMount.from_docker(v) for v in sequence(container.get("Mounts"))
+        ]
+        validate_development_mounts(
+            mounts=[record(value) for value in sequence(container.get("Mounts"))],
+            expected=self.config.development_mounts,
+            mode=self.config.execution_mode,
+        )
+        self._validate_content_mounts(case=case, mounts=mounts, inspection=inspection)
         home = str(Path(self.config.host_root) / "test-runs" / case.case_id)
         for destination, source in (
             ("/home/retro", home),
@@ -1570,6 +2636,29 @@ class Coordinator:
             raise NativeError(msg)
         for mount in mounts:
             destination = mount.destination.rstrip("/")
+            if any(
+                item["destination"] == destination
+                for item in self.config.development_mounts
+            ):
+                continue
+            if destination == str(SOURCE_LOG_ROOT):
+                expected = self.active_definition
+                declared = record(record(container.get("HostConfig")).get("Tmpfs", {}))
+                options = declared.get(str(SOURCE_LOG_ROOT))
+                if (
+                    expected is None
+                    or not expected.source_log_directories
+                    or mount.kind != "tmpfs"
+                    or mount.writable is not True
+                    or options
+                    != (
+                        f"rw,noexec,nosuid,nodev,size={SOURCE_LOG_BYTES},"
+                        f"uid={self.config.uid},gid={self.config.gid},mode=0700"
+                    )
+                ):
+                    message = "Original source logs lack their admitted bounded tmpfs"
+                    raise NativeError(message)
+                continue
             if destination in (
                 "/home/retro",
                 "/run/udev",
@@ -1802,6 +2891,8 @@ class Coordinator:
         self._validate_container_mounts(case, container, inspection)
         self._validate_container_environment(case, config)
         self._validate_container_devices(host)
+        if case.pulse_inspection is None:
+            self._capture_pulse_inspection(case, container)
         integrity = self.call(
             "integrity", deadline, case, inventory=self.config.inventory
         )
@@ -1827,6 +2918,43 @@ class Coordinator:
             ],
             "packaged_integrity": integrity,
         }
+
+    def _capture_pulse_inspection(
+        self, case: NativeCase, container: dict[str, object]
+    ) -> None:
+        """Retain the owned container's actual Pulse configuration and bind."""
+        target = Path(text(self.preflight.get("runtime_local"))) / "pulse-socket"
+        mounts = [
+            {key: mount.get(key) for key in ("Source", "Destination", "Type")}
+            for value in sequence(container.get("Mounts"))
+            if (mount := record(value)).get("Destination") == str(target)
+        ]
+        config = record(container.get("Config"))
+        environment = [
+            value
+            for value in sequence(config.get("Env"))
+            if text(value).partition("=")[0]
+            in ("PULSE_SERVER", "PULSE_SINK", "PULSE_SOURCE")
+        ]
+        observation = {
+            "container_id": container.get("Id"),
+            "lobby_id": case.lobby_id,
+            "environment": environment,
+            "mounts": mounts,
+            "origin": self.service_health_observations[-1],
+        }
+        case.pulse_inspection = observation
+        try:
+            require_inspected_pulse_route(
+                proof=observation,
+                health=self.service_health,
+                preflight=self.preflight,
+                identities=(case.lobby_id, case.container_id),
+            )
+        except AudioObservationError as error:
+            message = "Pulse route is unproven for the inspected owned container"
+            self.interrupted = message
+            raise InterruptedError(message) from error
 
     def _retain_startup_observation(
         self, case: NativeCase, response: dict[str, object]
@@ -1855,24 +2983,63 @@ class Coordinator:
                     "Native startup failed: " + ", ".join(text(code) for code in codes)
                 )
 
+    def _retain_replay_media_failure(
+        self, case: NativeCase, probe: dict[str, object]
+    ) -> None:
+        """Prefer attributable consuming-context refusal over host follow-on errors."""
+        if (
+            case.canonical_id is None
+            or self.selection_for(case.canonical_id) is None
+            or probe.get("status") != "failed"
+            or "media" in probe
+            or "media_consumption" in probe
+        ):
+            return
+        selected_case = next(
+            (item for item in EMULATOR_CASES if item.identifier == case.name), None
+        )
+        if selected_case is None or not self._emulator_identity_matches(
+            probe, selected_case, control=self.config.negative_control
+        ):
+            return
+        failure = probe.get("original_failure")
+        observation = probe.get("failure_observation")
+        if (
+            not isinstance(failure, dict)
+            or failure.get("class") != "MediaError"
+            or failure.get("operation") != "media-selection"
+            or not isinstance(observation, dict)
+            or observation.get("boundary") != "media-selection"
+            or observation.get("category") != "media"
+        ):
+            return
+        if case.original_failure is not None and case.original_failure != failure:
+            case.diagnostic_failures.append(case.original_failure)
+        case.original_failure = failure
+
     def _retained_json_bytes(
         self, case: NativeCase, name: str, report_name: str, data: bytes
     ) -> bytes:
-        """Update raw report state before sanitizing selected JSON for retention."""
+        """Project structured reports privately without dumping raw configuration."""
         value = record(json.loads(data))
         if name == report_name:
             case.report = value
+            if name == "emulator-probe.json":
+                self._retain_replay_media_failure(case, value)
+                return (
+                    json.dumps(_private_probe_evidence(value), sort_keys=True).encode()
+                    + b"\n"
+                )
         if name == "native-transport-consumers.json":
             case.transport_consumers = value
-        # Selected paths belong only in ticket01's private record.
-        if name == "selection.json":
-            return data
-        retained = (
-            selected_probe_evidence(value)
-            if name == "emulator-probe.json"
-            else sanitize(value)
-        )
-        return json.dumps(retained, indent=2, sort_keys=True).encode() + b"\n"
+        # Separate required child/transport bytes retain their original encoding.
+        if name == "integration-manifest.json":
+            admit_manifest_case(
+                value,
+                get_case(text(case.canonical_id)),
+                self.config.image_selection,
+            )
+        return data
 
     def _validate_capture_geometry(self, data: bytes) -> None:
         """Keep native capture dimensions tied to the immutable producer mode."""
@@ -1906,76 +3073,32 @@ class Coordinator:
             msg = "Published source evidence identity changed"
             raise NativeError(msg)
         case.source_bytes[key] = data
+        # Structured producer reports pass the privacy projection before disk.
+        # Required raw child streams and independent root receipts stay exact.
+        retained = (
+            self._retained_json_bytes(case, name, report_name, data)
+            if name == report_name
+            else data
+        )
+        if key not in case.captures:
+            self._publish_artifact(key, retained)
+            case.captures[key] = key
         if name == "native-transport-consumers.json":
             raw_key = case.name + "-native-transport-consumers-raw.json"
             if raw_key not in case.captures:
                 self.artifacts.put(raw_key, data)
                 case.captures[raw_key] = raw_key
-        if name.endswith(".json"):
-            data = self._retained_json_bytes(case, name, report_name, data)
-        elif name.endswith(".png"):
+        if name.endswith(".json") and name != report_name:
+            self._retained_json_bytes(case, name, report_name, data)
+        if name.endswith(".png"):
             self._validate_capture_geometry(data)
-        elif name.endswith(".log") and name not in TRANSPORT_STDERR_FILES:
-            data = str(sanitize(data.decode("utf-8"))).encode()
-        if key not in case.captures:
-            self.artifacts.put(key, data)
-            case.captures[key] = key
 
-    def collect(  # noqa: C901, PLR0912 - retain partial evidence while independently checking each required artifact.
-        self, case: NativeCase, deadline: float, *, diagnose_missing: bool = False
-    ) -> bool:
-        """Transfer sanitized diagnostics and complete selected proof before removal."""
-        report_name = (
-            "frontend-probe.json"
-            if case.name == "frontend"
-            else "emulator-probe.json"
-            if any(item.identifier == case.name for item in EMULATOR_CASES)
-            else "transport-probe.json"
-        )
-        captures = (
-            ["frontend-ready.png", "frontend-failure.png"]
-            if case.name == "frontend"
-            else [
-                "emulator-before-exit.png",
-                "emulator-failure.png",
-                "selection.json",
-                *(() if case.name == XENIA_CASE else EMULATOR_BOUNDARY_FILES),
-            ]
-            if any(item.identifier == case.name for item in EMULATOR_CASES)
-            else [*[name + ".png" for name in RECEIVER_CASES], "receiver-failure.png"]
-        )
-        if case.name == "xbox360-xenia-canary":
-            captures.extend(
-                [
-                    *(
-                        "xenia-" + phase + "-" + name
-                        for phase in ("fresh", "cold")
-                        for name in EMULATOR_BOUNDARY_FILES
-                    ),
-                    "xenia-fresh-before-input.png",
-                    "xenia-fresh-after-input.png",
-                    "xenia-cold-before-input.png",
-                    "xenia-cold-after-input.png",
-                    "xenia-cold-emulator-before-exit.png",
-                    "xenia-fresh-windows-observer.json",
-                    "xenia-cold-windows-observer.json",
-                    "xenia-fresh-launcher-private.json",
-                    "xenia-cold-launcher-private.json",
-                    "xenia-first-use-private.json",
-                ]
-            )
-            captures.extend(
-                [
-                    "emulator-failure-selected.png",
-                    "xenia-failure-captures.json",
-                    "xenia-failure-log-private.json",
-                    "xenia-failure-setup-leaf-private.json",
-                ]
-                if self.config.image_selection.display_backend == "xwayland-openbox"
-                else []
-            )
-        if case.name == "mrboom-mrboom":
-            captures.extend([*MRBOOM_CAPTURES, "mrboom-launcher-private.json"])
+    def _append_frontend_collection_files(
+        self,
+        case: NativeCase,
+        captures: list[str],
+    ) -> None:
+        """Append declared frontend and full receiver diagnostic artifacts."""
         if (
             case.name == "frontend"
             and self.config.image_selection.display_backend == "stock-labwc"
@@ -1997,7 +3120,111 @@ class Coordinator:
         if case.name == "receivers" and self.config.receiver_case is None:
             captures.append("native-transport-consumers.json")
             captures.extend(TRANSPORT_STDERR_FILES)
-        selected = ["startup.json", "selected.log", report_name, *captures]
+
+    def _append_emulator_collection_files(
+        self,
+        case: NativeCase,
+        captures: list[str],
+    ) -> None:
+        """Append bounded emulator, source-log and stock receipts."""
+        if (
+            self.active_definition is not None
+            and self.active_definition.source_log_directories
+        ):
+            captures.append("source-log-containment.json")
+            captures.append("duckstation-source-log-private.json")
+        if case.name in ("psx-duckstation", "psx-duckstation-vulkan"):
+            captures.append("duckstation-provider-actor.json")
+        if any(item.identifier == case.name for item in EMULATOR_CASES):
+            captures.append("launcher-output-private.json")
+            captures.extend(
+                (
+                    "retroarch-metadata-private.json",
+                    "duckstation-metadata-private.json",
+                    "xemu-metadata-private.json",
+                )
+            )
+        if case.name == "xbox360-xenia-canary":
+            captures.extend(
+                [
+                    *(
+                        "xenia-" + phase + "-" + name
+                        for phase in ("fresh", "cold")
+                        for name in EMULATOR_BOUNDARY_FILES
+                    ),
+                    "xenia-fresh-before-input.png",
+                    "xenia-fresh-after-input.png",
+                    "xenia-cold-before-input.png",
+                    "xenia-cold-after-input.png",
+                    "xenia-cold-emulator-before-exit.png",
+                    "xenia-fresh-windows-observer.json",
+                    "xenia-cold-windows-observer.json",
+                    "xenia-fresh-launcher-private.json",
+                    "xenia-cold-launcher-private.json",
+                    "xenia-first-use-private.json",
+                    "xenia-first-use-operation.json",
+                ]
+            )
+            captures.extend(
+                [
+                    "emulator-failure-selected.png",
+                    "xenia-failure-captures.json",
+                    "xenia-failure-log-private.json",
+                    "xenia-failure-setup-leaf-private.json",
+                ]
+                if self.config.image_selection.display_backend == "xwayland-openbox"
+                else []
+            )
+        if case.name == "mrboom-mrboom":
+            captures.extend([*MRBOOM_CAPTURES, "mrboom-launcher-private.json"])
+
+    def _collection_files(self, case: NativeCase) -> tuple[str, list[str]]:
+        """Declare the finite artifact inventory for this selected case and image."""
+        report_name = (
+            "frontend-probe.json"
+            if case.name == "frontend"
+            else "emulator-probe.json"
+            if any(item.identifier == case.name for item in EMULATOR_CASES)
+            else "transport-probe.json"
+        )
+        captures = (
+            ["frontend-ready.png", "frontend-failure.png"]
+            if case.name == "frontend"
+            else [
+                "emulator-before-exit.png",
+                "emulator-failure.png",
+                "selection.json",
+                *(("observed-selection.json",) if case.name == XENIA_CASE else ()),
+                *(() if case.name == XENIA_CASE else EMULATOR_BOUNDARY_FILES),
+            ]
+            if any(item.identifier == case.name for item in EMULATOR_CASES)
+            else [*[name + ".png" for name in RECEIVER_CASES], "receiver-failure.png"]
+        )
+        self._append_emulator_collection_files(case, captures)
+        self._append_frontend_collection_files(case, captures)
+        if case.canonical_id is not None:
+            captures.extend(
+                requirement.name
+                for requirement in get_case(case.canonical_id).evidence(
+                    self.config.image_selection
+                )
+                if requirement.name == "resolution-contract.json"
+                or requirement.name in XENIA_WINEBUS_EVIDENCE
+            )
+        selected = [
+            "startup.json",
+            "selected.log",
+            "integration-manifest.json",
+            report_name,
+            *captures,
+        ]
+        return report_name, selected
+
+    def collect(
+        self, case: NativeCase, deadline: float, *, diagnose_missing: bool = False
+    ) -> bool:
+        """Transfer sanitized diagnostics and complete selected proof before removal."""
+        report_name, selected = self._collection_files(case)
         response = self.call(
             "collect",
             deadline,
@@ -2010,6 +3237,16 @@ class Coordinator:
             self._retain_startup_observation(case, response)
         files = record(response.get("files"))
         failures: list[str] = []
+        acquisition_failures = sequence(response.get("collection_failures", []))
+        if len(acquisition_failures) > len(selected):
+            message = "Unbounded remote acquisition failure response"
+            raise NativeError(message)
+        for value in acquisition_failures:
+            acquisition = record(value)
+            if acquisition.get("name") not in selected:
+                message = "Unrequested remote acquisition failure returned"
+                raise NativeError(message)
+            case.diagnostic_failures.append(acquisition)
         for unavailable in sequence(response.get("unavailable", [])):
             if unavailable not in selected:
                 msg = "Unrequested remote evidence failure was returned"
@@ -2021,6 +3258,9 @@ class Coordinator:
             try:
                 self._retain_evidence_file(case, name, encoded, report_name, selected)
             except (NativeError, OSError, ValueError, binascii.Error) as error:
+                case.diagnostic_failures.append(
+                    failure_record("retain-selected-evidence", error, {"name": name})
+                )
                 # Keep arbitrary JSON/decoder payloads out of the public report.
                 failures.append(
                     str(error)
@@ -2029,31 +3269,47 @@ class Coordinator:
                 )
         failures.extend(self._retain_keyboard_observation(case, response))
         failures.extend(self._retain_transport_observation(case, response))
-        if response.get("stock_game_stop_receipt_failure") is True or (
-            case.name
-            in (
-                "mrboom-mrboom",
-                "psx-duckstation",
-                "psx-duckstation-vulkan",
-                "xbox360-xenia-canary",
-                "xbox-xemu",
+        failures.extend(
+            self._retain_stock_game_receipt(
+                case=case,
+                response=response,
+                report_received="emulator-probe.json" in files,
             )
-            and self.config.image_selection.display_backend == "stock-labwc"
-            and "emulator-probe.json" in files
-            and "stock_game_stop_receipt" not in response
-        ):
-            failures.append("Independent stock gameStop receipt unavailable")
-        if "stock_game_stop_receipt" in response:
-            if case.name not in (
-                "mrboom-mrboom",
-                "psx-duckstation",
-                "psx-duckstation-vulkan",
-                "xbox360-xenia-canary",
-                "xbox-xemu",
-            ):
+        )
+        if failures:
+            raise NativeError("; ".join(failures))
+        return "startup.json" in files
+
+    def _retain_stock_game_receipt(
+        self,
+        case: NativeCase,
+        response: dict[str, object],
+        *,
+        report_received: bool,
+    ) -> list[str]:
+        """Check fresh required receipts and retain available root observations."""
+        failure = response.get("stock_game_stop_receipt_failure")
+        if isinstance(failure, dict):
+            case.diagnostic_failures.append(record(failure))
+        available = "stock_game_stop_receipt" in response
+        receipt = record(response["stock_game_stop_receipt"]) if available else {}
+        applicable = (
+            self.config.image_selection.display_backend == "stock-labwc"
+            and case.name in STOCK_GAME_RECEIPT_CASES
+        )
+        missing = False
+        if applicable and report_received and case.report is not None:
+            definition = get_case(text(case.canonical_id))
+            required = required_stock_game_receipt_phases(definition, case.report)
+            missing = bool(required) and (
+                any(phase not in receipt for phase in required)
+                if case.name == XENIA_CASE
+                else not available
+            )
+        if available:
+            if case.name not in STOCK_GAME_RECEIPT_CASES:
                 msg = "Unexpected stock gameStop receipt for another case"
                 raise NativeError(msg)
-            receipt = record(response["stock_game_stop_receipt"])
             key = case.name + "-stock-game-stop-receipt.json"
             data = json.dumps(receipt, indent=2, sort_keys=True).encode() + b"\n"
             if case.stock_game_stop_receipt is not None and (
@@ -2065,9 +3321,11 @@ class Coordinator:
                 self.artifacts.put(key, data)
                 case.captures[key] = key
             case.stock_game_stop_receipt = receipt
-        if failures:
-            raise NativeError("; ".join(failures))
-        return "startup.json" in files
+        return (
+            ["Independent stock gameStop receipt unavailable"]
+            if failure is not None or missing
+            else []
+        )
 
     def _retain_keyboard_observation(
         self, case: NativeCase, response: dict[str, object]
@@ -2091,14 +3349,19 @@ class Coordinator:
             elif case.keyboard_observation is None:
                 case.keyboard_observation = observed
                 key = case.name + "-keyboard-root.json"
-                data = (
-                    json.dumps(sanitize(observed), sort_keys=True, indent=2).encode()
-                    + b"\n"
-                )
+                data = json.dumps(observed, sort_keys=True, indent=2).encode() + b"\n"
                 self.artifacts.put(key, data)
                 case.captures[key] = key
         if "keyboard_inspection_failure" in response:
             failures.append("Native keyboard independent root inspection refused")
+            failure = response["keyboard_inspection_failure"]
+            if isinstance(failure, dict):
+                case.diagnostic_failures.append(failure)
+                key = case.name + "-keyboard-inspection-failure.json"
+                data = json.dumps(failure, sort_keys=True).encode() + b"\n"
+                if key not in case.captures:
+                    self._publish_artifact(key, data)
+                    case.captures[key] = key
         return failures
 
     def _retain_transport_root_bytes(self, case: NativeCase, data: bytes) -> str:
@@ -2178,6 +3441,17 @@ class Coordinator:
                 )
         if "transport_inspection_failure" in response:
             failures.append("Independent root transport proof unavailable")
+            failure = response["transport_inspection_failure"]
+            if isinstance(failure, dict):
+                case.diagnostic_failures.append(failure)
+                prefix = case.name + "-transport-inspection-failure-"
+                data = json.dumps(failure, sort_keys=True).encode() + b"\n"
+                existing = [name for name in case.captures if name.startswith(prefix)]
+                if not any(case.source_bytes.get(name) == data for name in existing):
+                    key = prefix + str(len(existing)) + ".json"
+                    self._publish_artifact(key, data)
+                    case.source_bytes[key] = data
+                    case.captures[key] = key
         return failures
 
     def validate_xenia(
@@ -2470,7 +3744,7 @@ class Coordinator:
         expected_state = {
             "hdd": "/userdata/saves/xbox/xbox_hdd.qcow2",
             "eeprom": "/userdata/saves/xbox/xemu_eeprom.bin",
-            "config": "/userdata/system/configs/xemu/xemu.toml",
+            "config": _XEMU_CONFIG_PATH,
             "saves": "/userdata/saves/xbox",
             "cache": "/userdata/system/cache",
         }
@@ -3181,6 +4455,10 @@ class Coordinator:
             ):
                 msg = "Actual RetroArch/core version observation missing"
                 raise NativeError(msg)
+        elif selected_case.backend == "duckstation":
+            admit_source_log_settlement(
+                report, legacy=self.config.image_selection.release == "43.1"
+            )
         for key, path in identities:
             if backend.get(key) != path or path not in self.config.inventory:
                 msg = "Actual backend differs from inspected stock inventory"
@@ -3337,18 +4615,32 @@ class Coordinator:
         payload = base64.b64decode(text(observer.get("stdout_base64")), validate=True)
         state = record(observer.get("output_state"))
         code = observer.get("returncode")
+        # The original stream snapshot records byte counts, not the live sample's
+        # `available` flag. Require complete accounting against the decoded bytes.
+        size = len(payload)
+        counts = (
+            observer.get("bytes"),
+            state.get("observed_bytes"),
+            state.get("retained_bytes"),
+            state.get("snapshot_bytes"),
+        )
         if (
             observer.get("schema") != 1
             or observer.get("truncated") is not False
-            or observer.get("bytes") != len(payload)
-            or len(payload) > 1024 * 1024
+            or not 0 < size <= 1024 * 1024
+            or any(type(count) is not int or count != size for count in counts)
             or type(code) is not int
             or any(
                 state.get(key) is not False
-                for key in ("overflow", "read_failed", "cancelled", "truncated")
+                for key in (
+                    "overflow",
+                    "read_failed",
+                    "cancelled",
+                    "truncated",
+                    "draining",
+                )
             )
             or state.get("eof") is not True
-            or state.get("available") is not True
         ):
             msg = "Xenia real Windows observer capture is incomplete"
             raise NativeError(msg)
@@ -3624,6 +4916,16 @@ class Coordinator:
                 "root/consumer evidence"
             )
             raise NativeError(msg)
+        root_key = text(case.transport_observation.get("raw_path"))
+        if Path(root_key).name != root_key or case.captures.get(root_key) != root_key:
+            message = "Independent root transport original path differs"
+            raise NativeError(message)
+        root_raw = read_private_artifact(self.artifacts.path / root_key)
+        if len(root_raw) > MAX_TRANSPORT_PROOF_BYTES or json.loads(
+            root_raw
+        ) != case.transport_observation.get("receipt"):
+            message = "Independent root transport original bytes differ"
+            raise NativeError(message)
         case.transport_expected = self._transport_expected(case)
         case.transport_checks = validate_native_transport(
             {
@@ -3688,50 +4990,107 @@ class Coordinator:
                 msg = "Authenticated probe capture missing"
                 raise NativeError(msg)
 
-    def validate_report(self, case: NativeCase) -> None:  # noqa: C901 - validate each selected probe family without accepting partial proof.
+    def _validate_refusal_report(self, case: NativeCase) -> None:
+        """Require the declared fault and its separately retained refusal."""
+        report = case.report
+        if report is None:
+            message = "Refusal probe lacks its original report"
+            raise NativeError(message)
+        refusal = record(report.get("expected_refusal", {}))
+        fault = record(report.get("intentional_fault", {}))
+        if (
+            report.get("status") != "failed"
+            or refusal.get("status") != "observed"
+            or refusal.get("control") != self.config.negative_control
+            or fault.get("applied") is not True
+            or fault.get("control") != self.config.negative_control
+            or record(report.get("original_failure", {})).get("class")
+            != "TransitionError"
+            or record(report.get("cleanup", {})).get("status") != "passed"
+            or record(report.get("stock_integrity", {})).get("unchanged") is not True
+            or case.name + "-selected.log" not in case.captures
+        ):
+            message = "Declared refusal boundary was not independently retained"
+            raise NativeError(message)
+        if self.config.negative_control == "launcher-error":
+            if (
+                case.stock_game_stop_receipt is not None
+                or case.name + "-stock-game-stop-receipt.json" in case.captures
+            ):
+                message = "Stock launcher refusal unexpectedly reached gameStop"
+                raise NativeError(message)
+            admit_launcher_refusal(
+                probe=report,
+                selected=emulator_case(case.name),
+                selection=self.config.image_selection,
+                directory=case.evidence_directory or self.artifacts.path,
+                files=case.captures,
+            )
+
+    def _validate_media_absence(
+        self,
+        case: NativeCase,
+        report: dict[str, object],
+        selected_case: EmulatorCase,
+    ) -> None:
+        """Require truthful media absence with retained integrity and cleanup."""
+        if selected_case.system == "mrboom":
+            msg = "Shipped MrBoom is required and cannot be a media skip"
+            raise NativeError(msg)
+        if case.name in self.config.qualified_inputs:
+            msg = "Qualified exact-input execution cannot become a media skip"
+            raise NativeError(msg)
+        if (
+            report.get("reason") != "Skipped: no compatible mounted media"
+            or record(report.get("native_device_consumption")).get("status")
+            != "untested"
+            or record(report.get("cleanup")).get("status") != "passed"
+            or record(report.get("stock_integrity")).get("unchanged") is not True
+            or case.name + "-selected.log" not in case.captures
+        ):
+            msg = "Media absence must retain untested consumption and integrity"
+            raise NativeError(msg)
+
+    def _emulator_identity_matches(
+        self, report: dict[str, object], selected_case: EmulatorCase, *, control: str
+    ) -> bool:
+        """Bind a report to the exact consuming emulator recipe and image."""
+        return (
+            report.get("case") == selected_case.identifier
+            and report.get("system") == selected_case.system
+            and report.get("backend") == selected_case.backend
+            and report.get("core") == selected_case.core
+            and report.get("assertions") == "stock-native-observed-exit-v3"
+            and report.get("negative_control") == control
+            and report.get("image_selection") == self.config.image_selection.record()
+        )
+
+    def validate_report(self, case: NativeCase) -> None:
         """Require all independent assertions and their matching real captures."""
         report = case.report
+        if case.canonical_id is not None and self.config.negative_control != "none":
+            self._validate_refusal_report(case)
+            return
         selected_case = next(
             (item for item in EMULATOR_CASES if item.identifier == case.name), None
         )
         if (
             selected_case is not None
             and report is not None
-            and (
-                report.get("case") != selected_case.identifier
-                or report.get("system") != selected_case.system
-                or report.get("backend") != selected_case.backend
-                or report.get("core") != selected_case.core
-                or report.get("assertions") != "stock-native-observed-exit-v3"
-                or report.get("negative_control") != "none"
-                or report.get("image_selection") != self.config.image_selection.record()
+            and not self._emulator_identity_matches(
+                report, selected_case, control="none"
             )
         ):
             msg = "Emulator report differs from selected stock case"
-            raise NativeError(msg)
-        if case.name + "-selected.log" not in case.captures:
-            msg = "Required selected diagnostic log missing"
             raise NativeError(msg)
         if (
             selected_case is not None
             and report is not None
             and report.get("status") == "skipped-no-media"
         ):
-            if selected_case.system == "mrboom":
-                msg = "Shipped MrBoom is required and cannot be a media skip"
-                raise NativeError(msg)
-            if case.name in self.config.qualified_inputs:
-                msg = "Qualified exact-input execution cannot become a media skip"
-                raise NativeError(msg)
-            if (
-                report.get("reason") != "Skipped: no compatible mounted media"
-                or record(report.get("native_device_consumption")).get("status")
-                != "untested"
-                or record(report.get("cleanup")).get("status") != "passed"
-                or record(report.get("stock_integrity")).get("unchanged") is not True
-            ):
-                msg = "Media absence must retain untested consumption and integrity"
-                raise NativeError(msg)
+            self._validate_media_absence(
+                case=case, report=report, selected_case=selected_case
+            )
             return
         if report is None or report.get("status") != "passed":
             msg = "Native probe did not pass"
@@ -3746,7 +5105,6 @@ class Coordinator:
             expected = self._validate_emulator(case, report, selected_case)
         else:
             expected = self._validate_receivers(case, report)
-        self._validate_captures(case, expected)
         qualified = self.config.qualified_inputs.get(case.name)
         if (
             qualified is not None
@@ -3761,46 +5119,267 @@ class Coordinator:
         ):
             msg = "Expanded native result changed qualified input identity"
             raise NativeError(msg)
+        case.behavior_passed = True
+        if case.name + "-selected.log" not in case.captures:
+            message = "Required selected diagnostic log missing"
+            raise NativeError(message)
+        self._validate_captures(case, expected)
+        if selected_case is not None and selected_case.backend == "duckstation":
+            self._validate_provider(case, report)
 
-    def _seed_xenia_observer(self, case: NativeCase, deadline: float) -> None:
-        """Stage bounded selected Windows diagnostics before opening the gate."""
-        if case.name == "xbox360-xenia-canary":
-            observer = self.config.windows_sdl_probe
-            if observer is None:
-                msg = "Selected Xenia Windows observer missing"
-                raise NativeError(msg)
-            with observer.open("rb") as stream:
-                data = stream.read(4 * 1024 * 1024 + 1)
-            if len(data) > 4 * 1024 * 1024 or not data.startswith(b"MZ"):
-                msg = "Invalid bounded Windows SDL observer executable"
-                raise NativeError(msg)
-            with observer.with_name("xenia-first-use.exe").open("rb") as stream:
-                first_use = stream.read(1024 * 1024 + 1)
-            if len(first_use) > 1024 * 1024 or not first_use.startswith(b"MZ"):
-                msg = "Invalid bounded companion Xenia first-use executable"
-                raise NativeError(msg)
-            seeded = self.call(
-                "seed_windows_observer",
-                deadline,
-                case,
-                executable=base64.b64encode(data).decode("ascii"),
-                first_use=base64.b64encode(first_use).decode("ascii"),
+    def _validate_provider(self, case: NativeCase, report: dict[str, object]) -> None:
+        """Admit original private producer bytes through live and retained callers."""
+        name = case.name + "-duckstation-provider.json"
+        reference = case.captures.get(name)
+        if reference is None or case.evidence_directory is None:
+            message = "Required DuckStation provider evidence is missing"
+            raise NativeError(message)
+        proof = record(
+            json.loads(read_private_artifact(case.evidence_directory / reference))
+        )
+        prerequisites_name = case.name + "-provider-prerequisites.json"
+        prerequisites_ref = case.captures.get(prerequisites_name)
+        exchange_ref = case.captures.get(case.name + "-provider-observer-private.json")
+        if prerequisites_ref is None or exchange_ref is None:
+            message = "DuckStation provider prerequisite/transfer evidence is missing"
+            raise NativeError(message)
+        prerequisites = record(
+            json.loads(
+                read_private_artifact(
+                    case.evidence_directory / prerequisites_ref,
+                )
             )
-            if seeded.get("seeded") is not True:
-                msg = "Windows SDL observer was not staged"
-                raise NativeError(msg)
+        )
+        expected_device = record(prerequisites.get("device"))
+        if (
+            proof.get("selected_device")
+            != [expected_device.get("major"), expected_device.get("minor")]
+            or proof.get("source_roots") != prerequisites.get("sources")
+            or prerequisites.get("status") != "available"
+        ):
+            message = "DuckStation provider selected host device/source differs"
+            raise NativeError(message)
+        transferred = record(
+            json.loads(
+                read_private_artifact(
+                    case.evidence_directory / exchange_ref,
+                )
+            )
+        )
+        exchange_facts = record(transferred.get("exchange"))
+        if (
+            any(
+                exchange_facts.get(key) is not True
+                for key in (
+                    "payload_received",
+                    "exit_observed",
+                    "stdout_eof",
+                    "stderr_eof",
+                    "settled",
+                )
+            )
+            or exchange_facts.get("returncode") != 0
+            or exchange_facts.get("stdout_truncated") is not False
+            or "failure" in exchange_facts
+        ):
+            message = "DuckStation provider exchange did not settle completely"
+            raise NativeError(message)
+        original = record(
+            json.loads(
+                base64.b64decode(
+                    text(transferred.get("stdout_base64")),
+                    validate=True,
+                )
+            )
+        )
+        if original.get("ok") is not True or original.get("result") != proof:
+            message = "DuckStation provider differs from original transferred bytes"
+            raise NativeError(message)
+        for filename, key in (
+            ("duckstation-provider-actor.json", "receipt"),
+            ("emulator-before-chord.json", "boundary"),
+        ):
+            reference = case.captures.get(case.name + "-" + filename)
+            if reference is None or record(
+                json.loads(
+                    read_private_artifact(
+                        case.evidence_directory / reference,
+                    )
+                )
+            ) != proof.get(key):
+                message = "DuckStation provider original actor/boundary differs"
+                raise NativeError(message)
+        context = record(proof.get("context"))
+        if any(
+            context.get(key) != expected
+            for key, expected in (
+                ("case_id", case.case_id),
+                ("token", case.token),
+                ("container_id", case.container_id),
+                ("image", self.config.image),
+                ("build_id", self.config.build_id),
+            )
+        ):
+            message = "DuckStation provider origin differs from the owned case"
+            raise NativeError(message)
+        try:
+            validate_duckstation_provider(proof, report)
+            self._validate_provider_stock_ancestry(proof, report)
+        except NativeError as error:
+            case.diagnostic_failures.append(
+                failure_record("admit-renderer-provider", error)
+            )
+            raise
 
-    def _ready_case(self, case: NativeCase) -> None:
-        """Observe startup and recheck exact inputs before opening the gate."""
-        b = self.config.budgets
-        self.phase = case.name + ":startup"
-        deadline = self.clock.now() + b.startup
-        while True:
-            self.discover(deadline, case)
-            if case.container_id is not None and self.collect(case, deadline):
-                self.inspect(case, deadline)
-                break
-            self.pause(deadline)
+    @staticmethod
+    def _validate_provider_stock_ancestry(
+        proof: dict[str, object], report: dict[str, object]
+    ) -> None:
+        stock = record(record(report.get("termination_observation")).get("launcher"))
+        provider = record(record(proof.get("receipt")).get("launcher"))
+        supervisor = record(
+            record(report.get("source_log_supervision")).get("supervisor")
+        )
+        if (
+            provider.get("pid") != stock.get("pid")
+            or provider.get("start") != stock.get("start")
+            or provider.get("parent") != supervisor.get("pid")
+        ):
+            message = "DuckStation provider did not pin the supervised stock launcher"
+            raise NativeError(message)
+
+    def _start_provider(self, case: NativeCase) -> None:
+        """Start one foreground observer before create, with no input handshake."""
+        if case.name not in ("psx-duckstation", "psx-duckstation-vulkan"):
+            return
+        transport = self.transport
+        if not isinstance(transport, ProviderCommandTransport):
+            message = "Required renderer-provider host transport is unavailable"
+            raise MediaError(message)
+        duration = min(
+            self.config.budgets.create
+            + self.config.budgets.startup
+            + self.config.budgets.scenario,
+            self.invocation_deadline - self.clock.now(),
+        )
+        request = self.base("provider-observe", case)
+        request["timeout"] = duration
+        # Separate child ownership avoids last_exchange races. Host and target
+        # monotonic clocks are never subtracted from one another.
+        try:
+            case.provider_observer = ProviderObservation(
+                command=transport.observation_command(),
+                request=request,
+                deadline=time.monotonic() + duration,
+                control_prefix=transport.control_prefix(),
+            )
+        except ProviderError as error:
+            raise NativeError(str(error)) from error
+
+    def _retain_provider_output(
+        self,
+        *,
+        case: NativeCase,
+        result: ObservationResult,
+        name: str,
+    ) -> None:
+        """Publish original private bytes before any fallible proof reduction."""
+        private: dict[str, object] = {
+            "exchange": result["exchange"],
+            "stdout_base64": base64.b64encode(result["stdout"]).decode("ascii"),
+            "stderr_base64": base64.b64encode(result["stderr"]).decode("ascii"),
+        }
+        self._publish_artifact(
+            name,
+            json.dumps(private, sort_keys=True).encode() + b"\n",
+        )
+        case.captures[name] = name
+
+    def _settle_provider(self, case: NativeCase, *, abort: bool = False) -> None:
+        """Retain genuine coverage and independent child/EOF settlement facts."""
+        observer = case.provider_observer
+        if observer is None or case.provider_settled:
+            return
+        original: ProviderObservationError | None = None
+        try:
+            result = observer.finish(
+                abort=abort,
+                cleanup_timeout=min(5, self.config.budgets.cleanup),
+            )
+        except ProviderObservationError as error:
+            original = error
+            result = error.result
+        except ProviderError as error:
+            raise NativeError(str(error)) from error
+        if original is not None or result["exchange"].get("settled") is not True:
+            message = "Provider observer settlement is unresolved"
+            failure = original or ProviderObservationError(message, result)
+            self.interrupted = message
+            case.interruption = message
+            partial = (
+                "provider-observer-cleanup-partial-private.json"
+                if abort
+                else "provider-observer-partial-private.json"
+            )
+            try:
+                self._retain_provider_output(
+                    case=case,
+                    result=result,
+                    name=case.name + "-" + partial,
+                )
+            except (NativeError, OSError, ValueError) as publication_error:
+                case.diagnostic_failures.append(
+                    failure_record("retain-provider-partial-output", publication_error),
+                )
+            # Publication is a secondary failure, not a replacement for the
+            # original owned-observer interruption retained above.
+            self.interrupted = message
+            case.interruption = message
+            case.diagnostic_failures.append(
+                failure_record("settle-provider-observer", failure),
+            )
+            raise NativeError(message) from failure
+        case.provider_settled = True
+        self._retain_provider_output(
+            case=case,
+            result=result,
+            name=case.name + "-provider-observer-private.json",
+        )
+        proof = result.get("proof")
+        if isinstance(proof, dict):
+            name = case.name + "-duckstation-provider.json"
+            data = json.dumps(proof, sort_keys=True).encode() + b"\n"
+            self._publish_artifact(name, data)
+            case.captures[name] = name
+            case.source_bytes[name] = data
+        if result.get("diagnostics") != "passed" and (
+            case.name + "-emulator-before-chord.json" in case.source_bytes
+            or (case.report is not None and case.report.get("status") == "passed")
+        ):
+            case.diagnostic_failures.append(
+                {
+                    "operation": "acquire-renderer-provider",
+                    "exchange": result["exchange"],
+                    "reduction_failure": result.get("reduction_failure"),
+                }
+            )
+
+    def _admit_ready_source_logs(self, case: NativeCase) -> bool:
+        """Admit declared source containment before inspecting or granting input."""
+        if (
+            self.active_definition is not None
+            and self.active_definition.source_log_directories
+        ):
+            source = case.source_bytes.get(case.name + "-source-log-containment.json")
+            if source is None:
+                return False
+            admit_source_log_containment(
+                record(json.loads(source)), self.active_definition
+            )
+        return True
+
+    def _seed_case_inputs(self, case: NativeCase, deadline: float) -> None:
+        """Seed admitted input bindings and selections before opening the gate."""
         if (
             case.name == "frontend"
             and self.config.image_selection.display_backend == "stock-labwc"
@@ -3817,8 +5396,10 @@ class Coordinator:
                 msg = "Native transport diagnostic request was not armed"
                 raise NativeError(msg)
             case.transport_binding = record(armed.get("binding"))
-        self._seed_xenia_observer(case, deadline)
-        selection = self.selection_for(case.name)
+        if case.canonical_id is None:
+            msg = "Resolved integration recipe required before seeding"
+            raise NativeError(msg)
+        selection = self.selection_for(case.canonical_id)
         if selection is not None:
             selected_case = emulator_case(case.name)
             self.call(
@@ -3839,6 +5420,29 @@ class Coordinator:
             if checked.get("matched") is not True:
                 msg = "Expanded exact-input prerequisites differ"
                 raise NativeError(msg)
+
+    def _ready_case(self, case: NativeCase) -> None:
+        """Observe startup and recheck exact inputs before opening the gate."""
+        b = self.config.budgets
+        self.phase = case.name + ":startup"
+        deadline = self.clock.now() + b.startup
+        case.reached_stages.append("startup")
+        while True:
+            observed = self.discover(deadline, case)
+            if case.startup_resolved and not any(
+                record(container).get("running") is True
+                for container in sequence(observed["containers"])
+            ):
+                msg = "Owned container exited before startup completed"
+                raise NativeError(msg)
+            if case.container_id is not None and self.collect(case, deadline):
+                if not self._admit_ready_source_logs(case):
+                    self.pause(deadline)
+                    continue
+                self.inspect(case, deadline)
+                break
+            self.pause(deadline)
+        self._seed_case_inputs(case, deadline)
 
     def _completed_lease(
         self, case: NativeCase, deadline: float, renewal: dict[str, object]
@@ -3862,17 +5466,62 @@ class Coordinator:
             and self.config.image_selection.display_backend == "stock-labwc"
         ):
             self.inspect(case, deadline)
+        self._settle_provider(case)
         self.validate_report(case)
         return True
+
+    def _renew_live_case(self, case: NativeCase, deadline: float) -> bool:
+        """Renew only the current input grant, or consume owned completion."""
+        renewal = self.call(
+            "lease",
+            deadline,
+            case,
+            lease_seconds=min(self.config.budgets.lease, deadline - self.clock.now()),
+        )
+        if self._completed_lease(case=case, deadline=deadline, renewal=renewal):
+            return True
+        if renewal.get("confirmed") is not True:
+            msg = "Native input lease was not confirmed"
+            raise NativeError(msg)
+        case.gate_open = True
+        return False
+
+    def _poll_live_case(
+        self, *, case: NativeCase, deadline: float, emulator: bool
+    ) -> bool:
+        """Keep discovery active without transferring bulk emulator evidence."""
+        self.discover(deadline, case)
+        # The pinned lease request checks emulator completion while the input
+        # grant is live. Other session adapters still need their live evidence.
+        if not emulator:
+            # A snapshot and live collection take separate foreground
+            # exchanges. Keep the keyboard holder's grant live between them.
+            if (
+                case.gate_open
+                and case.name == "frontend"
+                and self.config.image_selection.display_backend == "stock-labwc"
+                and self.config.frontend_scope == "full"
+                and self._renew_live_case(case, deadline)
+            ):
+                return True
+            self.collect(case, deadline)
+        return False
 
     def _observe_case(self, case: NativeCase) -> None:
         """Lease only owned native execution until all assertions are observed."""
         b = self.config.budgets
         self.phase = case.name + ":scenario"
         deadline = self.clock.now() + b.scenario
+        if case.provider_observer is not None:
+            case.provider_observer.limit_deadline(
+                time.monotonic() + (deadline - self.clock.now())
+            )
+        definition = get_case(text(case.canonical_id))
+        emulator = definition.adapter == "session" and definition.probe == "emulator"
+        case.reached_stages.append("scenario")
         while True:
-            self.discover(deadline, case)
-            self.collect(case, deadline)
+            if self._poll_live_case(case=case, deadline=deadline, emulator=emulator):
+                break
             if (
                 case.name == "receivers"
                 and self.config.image_selection.display_backend == "xwayland-openbox"
@@ -3922,21 +5571,64 @@ class Coordinator:
                     initial = case.isolation
                     self.inspect(case, deadline)
                     case.isolation = dict(record(case.isolation), initial=initial)
+                self._settle_provider(case)
                 self.validate_report(case)
                 break
-            renewal = self.call(
-                "lease",
-                deadline,
-                case,
-                lease_seconds=min(b.lease, deadline - self.clock.now()),
-            )
-            if self._completed_lease(case=case, deadline=deadline, renewal=renewal):
+            if self._renew_live_case(case, deadline):
                 break
-            if renewal.get("confirmed") is not True:
-                msg = "Native input lease was not confirmed"
-                raise NativeError(msg)
-            case.gate_open = True
             self.pause(deadline)
+
+    @staticmethod
+    def _provider_unavailability(observed: dict[str, object]) -> str | None:
+        """Accept only a positive host view or a typed missing prerequisite."""
+        if observed.get("status") == "unavailable":
+            reason = text(observed.get("reason"))
+            failure = record(observed.get("failure"))
+            if (
+                reason not in PROVIDER_UNAVAILABLE_REASONS
+                or failure.get("operation") != "provider-prerequisites"
+                or failure.get("class") != "FileNotFoundError"
+                or type(failure.get("errno")) is not int
+                or failure.get("errno") != errno.ENOENT
+            ):
+                message = "Invalid missing renderer-provider prerequisite"
+                raise NativeError(message)
+            return reason
+        if observed.get("status") != "available":
+            message = "Invalid renderer-provider preflight disposition"
+            raise NativeError(message)
+        device = record(observed.get("device"))
+        if not (
+            type(device.get("major")) is int
+            and text_number(device["major"]) > 0
+            and type(device.get("minor")) is int
+            and text_number(device["minor"]) >= 0
+            and sequence(observed.get("sources"))
+        ):
+            message = "Incomplete renderer-provider preflight observation"
+            raise NativeError(message)
+        return None
+
+    def _provider_preflight(self, case: NativeCase) -> None:
+        """Retain required provider prerequisites before allocating any case state."""
+        observed = self.call(
+            "provider-preflight", self.clock.now() + self.config.budgets.call, case
+        )
+        unavailable = self._provider_unavailability(observed)
+        prerequisite_name = case.name + "-provider-prerequisites.json"
+        self._publish_artifact(
+            prerequisite_name,
+            json.dumps(observed, sort_keys=True).encode() + b"\n",
+        )
+        case.captures[prerequisite_name] = prerequisite_name
+        if unavailable is not None:
+            message = (
+                "Required renderer-provider host view is unavailable: " + unavailable
+            )
+            raise MediaError(message)
+        if not isinstance(self.transport, ProviderCommandTransport):
+            message = "Required provider observation transport is unavailable"
+            raise MediaError(message)
 
     def run_case(self, case: NativeCase) -> None:
         """Allocate, create once, inspect, lease, observe and always clean up."""
@@ -3945,10 +5637,13 @@ class Coordinator:
         try:
             self.phase = case.name + ":preflight"
             self.discover(self.clock.now() + b.call, None)
+            if case.name in ("psx-duckstation", "psx-duckstation-vulkan"):
+                self._provider_preflight(case)
             allocation_attempted = True
             case.pin = record(
                 self.call("allocate", self.clock.now() + b.call, case).get("pin")
             )
+            self._start_provider(case)
             self.phase = case.name + ":create"
             case.create_dispatched = True
             response = self.call(
@@ -3965,6 +5660,16 @@ class Coordinator:
             InterruptedError,
         ) as error:
             case.errors.append(str(error))
+            if case.original_failure is None:
+                case.original_failure = failure_record(self.phase, error)
+                self._checkpoint_failure(self.phase, error)
+            elif (
+                case.original_failure.get("class") == "MediaError"
+                and case.original_failure.get("operation") == "media-selection"
+            ):
+                case.diagnostic_failures.append(failure_record(self.phase, error))
+            if isinstance(error, MediaError):
+                case.blocked_reason = str(error)
             if isinstance(error, InterruptedError) or (
                 self.phase.endswith((":startup", ":scenario"))
                 and "discover" in str(error).lower()
@@ -3972,6 +5677,12 @@ class Coordinator:
                 self.interrupted = str(error)
                 case.interruption = str(error)
         finally:
+            try:
+                self._settle_provider(case, abort=True)
+            except (RuntimeError, OSError, ValueError) as error:
+                case.diagnostic_failures.append(
+                    failure_record("settle-renderer-provider", error)
+                )
             if case.pin is not None:
                 self.cleanup_case(case)
             elif allocation_attempted:
@@ -3983,6 +5694,8 @@ class Coordinator:
                         "authorized for removal"
                     ),
                 }
+            else:
+                case.cleanup = {"status": "passed", "allocation": "not-started"}
 
     def pause(self, deadline: float) -> None:
         """Observe within a deadline without an off-by-one boundary action."""
@@ -3995,6 +5708,13 @@ class Coordinator:
     def _cleanup_evidence(self, case: NativeCase) -> None:
         """Retain final independent evidence after startup or scenario failure."""
         evidence_deadline = self.clock.now() + self.config.budgets.evidence
+        if self._recovery_deadline is not None:
+            # A crashed producer may never publish a report. Preserve the
+            # saved teardown window inside the same absolute recovery limit.
+            evidence_deadline = min(
+                evidence_deadline,
+                self._recovery_deadline.expires_at - self.config.budgets.cleanup,
+            )
         try:
             while True:
                 self.collect(case, evidence_deadline, diagnose_missing=True)
@@ -4005,12 +5725,11 @@ class Coordinator:
             case.errors.append("Evidence collection: " + str(error))
 
     @staticmethod
-    def _resolved_startup(case: NativeCase) -> bool:
+    def _require_resolved_startup(case: NativeCase) -> None:
         """Require observed startup before accepting create cancellation."""
         if not case.startup_resolved:
             msg = "Unresolved dispatched startup has no qualified cancellation barrier"
             raise NativeError(msg)
-        return case.startup_resolved
 
     def _confirm_absence(
         self,
@@ -4019,11 +5738,16 @@ class Coordinator:
         remove_stopped: Callable[[], object],
     ) -> bool:
         """Prove independent absence before authorizing disposable state removal."""
-        absent = not case.create_dispatched
-        deadline = self.clock.now() + self.config.budgets.cleanup
+        if not case.create_dispatched:
+            return True
+        deadline = (
+            self._recovery_deadline.expires_at
+            if self._recovery_deadline is not None
+            else self.clock.now() + self.config.budgets.cleanup
+        )
         removal_attempted = False
         try:
-            while not absent:
+            while True:
                 observed = self.discover(deadline, case, enforce_ownership=False)
                 containers = [record(v) for v in sequence(observed.get("containers"))]
                 lobbies = sequence(observed.get("lobbies"))
@@ -4038,11 +5762,52 @@ class Coordinator:
                     remove_stopped()
                     removal_attempted = True
                 if not lobbies and not containers:
-                    absent = self._resolved_startup(case)
-                    break
+                    self._require_resolved_startup(case)
+                    return self._settle_service_case(case, deadline)
                 self.pause(deadline)
         except (NativeError, OSError, ValueError, InterruptedError) as error:
             failures.append("Absence confirmation: " + str(error))
+        return False
+
+    def _settle_service_case(self, case: NativeCase, deadline: float) -> bool:
+        """Observe withdrawal using only the remaining owned-absence budget."""
+        absent = True
+        failure: Exception | None = None
+        try:
+            while True:
+                try:
+                    require_absent_pulse_route(self.service_health, case.lobby_id)
+                except PulseRoutePresentError:
+                    # Wolf can unload the sink after Docker and the lobby are gone.
+                    if self.clock.now() < deadline:
+                        self.pause(deadline)
+                    if self.clock.now() >= deadline:
+                        raise
+                else:
+                    break
+                observed = self.discover(deadline, case, enforce_ownership=False)
+                absent = not (observed.get("lobbies") or observed.get("containers"))
+                if not absent:
+                    failure = NativeError(
+                        "Owned native resources reappeared during Pulse withdrawal"
+                    )
+                    break
+        except (NativeError, OSError, ValueError, InterruptedError) as error:
+            failure = error
+        if failure is not None:
+            self.interrupted = self.interrupted or str(failure)
+            case.diagnostic_failures.append(
+                failure_record("service-preservation", failure)
+            )
+        else:
+            case.pulse_absence = {
+                "origin": self.service_health_observations[-1],
+                "lobby_id": case.lobby_id,
+                "container_id": case.container_id,
+                "lobbies": [],
+                "containers": [],
+            }
+        # Audio failure does not invalidate independent Docker and lobby absence.
         return absent
 
     def _cleanup_stop_container(
@@ -4066,11 +5831,12 @@ class Coordinator:
     def cleanup_case(self, case: NativeCase) -> None:
         """Attempt independent teardown steps even after evidence/stop failure."""
         self.phase = case.name + ":cleanup"
+        case.reached_stages.append("cleanup")
         attempts: list[object] = []
         failures: list[str] = []
 
-        # Each independent action gets its own finite call budget. Absence has a
-        # separate phase budget and never inherits an expired scenario deadline.
+        # Foreground teardown uses independent call and absence budgets. Explicit
+        # SSH recovery shares its deadline without inheriting any old clock.
         def attempt(action: str, **values: object) -> dict[str, object] | None:
             try:
                 result = self.call(
@@ -4190,47 +5956,6 @@ class Coordinator:
             ),
         )
 
-    def _execute_cases(self, names: list[str]) -> None:
-        """Run serial cases until drift, interruption or cleanup barriers."""
-        self.phase = "preflight"
-        self.preflight = self.call(
-            "preflight",
-            self.clock.now() + self.config.budgets.call,
-            protected=[
-                str(Path(self.config.host_root) / "profile-data"),
-                *(
-                    [self.config.roots.roms, self.config.roots.bios]
-                    if self.config.roots is not None
-                    else []
-                ),
-            ],
-        )
-        self.wolf_id = text(self.preflight.get("wolf_id"))
-        self.discover(self.clock.now() + self.config.budgets.call, None)
-        if not _check_cli_parent_input(
-            self,
-            self.parent_input_environment,
-            self.transport.config if isinstance(self.transport, SSHTransport) else None,
-        ):
-            message = "Exact normal parent-input regression incomplete"
-            raise NativeError(message)
-        for name in names:
-            case = self.make_case(name)
-            self.cases.append(case)
-            self.run_case(case)
-            if (
-                name == "psx-duckstation"
-                and self.selection_for("psx-duckstation-vulkan") is None
-                and name + "-selection.json" in case.captures
-            ):
-                self.replay_selections["psx-duckstation-vulkan"] = (
-                    read_reproduction_record(
-                        self.artifacts.path / (name + "-selection.json")
-                    )
-                )
-            if self.interrupted is not None or case.cleanup.get("status") != "passed":
-                break
-
     def _transport_dispositions(
         self, case: NativeCase | None
     ) -> list[dict[str, object]]:
@@ -4272,7 +5997,7 @@ class Coordinator:
         """Keep behavior, capture, cleanup and ownership dispositions separate."""
         rows: list[dict[str, object]] = []
         for name in names:
-            case = next((c for c in self.cases if c.name == name), None)
+            case = next((c for c in reversed(self.cases) if c.name == name), None)
             if case is None:
                 rows.append(
                     {
@@ -4321,7 +6046,12 @@ class Coordinator:
                             "files": case.captures,
                         },
                         "cleanup": case.cleanup,
-                        "report": sanitize(case.report),
+                        "report": (
+                            _private_probe_evidence(case.report)
+                            if case.report is not None
+                            and case.name not in ("frontend", "receivers")
+                            else case.report
+                        ),
                         "native_transport": {
                             "binding": sanitize(case.transport_binding),
                             "root": sanitize(case.transport_observation),
@@ -4333,15 +6063,19 @@ class Coordinator:
                         else None,
                     }
                 )
-                rows[-1]["ownership"] = {
-                    "case_id": case.case_id,
-                    "state_identity": case.pin,
-                    "create_dispatched": case.create_dispatched,
-                    "startup_resolved": case.startup_resolved,
-                    "lobby_id": case.lobby_id,
-                    "container_id": case.container_id,
-                }
+                rows[-1]["ownership"] = self._case_ownership(case)
         return rows
+
+    @staticmethod
+    def _case_ownership(case: NativeCase) -> dict[str, object]:
+        return {
+            "case_id": case.case_id,
+            "state_identity": case.pin,
+            "create_dispatched": case.create_dispatched,
+            "startup_resolved": case.startup_resolved,
+            "lobby_id": case.lobby_id,
+            "container_id": case.container_id,
+        }
 
     def _assemble_report(
         self, names: list[str], errors: list[str], selected_case: EmulatorCase | None
@@ -4362,7 +6096,7 @@ class Coordinator:
         report: dict[str, object] = {
             "schema": 1,
             "run_id": self.run_id,
-            "tier": self.config.tier,
+            "selectors": list(self.config.selectors),
             "status": "passed" if passed else "failed",
             "diagnostic_only": self.config.frontend_scope == "display",
             "image": self.config.image,
@@ -4385,6 +6119,7 @@ class Coordinator:
                 else "required-for-stock-labwc-frontend"
             ),
             "service_health": self.service_health,
+            "service_health_observations": list(self.service_health_observations),
             "budgets_seconds": self.config.budgets.as_dict(),
             "phase": self.phase,
             "timings": self.timings,
@@ -4453,7 +6188,7 @@ class Coordinator:
             report["parent_input"] = self.parent_input
             report["parent_input_evidence"] = self.parent_input_evidence
         report["full_regression_gate"] = False
-        if self.config.tier == "regression":
+        if "all" in self.config.selectors:
             report.update(
                 aggregate_regression(
                     rows,
@@ -4482,7 +6217,7 @@ class Coordinator:
         if self.config.frontend_scope == "display":
             report["full_frontend_receiver_gate"] = False
             report["full_regression_gate"] = False
-        if self.config.tier in ("regression", "expanded"):
+        if len(names) > 1:
             exit_cases = [
                 case.name
                 for case in self.cases
@@ -4498,7 +6233,6 @@ class Coordinator:
                 if exit_cases
                 else "No emulator exit coverage"
             )
-        report["requested_expanded_cases"] = list(self.config.expanded_selection)
         report["assertions"] = {
             "frontend": {
                 "expected": "Normal frontend visible and final native transport ready",
@@ -4546,12 +6280,24 @@ class Coordinator:
     ) -> dict[str, tuple[Qualification, NativeObservations]]:
         """Revalidate complete native success before publishing reusable proof."""
         qualifications: dict[str, tuple[Qualification, NativeObservations]] = {}
-        if (
-            report["status"] == "passed"
-            and report["evidence_complete"]
-            and report["cleanup_complete"]
-        ):
+        if report.get("cleanup_complete") is True and not self.interrupted:
             for case in self.cases:
+                rows = [
+                    record(value)
+                    for value in sequence(report.get("cases"))
+                    if record(value).get("case_id") == case.canonical_id
+                ]
+                if len(rows) != 1 or rows[0].get("status") != "passed":
+                    continue
+                definition = get_case(text(case.canonical_id))
+                if (
+                    definition.adapter != "session"
+                    or definition.control != "none"
+                    or "@" in definition.id
+                ):
+                    continue
+                if sum(other.name == case.name for other in self.cases) != 1:
+                    continue
                 if (
                     case.name in ("frontend", "receivers")
                     or case.name in visual_cases(self.config.image_selection)
@@ -4584,7 +6330,7 @@ class Coordinator:
         """Publish image-bound proof; downgrade every gate if publication fails."""
         try:
             qualifications = self._qualifications(report)
-            if self.config.tier in ("regression", "expanded"):
+            if len(names) > 1:
                 report["coverage"] = advertised_coverage(
                     tuple(qualifications),
                     tuple(
@@ -4593,9 +6339,7 @@ class Coordinator:
                     project_root=self.config.project_root,
                     selection=self.config.image_selection,
                 )
-            report_bytes = (
-                json.dumps(sanitize(report), indent=2, sort_keys=True).encode() + b"\n"
-            )
+            report_bytes = json.dumps(report, indent=2, sort_keys=True).encode() + b"\n"
             for name, (qualified, observations) in qualifications.items():
                 self.artifacts.put(
                     name + "-qualification.json",
@@ -4619,7 +6363,8 @@ class Coordinator:
             report["full_frontend_receiver_gate"] = False
             report["evidence_complete"] = False
             report["publication_error"] = str(error)
-            if self.config.tier in ("regression", "expanded"):
+            report["publication_failure"] = failure_record("publish-report", error)
+            if len(names) > 1:
                 report["coverage"] = advertised_coverage(
                     (),
                     tuple(
@@ -4628,34 +6373,253 @@ class Coordinator:
                     project_root=self.config.project_root,
                     selection=self.config.image_selection,
                 )
+            raise
 
     def run(self) -> dict[str, object]:
-        """Produce separate behavior, evidence and cleanup outcomes on every path."""
-        if self.config.retained_review:
-            msg = "Retained review configuration cannot authorize native execution"
-            raise NativeError(msg)
-        selected_case = emulator_tier(self.config.tier)
-        names = (
-            [
-                "frontend",
-                "receivers",
-                *(
-                    case.identifier
-                    for case in emulator_cases(self.config.image_selection)
-                ),
-            ]
-            if self.config.tier == "regression"
-            else ["frontend", "receivers", *self.config.qualified_inputs]
-            if self.config.tier == "expanded"
-            else ["frontend", "receivers"]
-            if self.config.tier == "frontend-receivers"
-            else [selected_case.identifier]
-            if selected_case is not None
-            else ["frontend" if self.config.tier == "frontend-smoke" else "receivers"]
+        """Protect original qualified inputs throughout all effectful consumption."""
+        paths = tuple(
+            Path(value.proof_path) for value in self.config.qualified_inputs.values()
         )
-        errors: list[str] = []
+        with protect_evidence(paths):
+            for value in self.config.qualified_inputs.values():
+                if self.load_qualification(Path(value.proof_path)) != value:
+                    message = "Qualified evidence changed before authorized use"
+                    raise NativeError(message)
+            try:
+                result = self._run_owned()
+                self.retention_pass()
+                return result
+            finally:
+                if self.context is not None:
+                    self.context.close()
+
+    def _run_definitions(self, initial: NativeConfig) -> tuple[CaseDefinition, ...]:
+        """Admit the selected recipes and execution owner before any run effects."""
+        if initial.retained_review or not initial.selectors:
+            message = "This configuration cannot authorize session execution"
+            raise NativeError(message)
+        if initial.execution_mode == "development" and (
+            not initial.development_snapshot or not initial.development_mounts
+        ):
+            message = "Development execution requires a prepared coherent snapshot"
+            raise NativeError(message)
+        definitions = resolve_selectors(initial.selectors)
+        if not initial.session_required and any(
+            definition.applicable(initial.image_selection)
+            and definition.adapter != "device-free-system"
+            for definition in definitions
+        ):
+            message = "This configuration cannot authorize session execution"
+            raise NativeError(message)
+        return definitions
+
+    def _run_owned(self) -> dict[str, object]:
+        """Execute the manifest union serially with common admission and cleanup."""
+        initial = self.config
+        definitions = self._run_definitions(initial)
+        if not isinstance(self.artifacts, Artifacts):
+            message = "Execution requires the private artifact owner"
+            raise NativeError(message)
+        self.context = RunContext(
+            self.artifacts,
+            {
+                "run_id": self.run_id,
+                "image": initial.image,
+                "build_id": initial.build_id,
+                "selection": initial.image_selection.record(),
+                "selectors": list(initial.selectors),
+                "inventory": [
+                    case.record(initial.image_selection) for case in definitions
+                ],
+                "target": initial.target,
+                "target_kind": initial.target_kind,
+                "target_identity": dict(initial.target_identity)
+                if initial.target_identity is not None
+                else None,
+                "local_namespace": initial.local_namespace,
+                "host_root": initial.host_root,
+                "artifact_directory": str(self.artifacts.path),
+                "configuration": initial.context_record(),
+                "mode": initial.execution_mode,
+                "retention_snapshot": self.retention_snapshot,
+            },
+        )
+        self.retention_pass()
+        rows: list[dict[str, object]] = []
+        errors: list[dict[str, object]] = []
+        for definition in definitions:
+            if not definition.applicable(initial.image_selection):
+                rows.append(
+                    {
+                        "case_id": definition.id,
+                        "name": definition.id,
+                        "status": "inapplicable",
+                    }
+                )
+                continue
+            if self.interrupted or any(
+                case.cleanup.get("status") != "passed" for case in self.cases
+            ):
+                rows.append(
+                    {
+                        "case_id": definition.id,
+                        "name": definition.id,
+                        "status": "not-run",
+                    }
+                )
+                continue
+            if definition.adapter == "device-free-system":
+                from batocera_gow.host.integration_system import run_system_definition  # noqa: PLC0415 - the adapter borrows this coordinator without an import cycle.
+
+                rows.append(run_system_definition(self, definition, initial))
+                self.retention_pass()
+                continue
+            if definition.adapter != "session":
+                message = (
+                    "Selected recipe requires the maintained explicit host adapter"
+                )
+                raise NativeError(message)
+            rows.append(self._run_session_definition(definition, initial))
+            self.retention_pass()
+        self.config = initial
+        status = aggregate_status(rows)
+        cleanup = all(case.cleanup.get("status") == "passed" for case in self.cases)
+        summary_names = list(
+            dict.fromkeys(
+                definition.legacy_name
+                for definition in definitions
+                if definition.adapter == "session"
+            )
+        )
+        selected_case = (
+            emulator_case(definitions[0].legacy_name)
+            if len(definitions) == 1 and definitions[0].probe == "emulator"
+            else None
+        )
+        summary: dict[str, object] = (
+            self._assemble_report(summary_names, [], selected_case)
+            if summary_names
+            else {"full_frontend_receiver_gate": False}
+        )
+        if len(definitions) == 1:
+            recipe = definitions[0]
+            summary.update(
+                frontend_scope=recipe.frontend_scope,
+                diagnostic_only=recipe.frontend_scope == "display",
+                requested_mode={
+                    "width": recipe.width,
+                    "height": recipe.height,
+                    "refresh": recipe.refresh,
+                },
+                mrboom_display=recipe.display or initial.mrboom_display,
+            )
+            if recipe.frontend_scope == "display":
+                summary["full_frontend_receiver_gate"] = False
+        report: dict[str, object] = {
+            **summary,
+            "schema": 3,
+            "manifest_version": MANIFEST_VERSION,
+            "run_id": self.run_id,
+            "selectors": list(initial.selectors),
+            "image": initial.image,
+            "build_id": initial.build_id,
+            **initial.image_selection.record(),
+            "status": status,
+            "cases": rows,
+            "errors": errors,
+            "cleanup_complete": cleanup,
+            "evidence_complete": all(
+                row.get("diagnostics") != "failed" for row in rows
+            ),
+            "counts": outcome_counts(rows),
+            "acceptance_complete": status == "passed",
+            "full_regression_gate": status == "passed"
+            and "all" in initial.selectors
+            and initial.execution_mode == "packaged",
+            "debug": initial.debug,
+            "mode": initial.execution_mode,
+            "development_snapshot": initial.development_snapshot,
+            "packaged_acceptance": initial.execution_mode == "packaged"
+            and status == "passed",
+            "interruption": self.interrupted,
+        }
         try:
-            self._execute_cases(names)
+            self._publish_report(report, summary_names)
+            self.context.settled(
+                text(report.get("status")),
+                cleanup_complete=cleanup,
+                keep_foreground=True,
+            )
+        except (NativeError, OSError, ValueError, TypeError) as error:
+            report.update(
+                status="failed",
+                evidence_complete=False,
+                acceptance_complete=False,
+                full_regression_gate=False,
+                publication_failure=failure_record("publish-report", error),
+            )
+        return report
+
+    def _admit_launcher_stage(self, case: NativeCase, owned: Artifacts) -> None:
+        """Record only a retained positively identified original launcher role."""
+        for filename in case.captures:
+            if not filename.endswith(
+                ("launcher-private.json", "launcher-output-private.json")
+            ):
+                continue
+            try:
+                launcher = record(
+                    record(
+                        json.loads(read_private_artifact(owned.path / filename))
+                    ).get("launcher")
+                )
+                if (
+                    type(launcher.get("pid")) is int
+                    and text_number(launcher["pid"]) > 0
+                    and type(launcher.get("start")) is int
+                    and text_number(launcher["start"]) > 0
+                ):
+                    case.reached_stages.append("launcher")
+                    break
+            except (NativeError, OSError, ValueError) as error:
+                case.diagnostic_failures.append(
+                    failure_record("admit-launcher-role", error)
+                )
+
+    def _execute_session_case(
+        self,
+        case: NativeCase,
+        definition: CaseDefinition,
+        owned: Artifacts,
+    ) -> None:
+        """Retain requested inputs and original preflight failure semantics."""
+        name = definition.legacy_name
+        try:
+            requested = self.selection_for(definition.id)
+            if requested is not None:
+                owned.put(
+                    name + "-requested-selection.json",
+                    json.dumps(requested, sort_keys=True).encode() + b"\n",
+                )
+            if definition.probe == "emulator":
+                origin = self.config.replay_origins.get(
+                    definition.id,
+                    {
+                        "original_requested": requested,
+                        "original_observed": None,
+                        "comparison": (
+                            "explicit-request-unobserved"
+                            if requested is not None
+                            else "additional-content"
+                        ),
+                    },
+                )
+                owned.put(
+                    name + "-replay-origin.json",
+                    json.dumps(origin, sort_keys=True).encode() + b"\n",
+                )
+            self._execute_preflight()
+            self.run_case(case)
         except (
             NativeError,
             MediaError,
@@ -4663,16 +6627,320 @@ class Coordinator:
             ValueError,
             InterruptedError,
         ) as error:
-            errors.append(str(error))
-        report = self._assemble_report(names, errors, selected_case)
-        self._publish_report(report, names)
-        return report
+            case.errors.append(str(error))
+            case.original_failure = case.original_failure or failure_record(
+                self.phase, error
+            )
+            if not case.create_dispatched and case.pin is None:
+                case.cleanup = {"status": "passed", "allocation": "not-started"}
+            if isinstance(error, InterruptedError) or self.phase == "preflight":
+                self.interrupted = str(error)
+        if case.report is not None and case.report.get("status") == "passed":
+            case.reached_stages.append("rendered")
+
+    def _reduce_session_case(
+        self,
+        case: NativeCase,
+        definition: CaseDefinition,
+        owned: Artifacts,
+        row: dict[str, object],
+    ) -> dict[str, object]:
+        """Reduce the whole original case and preserve its paired renderer request."""
+        name = definition.legacy_name
+        observed_exchange = getattr(self.transport, "last_exchange", None)
+        if isinstance(observed_exchange, Exchange):
+            row["process_settlement"] = {
+                **observed_exchange.facts,
+                "payload_received": case.report is not None,
+                "source_role": "owned-maintained-control-helper",
+            }
+        row["evidence"] = {
+            "files": {
+                "case-context.json": "case-context.json",
+                "case-observations.json": "case-observations.json",
+                **{
+                    key.removeprefix(name + "-"): value
+                    for key, value in case.captures.items()
+                },
+            }
+        }
+        reduced = reduce_case(
+            definition,
+            row,
+            selection=self.config.image_selection,
+            directory=owned.path,
+        )
+        if (
+            name in ("psx-duckstation", "psx-duckstation-vulkan")
+            and name + "-selection.json" in case.captures
+        ):
+            prepared = read_reproduction_record(owned.path / (name + "-selection.json"))
+            intended = self.selection_for(definition.id)
+            if intended is not None and prepared != intended:
+                message = "DuckStation renderers used different selected media"
+                raise NativeError(message)
+            self.replay_selections[definition.id] = prepared
+        return reduced
+
+    def _run_session_definition(
+        self, definition: CaseDefinition, initial: NativeConfig
+    ) -> dict[str, object]:
+        """Give every independent recipe its own publisher and disposable state."""
+        parent = self.artifacts
+        if not isinstance(parent, Artifacts):
+            message = "Session execution requires an owned artifact publisher"
+            raise NativeError(message)
+        self.active_definition = definition
+        self.config = replace(
+            initial,
+            selectors=(definition.id,),
+            negative_control=definition.control,
+            receiver_case=definition.id.removeprefix("receivers/")
+            if definition.probe == "receivers"
+            else None,
+            frontend_scope=definition.frontend_scope,
+            mrboom_display=definition.display or initial.mrboom_display,
+            requested_mode=ProducerMode(
+                width=definition.width,
+                height=definition.height,
+                refresh=definition.refresh,
+            ),
+        )
+        if self.context is not None and "configuration" not in self.context.state:
+            self.context.state["configuration"] = initial.context_record()
+            self.context.commit()
+        try:
+            with Artifacts(
+                parent.path, uuid.uuid4().hex, parent=parent, case_id=definition.id
+            ) as owned:
+                self.artifacts = owned
+                declaration = definition.record(initial.image_selection)
+                owned.put(
+                    "case-context.json",
+                    json.dumps(
+                        {
+                            "case_id": definition.id,
+                            "contract_version": definition.contract_version,
+                            "declaration": declaration,
+                            "image": initial.image,
+                            "build_id": initial.build_id,
+                            "debug": initial.debug,
+                            "mode": initial.execution_mode,
+                            "development_snapshot": initial.development_snapshot,
+                            "selection": initial.image_selection.record(),
+                        },
+                        sort_keys=True,
+                    ).encode()
+                    + b"\n",
+                )
+                name = definition.legacy_name
+                try:
+                    case = self.make_case(name)
+                except (NativeError, MediaError, OSError, ValueError) as error:
+                    blocked = {
+                        "case_id": definition.id,
+                        "name": definition.id,
+                        "image": initial.image,
+                        "build_id": initial.build_id,
+                        "selection": initial.image_selection.record(),
+                        "debug": initial.debug,
+                        "contract_version": definition.contract_version,
+                        "declaration": declaration,
+                        "status": "blocked"
+                        if isinstance(error, MediaError)
+                        else "failed",
+                        "original_failure": failure_record("case-prerequisites", error),
+                        "cleanup": {"status": "passed", "allocation": "not-started"},
+                        "artifact_directory": owned.path.relative_to(
+                            parent.path
+                        ).as_posix(),
+                        "reached_stages": ["preparation"],
+                        "evidence": {
+                            "files": {"case-context.json": "case-context.json"}
+                        },
+                    }
+                    return reduce_case(
+                        definition,
+                        blocked,
+                        selection=initial.image_selection,
+                        directory=owned.path,
+                    )
+                case.canonical_id = definition.id
+                case.evidence_directory = owned.path
+                case.reached_stages.append("preparation")
+                self.cases.append(case)
+                self._execute_session_case(
+                    case=case, definition=definition, owned=owned
+                )
+                self._admit_session_pulse(case)
+                self._admit_launcher_stage(case, owned)
+                observations = {
+                    "schema": 1,
+                    "case_id": definition.id,
+                    "resource_case_id": case.case_id,
+                    "token": case.token,
+                    "configuration": self.config.context_record(),
+                    "payload": case.payload,
+                    "runner": case.runner,
+                    "pin": case.pin,
+                    "pulse_inspection": case.pulse_inspection,
+                    "pulse_absence": case.pulse_absence,
+                    "pulse_exits": case.pulse_exits,
+                    "container_id": case.container_id,
+                    "lobby_id": case.lobby_id,
+                    "isolation": case.isolation,
+                    "transport_binding": case.transport_binding,
+                    "transport_observation": case.transport_observation,
+                    "transport_consumers": case.transport_consumers,
+                    "transport_expected": case.transport_expected,
+                    "transport_checks": case.transport_checks,
+                    "keyboard_observation": case.keyboard_observation,
+                    "keyboard_binding": case.keyboard_binding,
+                    "stock_game_stop_receipt": case.stock_game_stop_receipt,
+                }
+                self._publish_artifact(
+                    "case-observations.json",
+                    json.dumps(observations, sort_keys=True).encode() + b"\n",
+                )
+                row = self._case_rows([name])[0]
+                row.update(
+                    case_id=definition.id,
+                    name=definition.id,
+                    legacy_name=name,
+                    image=initial.image,
+                    build_id=initial.build_id,
+                    selection=initial.image_selection.record(),
+                    debug=initial.debug,
+                    contract_version=definition.contract_version,
+                    declaration=declaration,
+                    reached_stages=case.reached_stages,
+                    original_failure=case.original_failure,
+                    diagnostic_failures=case.diagnostic_failures,
+                    child_action_attempted=case.create_dispatched,
+                    artifact_directory=owned.path.relative_to(parent.path).as_posix(),
+                    behavior=(
+                        "blocked"
+                        if case.blocked_reason
+                        or (
+                            case.report is not None
+                            and case.report.get("status") == "skipped-no-media"
+                        )
+                        else "passed"
+                        if case.behavior_passed
+                        else row["status"]
+                    ),
+                )
+                return self._reduce_session_case(
+                    case=case,
+                    definition=definition,
+                    owned=owned,
+                    row=row,
+                )
+        finally:
+            self.artifacts = parent
+            self.config = initial
+
+    def _admit_session_pulse(self, case: NativeCase) -> None:
+        """Apply the common preservation gate once, after owned cleanup settles."""
+        samples, self._pulse_samples = self._pulse_samples, []
+        if self.interrupted or case.cleanup.get("status") != "passed":
+            return
+        if not samples and not case.create_dispatched:
+            return
+        try:
+            require_pulse_case_preservation(
+                samples,
+                preflight=self.preflight,
+                previous=self._previous_pulse_sample,
+                case={"ownership": self._case_ownership(case), "cleanup": case.cleanup}
+                if case.create_dispatched
+                else None,
+                witnesses={
+                    "pulse_inspection": case.pulse_inspection,
+                    "pulse_absence": case.pulse_absence,
+                    "pulse_exits": case.pulse_exits,
+                },
+            )
+        except AudioObservationError as error:
+            self.interrupted = str(error)
+            case.diagnostic_failures.append(
+                failure_record("service-preservation", error)
+            )
+        else:
+            self._previous_pulse_sample = samples[-1]
+
+    def _execute_preflight(self) -> None:
+        """Admit shared session infrastructure before each independent case."""
+        self.phase = "preflight"
+        self.preflight = self.call(
+            "preflight",
+            self.clock.now() + self.config.budgets.call,
+            protected=[
+                str(Path(self.config.host_root) / "profile-data"),
+                *(
+                    [self.config.roots.roms, self.config.roots.bios]
+                    if self.config.roots is not None
+                    else []
+                ),
+            ],
+        )
+        self.wolf_id = text(self.preflight.get("wolf_id"))
+        self.discover(self.clock.now() + self.config.budgets.call, None)
+
+
+def _capture_origins(report: dict[str, object]) -> dict[str, Path]:
+    """Bind every retained review byte to one explicit original case directory."""
+    origins: dict[str, Path] = {}
+    for value in sequence(report.get("cases")):
+        row = record(value)
+        relative = (
+            Path()
+            if report.get("schema") == 1
+            else Path(text(row.get("artifact_directory")))
+        )
+        if relative.is_absolute() or ".." in relative.parts:
+            message = "Reviewed artifacts escape their original case"
+            raise NativeError(message)
+        names = set(record(row.get("captures", {})))
+        names.update(
+            text(name)
+            for name in record(
+                record(row.get("evidence", {})).get("files", {})
+            ).values()
+        )
+        for name in names:
+            if re.fullmatch(r"[a-z0-9_-]+\.(json|png|log)", name) is None:
+                message = "Unsafe reviewed artifact name"
+                raise NativeError(message)
+            origin = relative / name
+            if name in origins and origins[name] != origin:
+                message = "Ambiguous complete case review origins"
+                raise NativeError(message)
+            origins[name] = origin
+    return origins
+
+
+def _admit_review_case(
+    report_path: Path,
+    report: dict[str, object],
+    *,
+    read_current: Callable[[Path], dict[str, object]] | None = None,
+) -> None:
+    """Historical review stays historical; current review needs current evidence."""
+    if report.get("schema") == _NATIVE_REPORT_SCHEMA:
+        from batocera_gow.host.integration_report import validate_saved_run  # noqa: PLC0415 - retained admission depends on this coordinator.
+
+        reader = validate_saved_run if read_current is None else read_current
+        if reader(report_path) != report:
+            message = "Current review origin changed during admission"
+            raise NativeError(message)
 
 
 def _review_blobs(report_path: Path, report: dict[str, object]) -> dict[str, bytes]:
     """Read every declared owner-only artifact, with bounded PNG validation."""
     if (
-        report.get("tier") == "regression"
+        report.get("schema") == 1
+        and "all" in sequence(report.get("selectors", []))
         and ImageSelection.from_record(report).display_backend == "stock-labwc"
     ):
         relative = Path(text(report.get("parent_input_evidence")))
@@ -4695,39 +6963,16 @@ def _review_blobs(report_path: Path, report: dict[str, object]) -> dict[str, byt
             message = "Original normal parent-input regression failed"
             raise NativeError(message)
     blobs: dict[str, bytes] = {}
-    for value in sequence(report.get("cases")):
-        for name in record(record(value).get("captures", {})):
-            if re.fullmatch(r"[a-z0-9_-]+\.(json|png|log)", name) is None:
-                msg = "Unsafe reviewed artifact name"
-                raise NativeError(msg)
-            data = read_private_artifact(report_path.parent / name)
-            if name.endswith(".png"):
-                png_identity(data)
-            blobs[name] = data
+    for name, relative in _capture_origins(report).items():
+        data = read_private_artifact(report_path.parent / relative)
+        if name.endswith(".png"):
+            png_identity(data)
+        blobs[name] = data
     return blobs
 
 
-def _prepare_guest_review(  # noqa: PLR0913 - retained evidence, stock authority and independent review inputs stay explicit.
-    report_path: Path,
-    stock_inventory: dict[str, object],
-    *,
-    reviewer: str,
-    name: str,
-    judgments: dict[str, object],
-    project_root: Path,
-) -> tuple[dict[str, object], dict[str, bytes], Qualification, NativeObservations]:
-    """Replay the maintained native reducer before accepting independent review."""
-    report = record(json.loads(read_private_artifact(report_path)))
-    blobs = _review_blobs(report_path, report)
-    rows = [
-        record(value)
-        for value in sequence(report.get("cases"))
-        if record(value).get("name") == name
-    ]
-    if report.get("schema") != 1 or len(rows) != 1:
-        msg = "Guest review requires exactly one selected native case"
-        raise NativeError(msg)
-    row = rows[0]
+def _validate_review_mounts(report: dict[str, object], row: dict[str, object]) -> None:
+    """Require normal packaged runtime mounts before reviewing original guest bytes."""
     isolation = record(row.get("isolation"))
     mounts = [record(value) for value in sequence(isolation.get("effective_mounts"))]
     allowed = {
@@ -4780,8 +7025,36 @@ def _prepare_guest_review(  # noqa: PLR0913 - retained evidence, stock authority
     ):
         msg = "Guest review requires normal packaged runtime without source overlays"
         raise NativeError(msg)
+
+
+def _prepare_guest_review(  # noqa: PLR0913 - retained evidence, stock authority and independent review inputs stay explicit.
+    report_path: Path,
+    stock_inventory: dict[str, object],
+    *,
+    reviewer: str,
+    name: str,
+    judgments: dict[str, object],
+    project_root: Path,
+    read_current: Callable[[Path], dict[str, object]] | None = None,
+) -> tuple[dict[str, object], dict[str, bytes], Qualification, NativeObservations]:
+    """Replay the maintained native reducer before accepting independent review."""
+    report = record(json.loads(read_private_artifact(report_path)))
+    _admit_review_case(report_path, report, read_current=read_current)
+    blobs = _review_blobs(report_path, report)
+    rows = [
+        record(value)
+        for value in sequence(report.get("cases"))
+        if record(value).get("legacy_name", record(value).get("name")) == name
+    ]
+    if report.get("schema") not in (1, 3) or len(rows) != 1:
+        msg = "Guest review requires exactly one selected native case"
+        raise NativeError(msg)
+    row = rows[0]
+    _validate_review_mounts(report, row)
     probe = record(json.loads(blobs[name + "-emulator-probe.json"]))
-    if sanitize(probe) != row.get("report"):
+    if (
+        probe if report.get("schema") == _NATIVE_REPORT_SCHEMA else sanitize(probe)
+    ) != row.get("report"):
         msg = "Guest final probe differs from persisted native summary"
         raise NativeError(msg)
     selected = record(json.loads(blobs[name + "-selection.json"]))
@@ -4817,10 +7090,19 @@ def _prepare_guest_review(  # noqa: PLR0913 - retained evidence, stock authority
         inventory=stock_inventory,
         render_node=text(report.get("render_node")),
         video_caps=text(report.get("video_caps")),
-        tier=emulator_case(name).tier,
+        selectors=(
+            next(
+                case.id
+                for case in resolve_selectors(("all",))
+                if case.legacy_name == name and case.control == "none"
+            ),
+        ),
         project_root=project_root,
         image_selection=selection,
         build_id=text(report.get("build_id")),
+        target_kind="ssh",
+        target="retained-review",
+        target_identity=None,
         retained_review=True,
         catalog=load_catalog(
             project_root
@@ -4830,7 +7112,7 @@ def _prepare_guest_review(  # noqa: PLR0913 - retained evidence, stock authority
         ),
         requested_mode=ProducerMode(width=width, height=height, refresh=refresh),
     )
-    retained = _RetainedEvidence(report_path.parent)
+    retained = RetainedEvidence(report_path.parent)
     coordinator = Coordinator(
         config=config,
         transport=retained,
@@ -4846,7 +7128,12 @@ def _prepare_guest_review(  # noqa: PLR0913 - retained evidence, stock authority
         runner={},
         report=probe,
         captures={name: name for name in blobs},
-        evidence_directory=report_path.parent,
+        evidence_directory=report_path.parent
+        / (
+            Path()
+            if report.get("schema") == 1
+            else Path(text(row.get("artifact_directory")))
+        ),
         cleanup=record(row.get("cleanup")),
         stock_game_stop_receipt=(
             record(json.loads(blobs[name + "-stock-game-stop-receipt.json"]))
@@ -4889,10 +7176,12 @@ def _prepare_mrboom_review(
     *,
     reviewer: str,
     accepted: Sequence[str],
+    read_current: Callable[[Path], dict[str, object]] | None = None,
 ) -> tuple[dict[str, object], dict[str, bytes]]:
     """Read independent captures and validate machine gates before visual review."""
     original = read_private_artifact(report_path)
     report = record(json.loads(original))
+    _admit_review_case(report_path, report, read_current=read_current)
     blobs = _review_blobs(report_path, report)
     artifacts = {name: name for name in blobs}
     probe = record(json.loads(blobs["mrboom-mrboom-emulator-probe.json"]))
@@ -4989,22 +7278,24 @@ def review_mrboom_artifacts(
     accepted: Sequence[str],
 ) -> Path:
     """Publish separately reviewed evidence locally without touching raw history."""
-    reviewed, blobs = _prepare_mrboom_review(
-        report_path=report_path,
-        stock_inventory=_review_stock_inventory(stock_manifest),
-        reviewer=reviewer,
-        accepted=accepted,
-    )
-    probe = record(json.loads(blobs["mrboom-mrboom-emulator-probe.json"]))
-    qualified, observations = _mrboom_review_qualification(reviewed, probe)
-    return _publish_native_review(
-        report_path=report_path,
-        name="mrboom-mrboom",
-        reviewed=reviewed,
-        blobs=blobs,
-        qualified=qualified,
-        observations=observations,
-    )
+    with protect_evidence((report_path,), exclusive=True):
+        refuse_new_review(report_path.parent)
+        reviewed, blobs = _prepare_mrboom_review(
+            report_path=report_path,
+            stock_inventory=_review_stock_inventory(stock_manifest),
+            reviewer=reviewer,
+            accepted=accepted,
+        )
+        probe = record(json.loads(blobs["mrboom-mrboom-emulator-probe.json"]))
+        qualified, observations = _mrboom_review_qualification(reviewed, probe)
+        return _publish_native_review(
+            report_path=report_path,
+            name="mrboom-mrboom",
+            reviewed=reviewed,
+            blobs=blobs,
+            qualified=qualified,
+            observations=observations,
+        )
 
 
 def review_xenia_artifacts(
@@ -5016,22 +7307,24 @@ def review_xenia_artifacts(
     project_root: Path,
 ) -> Path:
     """Publish independently reviewed fresh/cold proof without native operations."""
-    reviewed, blobs, qualified, observations = _prepare_guest_review(
-        report_path=report_path,
-        stock_inventory=_review_stock_inventory(stock_manifest),
-        reviewer=reviewer,
-        name=XENIA_CASE,
-        judgments=judgments,
-        project_root=project_root,
-    )
-    return _publish_native_review(
-        report_path=report_path,
-        name=XENIA_CASE,
-        reviewed=reviewed,
-        blobs=blobs,
-        qualified=qualified,
-        observations=observations,
-    )
+    with protect_evidence((report_path,), exclusive=True):
+        refuse_new_review(report_path.parent)
+        reviewed, blobs, qualified, observations = _prepare_guest_review(
+            report_path=report_path,
+            stock_inventory=_review_stock_inventory(stock_manifest),
+            reviewer=reviewer,
+            name=XENIA_CASE,
+            judgments=judgments,
+            project_root=project_root,
+        )
+        return _publish_native_review(
+            report_path=report_path,
+            name=XENIA_CASE,
+            reviewed=reviewed,
+            blobs=blobs,
+            qualified=qualified,
+            observations=observations,
+        )
 
 
 def review_xemu_artifacts(
@@ -5043,22 +7336,24 @@ def review_xemu_artifacts(
     project_root: Path,
 ) -> Path:
     """Publish selected-guest xemu review only after all native gates replay."""
-    reviewed, blobs, qualified, observations = _prepare_guest_review(
-        report_path=report_path,
-        stock_inventory=_review_stock_inventory(stock_manifest),
-        name=XEMU_CASE,
-        reviewer=reviewer,
-        judgments=judgments,
-        project_root=project_root,
-    )
-    return _publish_native_review(
-        report_path=report_path,
-        name=XEMU_CASE,
-        reviewed=reviewed,
-        blobs=blobs,
-        qualified=qualified,
-        observations=observations,
-    )
+    with protect_evidence((report_path,), exclusive=True):
+        refuse_new_review(report_path.parent)
+        reviewed, blobs, qualified, observations = _prepare_guest_review(
+            report_path=report_path,
+            stock_inventory=_review_stock_inventory(stock_manifest),
+            name=XEMU_CASE,
+            reviewer=reviewer,
+            judgments=judgments,
+            project_root=project_root,
+        )
+        return _publish_native_review(
+            report_path=report_path,
+            name=XEMU_CASE,
+            reviewed=reviewed,
+            blobs=blobs,
+            qualified=qualified,
+            observations=observations,
+        )
 
 
 def _review_stock_inventory(stock_manifest: Path) -> dict[str, object]:
@@ -5077,11 +7372,38 @@ def _publish_native_review(  # noqa: PLR0913 - keep raw, derived and exact quali
 ) -> Path:
     """Use one private review publication transaction for every reviewed case."""
     reviewed_bytes = json.dumps(reviewed, indent=2, sort_keys=True).encode() + b"\n"
-    artifacts = Artifacts(report_path.parent, uuid.uuid4().hex)
-    try:
+    origins = _capture_origins(reviewed)
+    with ExitStack() as stack:
+        context: RunContext | None = None
+        if reviewed.get("schema") == _NATIVE_REPORT_SCHEMA:
+            artifacts, context = stack.enter_context(
+                review_artifacts(report_path, name)
+            )
+        else:
+            artifacts = stack.enter_context(
+                Artifacts(report_path.parent, uuid.uuid4().hex)
+            )
         for artifact_name, data in blobs.items():
-            artifacts.put(artifact_name, data)
+            artifacts.put_relative(origins[artifact_name].as_posix(), data)
         artifacts.put("original-report.json", read_private_artifact(report_path))
+        if reviewed.get("schema") == _NATIVE_REPORT_SCHEMA:
+            for value in sequence(reviewed.get("service_health_observations", [])):
+                relative = Path(text(value))
+                if (
+                    relative.is_absolute()
+                    or ".." in relative.parts
+                    or not relative.parts
+                ):
+                    message = "Reviewed health origin escapes its original run"
+                    raise NativeError(message)
+                artifacts.put_relative(
+                    relative.as_posix(),
+                    read_private_artifact(report_path.parent / relative),
+                )
+            original_context = read_private_artifact(
+                report_path.parent / "run-context.json"
+            )
+            artifacts.put("original-run-context.json", original_context)
         artifacts.put(
             name + "-qualification.json",
             json.dumps(
@@ -5098,9 +7420,13 @@ def _publish_native_review(  # noqa: PLR0913 - keep raw, derived and exact quali
             + b"\n",
         )
         artifacts.put("report.json", reviewed_bytes)
+        if context is not None:
+            context.settled(
+                text(reviewed.get("status")),
+                cleanup_complete=True,
+                keep_foreground=True,
+            )
         return artifacts.path
-    finally:
-        artifacts.close()
 
 
 def consume_native_review(
@@ -5116,7 +7442,7 @@ def consume_native_review(
     Only the explicitly reviewed visual disposition may differ from raw evidence.
     Xenia requires an explicit project root for its selected stock catalog.
     """
-    return _consume_review(
+    return validate_retained_review(
         report_path=report_path,
         reviewed_path=reviewed_path,
         stock_inventory=_review_stock_inventory(stock_manifest),
@@ -5124,15 +7450,39 @@ def consume_native_review(
     )
 
 
-def _consume_review(
+def validate_retained_review(
     *,
     report_path: Path,
     reviewed_path: Path,
     stock_inventory: dict[str, object],
     project_root: Path | None,
+    read_current: Callable[[Path], dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Recompute case review, exact input qualification and bytewise retention."""
+    """Recompute a saved review against the already selected stock inventory.
+
+    A report consumer may supply its own reader to keep nested validation in the
+    same saved-run traversal. This operation never publishes or replays a case.
+    """
     reviewed = record(json.loads(read_private_artifact(reviewed_path)))
+    if reviewed.get("schema") == _NATIVE_REPORT_SCHEMA:
+        context = record(
+            json.loads(read_private_artifact(reviewed_path.parent / "run-context.json"))
+        )
+        retired = admit_retired_report(
+            path=reviewed_path, report=reviewed, context=context
+        )
+        if retired is not None:
+            from batocera_gow.host.integration_report import validate_saved_run  # noqa: PLC0415 - current report admission reuses this consumer for nonretired reviews.
+
+            reader = validate_saved_run if read_current is None else read_current
+            if reader(reviewed_path) != retired or read_private_artifact(
+                reviewed_path.parent / "original-report.json"
+            ) != read_private_artifact(report_path):
+                message = (
+                    "Retired native review differs from its exact original approval"
+                )
+                raise NativeError(message)
+            return retired
     visual = record(reviewed.get("visual_acceptance"))
     name = text(visual.get("case"))
     if name in (XENIA_CASE, XEMU_CASE):
@@ -5146,6 +7496,7 @@ def _consume_review(
             reviewer=text(visual.get("reviewer")),
             judgments=record(visual.get("judgments")),
             project_root=project_root,
+            read_current=read_current,
         )
     elif name == "mrboom-mrboom":
         expected, blobs = _prepare_mrboom_review(
@@ -5153,6 +7504,7 @@ def _consume_review(
             stock_inventory=stock_inventory,
             reviewer=text(visual.get("reviewer")),
             accepted=tuple(record(visual.get("judgments"))),
+            read_current=read_current,
         )
         probe = record(json.loads(blobs[name + "-emulator-probe.json"]))
         qualified, observations = _mrboom_review_qualification(expected, probe)
@@ -5164,7 +7516,10 @@ def _consume_review(
         or read_private_artifact(reviewed_path.parent / "original-report.json")
         != read_private_artifact(report_path)
         or any(
-            read_private_artifact(reviewed_path.parent / name) != data
+            read_private_artifact(
+                reviewed_path.parent / _capture_origins(expected)[name]
+            )
+            != data
             for name, data in blobs.items()
         )
     ):
@@ -5208,7 +7563,7 @@ def _inspection_metadata(value: object) -> dict[str, object]:
 def load_integrity(
     build_path: Path,
     stock_path: Path,
-    tier: str = "nes-smoke",
+    selectors: Sequence[str] = ("nes/fceumm",),
 ) -> tuple[str, str, str, dict[str, object]]:
     """Read selected stock inventory without comparing the current worktree."""
     build = record(json.loads(build_path.read_text(encoding="utf-8")))
@@ -5233,42 +7588,7 @@ def load_integrity(
     stock = record(
         record(json.loads(stock_path.read_text(encoding="utf-8"))).get("entries")
     )
-    selected_case = emulator_tier(tier)
-    cases = (
-        emulator_cases(selection)
-        if tier == "regression"
-        else ((selected_case,) if selected_case is not None else ())
-    )
-    required = {
-        "/usr/bin/hotkeygen",
-        "/usr/bin/evmapy",
-        contract.launcher,
-        contract.launcher_source,
-        "/usr/bin/udevadm",
-        contract.sdl2,
-        "/lib/libudev.so.1.6.3",
-        "/etc/hotkeygen/default_mapping.conf",
-        "/etc/hotkeygen/default_context.conf",
-        "/etc/hotkeygen/common_context.conf",
-        "/usr/share/evmapy/hotkeys.keys",
-        "/usr/share/emulationstation/es_systems.cfg",
-        *contract.input_sources,
-        *(path for case in cases for path in case.inventory_paths(selection)),
-    }
-    prefixes = tuple(
-        contract.package_root + "/" + package + "/"
-        for package in (
-            ("configgen", "evmapy")
-            if contract.legacy
-            else (
-                "batocera_launch",
-                "batocera_launch_libretro",
-                "batocera_common",
-                "evmapy",
-                "hotkeygen",
-            )
-        )
-    )
+    required, prefixes = stock_inspection_scope(selection, selectors)
     inventory: dict[str, object] = {
         name: _inspection_metadata(value)
         for name, value in stock.items()
@@ -5292,16 +7612,15 @@ def load_integrity(
     )
 
 
-def _resolve_cli_settings(
-    args: argparse.Namespace,
-) -> tuple[SSHConfig, ContentRoots | None, HostSettings]:
-    """Resolve one frozen settings snapshot and exact native effect authorization."""
+def _cli_settings(args: "_IntegrationOptions") -> HostSettings:
+    """Snapshot selected settings once, without target or selected-build effects."""
     supplied = {
         "SSH_TARGET": args.ssh_target,
         "SSH_IDENTITY_FILE": args.ssh_identity_file,
         "BUILD_MANIFEST": args.build_manifest,
         "STOCK_MANIFEST": args.stock_manifest,
         "RUNTIME_ROOT": args.runtime_root,
+        "IMAGE_BYTE_LIMIT": args.image_byte_limit,
         "RENDER_NODE": args.render_node,
         "VIDEO_CAPS": args.video_caps,
         "WOLF_CONTAINER": args.wolf_container,
@@ -5322,7 +7641,13 @@ def _resolve_cli_settings(
         overrides["BATOCERA_GOW_INFRASTRUCTURE_CONTAINERS"] = " ".join(
             args.infrastructure_container
         )
-    settings = HostSettings.resolve(env_file=args.env_file, overrides=overrides)
+    return HostSettings.resolve(env_file=args.env_file, overrides=overrides)
+
+
+def _resolve_cli_settings(
+    args: "_IntegrationOptions", settings: HostSettings
+) -> tuple[SSHConfig | None, ContentRoots | None]:
+    """Validate exact effect authorization and native inputs from one snapshot."""
     args.host_root = settings.get("BATOCERA_GOW_HOST_ROOT", "/etc/wolf")
     args.local_root = settings.get("BATOCERA_GOW_LOCAL_ROOT", "/etc/wolf")
     args.wolf_container = settings.get("BATOCERA_GOW_WOLF_CONTAINER", "wolf")
@@ -5349,41 +7674,132 @@ def _resolve_cli_settings(
     runtime_value = settings.get("BATOCERA_GOW_RUNTIME_ROOT")
     args.runtime_root = Path(runtime_value) if runtime_value else evidence / "runtime"
     args.output = Path(
-        settings.get("BATOCERA_GOW_OUTPUT") or args.project_root / "output/integration"
+        settings.get("BATOCERA_GOW_OUTPUT")
+        or args.project_root / "output/diagnostics/integration"
     )
-    ssh = settings.ssh()
-    roots = (
-        None
-        if args.tier == "mrboom-smoke"
-        else ContentRoots.from_environment(settings.values)
-    )
+    ssh = settings.ssh() if args.target == "ssh" else None
     if (
-        ssh.target != args.native_authorized_target
-        or args.host_root != args.native_authorized_root
+        args.target == "local"
+        and re.fullmatch(
+            r"/tmp/gow-native-[a-f0-9]{32}",  # noqa: S108 - validates an explicit private-root contract, never allocates a shared temporary path.
+            args.host_root or "",
+        )
+        is None
     ):
+        message = (
+            "Local execution requires an explicit fresh /tmp/gow-native-<32hex> root"
+        )
+        raise NativeError(message)
+    if (
+        ssh.target if ssh is not None else "local"
+    ) != args.native_authorized_target or args.host_root != args.native_authorized_root:
         msg = "Explicit exact target/resource authorization is required"
         raise NativeError(msg)
     if os.environ.get("PYTEST_XDIST_WORKER"):
         msg = "Native execution refuses parallel pytest workers"
         raise NativeError(msg)
-    if (
-        args.build_manifest is None
-        or args.stock_manifest is None
-        or args.render_node is None
-        or args.video_caps is None
+    if args.build_manifest is None or args.stock_manifest is None:
+        message = "Selected build and stock manifests are required"
+        raise NativeError(message)
+    selected_build = record(json.loads(args.build_manifest.read_text(encoding="utf-8")))
+    selected_image = ImageSelection.from_record(selected_build)
+    session_required = any(
+        definition.applicable(selected_image)
+        and definition.adapter != "device-free-system"
+        for definition in resolve_selectors(args.selectors)
+    )
+    roots = (
+        ContentRoots.from_environment(settings.values)
+        if session_required
+        and (
+            settings.get("BATOCERA_GOW_ROMS_ROOT")
+            or settings.get("BATOCERA_GOW_BIOS_ROOT")
+        )
+        else None
+    )
+    if session_required and (args.render_node is None or args.video_caps is None):
+        message = "Selected session cases require installed render-node/video-caps"
+        raise NativeError(message)
+    return ssh, roots
+
+
+def _cli_selections(
+    *,
+    args: "_IntegrationOptions",
+    definitions: tuple[CaseDefinition, ...],
+    image_selection: ImageSelection,
+) -> tuple[
+    dict[str, object] | None,
+    dict[str, dict[str, object]],
+    dict[str, dict[str, object]],
+]:
+    """Admit explicit reproduction and replay inputs for the selected inventory."""
+    if args.replay_from is not None and (
+        args.reproduce_selection is not None or args.case_selection
     ):
-        msg = "Build/stock manifests and installed render-node/video-caps are required"
-        raise NativeError(msg)
-    return ssh, roots, settings
+        message = "replay-conflicting-explicit-inputs"
+        raise NativeError(message)
+    if (
+        args.reproduce_selection is not None
+        and sum(
+            definition.probe == "emulator" and definition.applicable(image_selection)
+            for definition in definitions
+        )
+        != 1
+    ):
+        message = "replay-ambiguous-global-selection"
+        raise NativeError(message)
+    selection = (
+        read_reproduction_record(args.reproduce_selection)
+        if args.reproduce_selection is not None
+        else None
+    )
+    case_selections: dict[str, dict[str, object]] = {}
+    replay_origins: dict[str, dict[str, object]] = {}
+    if args.replay_from is not None:
+        replay_inputs = load_replay(
+            path=args.replay_from, definitions=definitions, selection=image_selection
+        )
+        case_selections.update(
+            {name: replay.requested for name, replay in replay_inputs.items()}
+        )
+        replay_origins.update(
+            {name: replay.private_record() for name, replay in replay_inputs.items()}
+        )
+    for argument in args.case_selection:
+        name, separator, filename = argument.partition("=")
+        definition = get_case(name)
+        if definition.probe != "emulator":
+            message = "Replay selection requires an exact emulator case"
+            raise NativeError(message)
+        if definition.id not in {selected.id for selected in definitions}:
+            message = "Replay input does not belong to a selected case"
+            raise NativeError(message)
+        if not separator or not filename or name in case_selections:
+            msg = "Per-case reproduction must be a unique CASE=RECORD"
+            raise NativeError(msg)
+        case_selections[name] = read_reproduction_record(Path(filename))
+    return selection, case_selections, replay_origins
 
 
 def _cli_configuration(
-    args: argparse.Namespace,
+    args: "_IntegrationOptions",
     budgets: Budgets,
     roots: ContentRoots | None,
     settings: HostSettings,
 ) -> tuple[NativeConfig, BuildSnapshot, dict[str, dict[str, object]]]:
     """Bind explicit CLI inputs to the successful immutable local build snapshot."""
+    if (
+        args.build_manifest is None
+        or args.stock_manifest is None
+        or args.host_root is None
+        or args.uid is None
+        or args.gid is None
+        or args.infrastructure_container is None
+    ):
+        message = "Native CLI settings must be resolved before build assembly"
+        raise NativeError(message)
+    debug = "1" if args.debug == "on" else "0"
     runtime = (
         args.runtime_root
         or evidence_directory(args.project_root, args.build_manifest) / "runtime"
@@ -5395,7 +7811,7 @@ def _cli_configuration(
         DockerImages(docker_command(settings.values)),
     )
     image, source, stock, inventory = load_integrity(
-        args.build_manifest, args.stock_manifest, args.tier
+        args.build_manifest, args.stock_manifest, tuple(args.selectors)
     )
     build_record = record(json.loads(args.build_manifest.read_text(encoding="utf-8")))
     if image != snapshot.image or build_record.get("build_id") != snapshot.build_id:
@@ -5408,49 +7824,53 @@ def _cli_configuration(
     ):
         msg = "Explicit image profile differs from selected build"
         raise NativeError(msg)
-    selection = (
-        read_reproduction_record(args.reproduce_selection)
-        if args.reproduce_selection is not None
-        else None
+    definitions = resolve_selectors(args.selectors)
+    _require_cli_applicability(selection=image_selection, definitions=definitions)
+    selection, case_selections, replay_origins = _cli_selections(
+        args=args, definitions=definitions, image_selection=image_selection
     )
-    case_selections: dict[str, dict[str, object]] = {}
-    for argument in args.case_selection:
-        name, separator, filename = argument.partition("=")
-        emulator_case(name)
-        if not separator or not filename or name in case_selections:
-            msg = "Per-case reproduction must be a unique CASE=RECORD"
-            raise NativeError(msg)
-        case_selections[name] = read_reproduction_record(Path(filename))
     config = NativeConfig(
-        image,
-        source,
-        stock,
-        roots,
-        inventory,
-        args.render_node,
-        args.video_caps,
-        tuple(args.infrastructure_container),
-        args.host_root,
-        args.local_root,
-        args.wolf_container,
-        args.api_socket,
-        args.profile,
-        args.uid,
-        args.gid,
-        args.tier,
-        budgets,
-        selection,
-        args.negative_control,
-        case_selections,
-        expanded_selection=tuple(args.case),
-        frontend_scope=args.frontend_scope,
-        mrboom_display=args.mrboom_display,
-        windows_sdl_probe=Path(value)
-        if (value := settings.get("BATOCERA_GOW_WINDOWS_SDL_PROBE"))
-        else None,
+        image=image,
+        source=source,
+        stock_sha256=stock,
+        roots=roots,
+        target_kind=args.target,
+        target=settings.ssh().target if args.target == "ssh" else "local",
+        target_identity=_local_identity() if args.target == "local" else None,
+        inventory=inventory,
+        render_node=args.render_node,
+        video_caps=args.video_caps,
+        infrastructure=tuple(args.infrastructure_container),
+        host_root=args.host_root,
+        local_root=args.local_root,
+        wolf_container=args.wolf_container,
+        api_socket=args.api_socket,
+        profile=args.profile,
+        uid=args.uid,
+        gid=args.gid,
+        selectors=tuple(args.selectors),
+        budgets=budgets,
+        selection=selection,
+        case_selections=case_selections,
+        debug=debug,
+        replay_origins=replay_origins,
+        execution_mode=args.mode,
+        image_byte_limit=image_byte_limit(
+            args.image_byte_limit
+            if args.image_byte_limit is not None
+            else int(
+                settings.get("BATOCERA_GOW_IMAGE_BYTE_LIMIT", str(IMAGE_BYTE_CEILING))
+                or ""
+            )
+        ),
         project_root=args.project_root,
         image_selection=image_selection,
         build_id=text(build_record.get("build_id")),
+        session_required=any(
+            definition.applicable(image_selection)
+            and definition.adapter != "device-free-system"
+            for definition in resolve_selectors(args.selectors)
+        ),
         catalog=load_catalog(
             args.project_root
             / "tests/assets/media"
@@ -5461,177 +7881,390 @@ def _cli_configuration(
     return config, snapshot, case_selections
 
 
-def _apply_cli_qualifications(
-    coordinator: Coordinator,
-    args: argparse.Namespace,
-    case_selections: dict[str, dict[str, object]],
+def _cli_invocation_context(args: "_IntegrationOptions") -> dict[str, object]:
+    """Describe requested policy without promoting unobserved inputs to authority."""
+    return {
+        "run_id": uuid.uuid4().hex,
+        "selectors": list(args.selectors),
+        "mode": args.mode,
+        "effective_debug": "1" if args.debug == "on" else "0",
+        "debug_source": "integration-cli",
+        "stage": "preparation",
+        "actions_began": False,
+        "image": None,
+        "build_id": None,
+        "selection": None,
+        "target": None,
+        "target_identity": None,
+        "host_root": None,
+        "host_execution_context": None,
+    }
+
+
+def _cli_failure_summary(operation: str, error: BaseException) -> dict[str, object]:
+    """Expose attribution and errno, never original text, operands or environment."""
+    return {
+        "operation": operation,
+        "class": type(error).__name__,
+        "errno": error.errno if isinstance(error, OSError) else None,
+    }
+
+
+def _publish_cli_preparation_failure(
+    *,
+    error: BaseException,
+    operation: str,
+    context: RunContext | None,
+    envelope: dict[str, object],
 ) -> None:
-    """Revalidate exact private proof before allowing any expanded native replay."""
-    qualified_inputs: dict[str, QualifiedInput] = {}
-    for path in args.qualification:
-        qualified = coordinator.load_qualification(path)
-        name = qualified.identity.case
-        if name in qualified_inputs:
-            msg = "Duplicate expanded qualification"
-            raise NativeError(msg)
-        if not args.case or name in args.case:
-            qualified_inputs[name] = qualified
-    for name, qualified in qualified_inputs.items():
-        if name in case_selections and case_selections[name] != qualified.selection:
-            msg = "Expanded replay differs from qualified selection"
-            raise NativeError(msg)
-    coordinator.config = replace(coordinator.config, qualified_inputs=qualified_inputs)
+    """Retain the primary cause, with independent private publication if necessary."""
+    envelope["last_entered"] = operation
+    public: dict[str, object] = {
+        "status": "failed",
+        "failure": _cli_failure_summary(operation, error),
+        "hint": "Check native invocation inputs; inspect the private failure context",
+    }
+    publication_failures: list[dict[str, object]] = []
+    private_context: Path | None = None
+    if context is not None:
+        try:
+            context.failed(operation=operation, error=error)
+            context.settled("failed", cleanup_complete=True)
+            private_context = context.artifacts.path / "run-context.json"
+        except (NativeError, OSError, ValueError, TypeError) as publication:
+            publication_failures.append(
+                failure_record("publish-preparation", publication)
+            )
+        finally:
+            context.close()
+    if private_context is None:
+        try:
+            retained = retain_emergency_failure(
+                primary_failure=failure_record(operation, error),
+                publication_failure=(
+                    publication_failures[0] if publication_failures else None
+                ),
+                original_run=(
+                    Path(text(envelope["artifact_directory"]))
+                    if "artifact_directory" in envelope
+                    else None
+                ),
+                last_context=context.state if context is not None else envelope,
+                preparation={"status": "failed", "actions_began": False},
+            )
+            private_context = retained / "foreground-failure.json"
+        except (NativeError, OSError, ValueError, TypeError) as publication:
+            publication_failures.append(
+                failure_record("publish-independent-preparation", publication)
+            )
+    if private_context is not None:
+        public["private_failure_context"] = str(private_context)
+    else:
+        public["private_failure_context_unavailable"] = True
+        public["hint"] = (
+            "Private evidence publication failed; check local evidence storage"
+        )
+    if publication_failures:
+        public["publication_failures"] = [
+            {key: failure.get(key) for key in ("operation", "class", "errno")}
+            for failure in publication_failures
+        ]
+    sys.stderr.write(json.dumps(public, sort_keys=True) + "\n")
 
 
-def _check_cli_parent_input(
-    coordinator: Coordinator,
-    environment: Mapping[str, str],
-    ssh: SSHConfig | None,
-) -> bool:
-    """Run the existing finite check before a full native44 CLI allocation."""
-    config = coordinator.config
-    if (
-        config.tier != "regression"
-        or config.image_selection.display_backend != "stock-labwc"
-    ):
-        return True
-    if ssh is None:
-        message = "Normal parent-input regression requires authorized SSH transport"
+def _require_cli_authorization(*, authorized: bool) -> None:
+    """Require explicit native opt-in before reading target configuration."""
+    if not authorized:
+        message = "Explicit --authorize-native is required before target effects"
         raise NativeError(message)
 
-    parent_artifacts = Artifacts(coordinator.artifacts.path, uuid.uuid4().hex)
-    try:
-        coordinator.parent_input = ParentInputChecks(
-            root=config.project_root,
-            image=config.image,
-            build_id=config.build_id,
-            processes=SystemProcesses(),
-            environment=environment,
-            remote=SSHTransport(
-                ssh,
-                files("batocera_gow.host")
-                .joinpath("parent_input_remote.py")
-                .read_text(encoding="utf-8"),
-            ),
-            native=config,
-        ).run(parent_artifacts)
-        coordinator.parent_input_evidence = (
-            (parent_artifacts.path / "parent-input-report.json")
-            .relative_to(coordinator.artifacts.path)
-            .as_posix()
-        )
-    finally:
-        parent_artifacts.close()
-    return coordinator.parent_input.get("status") == "passed"
 
+def _prepare_image_cli(args: "_IntegrationOptions") -> int:
+    """Prepare one exact image over SSH and report delivery after settlement."""
+    # NativeSession imports Coordinator; invocation assembly breaks that cycle.
+    from batocera_gow.host.native_preparation import open_native_session  # noqa: PLC0415
 
-def _run_cli(args: argparse.Namespace, budgets: Budgets) -> int:
-    """Own local evidence and interruption cleanup for an authorized native run."""
-    if not args.authorize_native:
-        msg = "Explicit --authorize-native is required before SSH"
-        raise NativeError(msg)
-    ssh, roots, settings = _resolve_cli_settings(args)
-    config, _snapshot, case_selections = _cli_configuration(
-        args, budgets, roots, settings
-    )
+    operation = "resolve-settings"
     run_id = uuid.uuid4().hex
-    artifacts = Artifacts(args.output, run_id)
+    receipt: Path | None = None
     try:
-        coordinator = Coordinator(
-            config,
-            SSHTransport(
-                ssh,
-                files("batocera_gow.host")
-                .joinpath("native_remote.py")
-                .read_text(encoding="utf-8"),
-            ),
-            SystemClock(),
-            artifacts,
-            run_id,
+        settings = _cli_settings(args)
+        operation = "validate-image-byte-limit"
+        image_byte_limit(
+            int(
+                settings.get("BATOCERA_GOW_IMAGE_BYTE_LIMIT", str(IMAGE_BYTE_CEILING))
+                or ""
+            )
         )
-
-        _apply_cli_qualifications(coordinator, args, case_selections)
-        coordinator.parent_input_environment = settings.values
-
-        def interrupted(signum: int, _frame: object) -> None:
-            coordinator.interrupted = "Operator signal " + str(signum)
-            raise InterruptedError(coordinator.interrupted)
-
-        previous = {
-            s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM)
-        }
-        try:
-            report = coordinator.run()
-        finally:
-            for signum, handler in previous.items():
-                signal.signal(signum, handler)
-        sys.stdout.write(
-            str(
+        root = args.project_root.resolve()
+        output = Path(
+            settings.get("BATOCERA_GOW_OUTPUT")
+            or root / "output/diagnostics/integration"
+        )
+        receipt = output.absolute() / run_id / "run-context.json"
+        operation = "prepare-image"
+        with open_native_session(
+            settings=settings,
+            project_root=root,
+            authorized_target=args.native_authorized_target,
+            authorized_root=args.native_authorized_root,
+            enabled=args.authorize_native,
+            worker_environment=os.environ,
+            session_required=False,
+            run_id=run_id,
+            retire_obsolete_images=args.retire_obsolete_images,
+        ) as session:
+            operation = "finalize-image-preparation"
+    except (NativeError, MediaError, OSError, ValueError, TypeError) as error:
+        if receipt is not None and receipt.is_file():
+            sys.stderr.write(
                 json.dumps(
                     {
                         "run_id": run_id,
-                        "status": report["status"],
-                        "frontend_scope": report["frontend_scope"],
-                        "frontend_keyboard": report["frontend_keyboard"],
-                        "artifacts": str(artifacts.path),
-                        "emulator_exit_coverage": report["emulator_exit_coverage"],
-                    }
+                        "status": "failed",
+                        "failure": _cli_failure_summary(operation, error),
+                        "private_failure_context": str(receipt),
+                    },
+                    sort_keys=True,
                 )
+                + "\n"
+            )
+        else:
+            _publish_cli_preparation_failure(
+                error=error,
+                operation=operation,
+                context=None,
+                envelope={"run_id": run_id, "stage": "preparation"},
+            )
+        return 2
+
+    return _report_image_preparation(session)
+
+
+def _report_image_preparation(session: "NativeSession") -> int:
+    """Reduce delivery independently of the empty runtime-case aggregate."""
+    report = session.finish()
+    preparation = record(report["preparation"])
+    reused = preparation.get("reused")
+    delivered = (
+        session.prepared
+        and preparation.get("status") == "passed"
+        and type(reused) is bool
+    )
+    cleanup = report["cleanup_complete"] is True
+    evidence = report["evidence_complete"] is True
+    passed = delivered and cleanup and evidence
+    summary = {
+        "run_id": session.artifacts.path.name,
+        "image": session.snapshot.image,
+        "build_id": session.snapshot.build_id,
+        "status": "passed" if passed else "failed",
+        "delivery": ("reused" if reused is True else "loaded") if delivered else None,
+        "cleanup_complete": cleanup,
+        "evidence_complete": evidence,
+        "private_evidence": str(
+            session.artifacts.path / "image-preparation-private.json"
+        ),
+        "private_context": str(session.artifacts.path / "run-context.json"),
+    }
+    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    return 0 if passed else 1
+
+
+def _local_workflow_cleanup(
+    args: "_IntegrationOptions", settings: HostSettings, snapshot: BuildSnapshot
+) -> "WorkflowCleanup | None":
+    """Assemble local cleanup only after the run's selected build is admitted."""
+    if args.target != "local":
+        return None
+    from batocera_gow.host.cleanup import WorkflowCleanup  # noqa: PLC0415 - manual cleanup imports this transport.
+
+    if args.build_manifest is None or args.stock_manifest is None:
+        message = "Local cleanup requires the verified build and stock manifests"
+        raise NativeError(message)
+    return WorkflowCleanup.configured(
+        settings=settings,
+        snapshot=snapshot,
+        manifest=args.build_manifest,
+        stock=args.stock_manifest,
+    )
+
+
+def _run_cli(args: "_IntegrationOptions", budgets: Budgets) -> int:
+    """Commit private invocation context before fallible native preparation."""
+    # NativeSession imports Coordinator; invocation assembly breaks that cycle.
+    from batocera_gow.host.native_preparation import NativeSession  # noqa: PLC0415
+
+    envelope = _cli_invocation_context(args)
+    context: RunContext | None = None
+    artifacts: Artifacts | None = None
+    operation = "authorize-native"
+    try:
+        try:
+            _require_cli_authorization(authorized=args.authorize_native)
+            operation = "resolve-settings"
+            settings = _cli_settings(args)
+            args.output = Path(
+                settings.get("BATOCERA_GOW_OUTPUT")
+                or args.project_root / "output/diagnostics/integration"
+            )
+            operation = "allocate-private-context"
+            artifacts = Artifacts(args.output, text(envelope["run_id"]))
+            envelope["artifact_directory"] = str(artifacts.path)
+            context = RunContext(artifacts, envelope)
+            operation = "observe-host-context"
+            context.entered(
+                operation=operation, stage="preparation", case_id=None, facts={}
+            )
+            envelope["host_execution_context"] = observe_host_context()
+            context.state["host_execution_context"] = envelope["host_execution_context"]
+            context.completed(operation)
+            operation = "resolve-native-settings"
+            context.entered(
+                operation=operation, stage="preparation", case_id=None, facts={}
+            )
+            ssh, roots = _resolve_cli_settings(args, settings)
+            context.completed(operation)
+            operation = "verify-selected-build"
+            context.entered(
+                operation=operation, stage="preparation", case_id=None, facts={}
+            )
+            config, snapshot, _selections = _cli_configuration(
+                args=args, budgets=budgets, roots=roots, settings=settings
+            )
+            context.completed(operation)
+            operation = "assemble-native-session"
+            context.entered(
+                operation=operation, stage="preparation", case_id=None, facts={}
+            )
+            transport = _cli_transport(ssh)
+            cleanup = _local_workflow_cleanup(
+                args=args, settings=settings, snapshot=snapshot
+            )
+            artifacts.put(
+                "invocation-preparation.json",
+                json.dumps(context.state, sort_keys=True).encode() + b"\n",
+            )
+            context.close()
+            envelope.update(context.state)
+            context = None
+            session = NativeSession(
+                snapshot=snapshot,
+                config=config,
+                transport=transport,
+                images=DockerImages(docker_command(settings.values)),
+                artifacts=artifacts,
+                workflow_cleanup=cleanup,
+            )
+        except (NativeError, MediaError, OSError, ValueError) as error:
+            _publish_cli_preparation_failure(
+                error=error, operation=operation, context=context, envelope=envelope
+            )
+            return 2
+        return _execute_cli_session(args=args, session=session)
+    finally:
+        if context is not None:
+            context.close()
+        if artifacts is not None:
+            artifacts.close()
+
+
+def _execute_cli_session(
+    *, args: "_IntegrationOptions", session: "NativeSession"
+) -> int:
+    """Execute the prepared canonical owner with borrowed signal handlers."""
+    run_id = session.artifacts.path.name
+
+    cancel_signal: int | None = None
+
+    def interrupted(signum: int, _frame: object) -> None:
+        nonlocal cancel_signal
+        cancel_signal = signum
+        raise InterruptedError("Operator signal " + str(signum))
+
+    previous = {
+        s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        with session:
+            session.run(*args.selectors)
+        report = session.finish()
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "status": report["status"],
+                }
             )
             + "\n"
         )
+        if cancel_signal is not None:
+            return 128 + cancel_signal
         return 0 if report["status"] == "passed" else 1
-    finally:
-        artifacts.close()
-
-
-def _plan_selection(args: argparse.Namespace) -> ImageSelection:
-    """Validate explicitly requested plan cases against the selected stock catalog."""
-    selection = profile_selection(args.image_profile or "batocera-v43.1-generic")
-    if (
-        args.operation == "plan"
-        and selection.display_backend == "xwayland-openbox"
-        and args.mrboom_display == "wayland"
-    ):
-        msg = "Legacy MrBoom requires the selected X11 display route"
-        raise NativeError(msg)
-    selected = emulator_tier(args.tier)
-    if (
-        args.operation == "plan"
-        and selected is not None
-        and selected not in emulator_cases(selection)
-    ):
-        msg = "Selected emulator case is unavailable for this image profile"
-        raise NativeError(msg)
-    if (
-        args.operation == "plan"
-        and args.frontend_scope == "display"
-        and selection.display_backend != "stock-labwc"
-    ):
-        msg = "Display frontend scope requires stock-labwc"
-        raise NativeError(msg)
-    if args.case and args.operation == "plan":
-        catalog_path = (
-            args.project_root
-            / "tests/assets/media"
-            / StockContract(selection).catalog_asset
-        )
-        available = {
-            case.identifier
-            for case in load_cases(
-                args.project_root / "tests/assets/media/cases.json",
-                catalog_path=catalog_path,
-                selection=selection,
+    except BaseException:
+        if session.emergency_contexts:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "status": "failed",
+                        "private_failure_contexts": [
+                            str(path) for path in session.emergency_contexts
+                        ],
+                    }
+                )
+                + "\n"
             )
-        }
-        if any(name not in available for name in args.case):
-            msg = "Expanded case is not declared in the selected project"
-            raise NativeError(msg)
-    return selection
+        raise
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        session.context.close()
 
 
-def _review_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+def _require_review_origin(origin: Path | None) -> Path:
+    """Require one explicit canonical origin without selecting a fallback."""
+    if origin is None:
+        message = "Explicit canonical review origin is required"
+        raise NativeError(message)
+    return origin
+
+
+def _review_cli(args: "_IntegrationOptions", parser: argparse.ArgumentParser) -> int:
     """Validate and publish an independent local review without native execution."""
+    if args.review_case is not None and "/" in args.review_case:
+        if (
+            not args.reviewer
+            or args.judgments is None
+            or args.accept_capture
+            or args.selectors
+            or len(args.from_run) > 1
+            or bool(args.from_run) == (args.review_report is not None)
+        ):
+            parser.error(
+                "Canonical review needs one origin, reviewer and "
+                "per-capture content judgments"
+            )
+        from batocera_gow.host.integration_review_session import review_saved_case  # noqa: PLC0415 - local-only review reuses the coordinator reducer.
+
+        try:
+            supplied = read_reproduction_record(args.judgments)
+            judgments = supplied
+            origin = args.from_run[0] if args.from_run else args.review_report
+            origin = _require_review_origin(origin)
+            reviewed = review_saved_case(
+                report_path=origin,
+                case_id=args.review_case,
+                reviewer=args.reviewer,
+                judgments=judgments,
+            )
+        except (NativeError, OSError, ValueError, KeyError) as error:
+            sys.stderr.write(
+                "Native content review refused (" + type(error).__name__ + ")\n"
+            )
+            return 2
+        sys.stdout.write(str(reviewed) + "\n")
+        return 0
     if (
         args.review_report is None
         or args.stock_manifest is None
@@ -5674,220 +8307,413 @@ def _review_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:  # noqa: PLR0915 - keep the maintained CLI's complete option contract together.
-    """Expose target-independent planning and explicitly authorized native tiers."""
+def _local_identity() -> dict[str, str]:
+    """Observe local identity lazily after the host module has loaded."""
+    from batocera_gow.host.native_local import local_target_identity  # noqa: PLC0415 - local transport shares this module's delivered protocol.
+
+    return local_target_identity()
+
+
+def _cli_transport(ssh: SSHConfig | None) -> DeliveredTransport:
+    """Choose only the configured SSH or fixed local checked helper."""
+    payload = (
+        files("batocera_gow.host")
+        .joinpath("native_remote.py")
+        .read_text(encoding="utf-8")
+    )
+    if ssh is not None:
+        return SSHTransport(ssh, payload)
+    from batocera_gow.host.native_local import LocalTransport  # noqa: PLC0415 - local transport inherits the shared protocol.
+
+    return LocalTransport(payload)
+
+
+class IntegrationArguments(argparse.Namespace):
+    """Concrete argparse namespace; the parser alone supplies runtime defaults."""
+
+
+class _IntegrationOptions(Protocol):
+    """Parsed host command fields, separate from stock interpreter policy."""
+
+    operation: str
+    selectors: list[str]
+    project_root: Path
+    env_file: Path | None
+    image_profile: str | None
+    target: str
+    mode: str
+    debug: str
+    from_run: list[Path]
+    recovery_timeout_seconds: float | None
+    require: list[str] | None
+    export_summary: Path | None
+    review_report: Path | None
+    reviewer: str | None
+    review_case: str | None
+    judgments: Path | None
+    accept_capture: list[str]
+    authorize_native: bool
+    native_authorized_target: str | None
+    native_authorized_root: str | None
+    runtime_root: Path | None
+    build_manifest: Path | None
+    stock_manifest: Path | None
+    output: Path | None
+    render_node: str | None
+    video_caps: str | None
+    ssh_target: str | None
+    ssh_identity_file: str | None
+    wolf_container: str | None
+    api_socket: str | None
+    host_root: str | None
+    local_root: str | None
+    profile: str | None
+    uid: int | None
+    gid: int | None
+    infrastructure_container: list[str] | None
+    reproduce_selection: Path | None
+    replay_from: Path | None
+    case_selection: list[str]
+    image_byte_limit: int | None
+    retire_obsolete_images: bool
+
+
+def _argument_parser() -> argparse.ArgumentParser:
+    """Declare the single canonical command interface and its existing defaults."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "operation",
+        choices=(
+            "list",
+            "run",
+            "prepare-image",
+            "report",
+            "review",
+            "collect",
+            "cleanup",
+        ),
+        help="prepare-image delivers one explicit build over SSH without running tests",
+    )
+    parser.add_argument("selectors", nargs="*")
     parser.add_argument("--project-root", type=Path, default=Path.cwd())
     parser.add_argument("--env-file", type=Path)
-    parser.add_argument("--runtime-root", type=Path)
     parser.add_argument(
-        "--image-profile",
-        choices=("batocera-v43.1-generic", "batocera-v44-v3"),
-        help="Plan a declared profile; run refuses a mismatch with build evidence",
+        "--image-profile", choices=("batocera-v43.1-generic", "batocera-v44-v3")
     )
+    parser.add_argument("--target", choices=("ssh", "local"), default="ssh")
+    parser.add_argument(
+        "--mode", choices=("packaged", "development"), default="packaged"
+    )
+    parser.add_argument("--debug", choices=("on", "off"), default="on")
+    parser.add_argument("--image-byte-limit", type=int)
+    parser.add_argument(
+        "--retire-obsolete-images",
+        action="store_true",
+        help="allow guarded Wolf test-image retirement if a cold upload lacks space",
+    )
+    parser.add_argument("--from-run", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--recovery-timeout-seconds",
+        type=float,
+        help="absolute recovery budget for interrupted SSH cleanup --from-run only",
+    )
+    parser.add_argument("--require", nargs="+")
+    parser.add_argument("--export-summary", type=Path)
+    parser.add_argument("--replay-from", type=Path)
+    parser.add_argument("--authorize-native", action="store_true")
     parser.add_argument("--native-authorized-target")
     parser.add_argument("--native-authorized-root")
-    parser.add_argument("operation", choices=("plan", "run", "review"))
-    parser.add_argument(
-        "--frontend-scope",
-        choices=("full", "display"),
-        default="full",
-        help="Full keyboard diagnostic by default; display omits keyboard input",
-    )
-    parser.add_argument(
-        "--mrboom-display",
-        choices=("wayland", "x11"),
-        default="",
-        help="Select MrBoom's display route; defaults to the selected image backend",
-    )
-    parser.add_argument(
-        "--tier",
-        choices=(
-            "frontend-receivers",
-            "frontend-smoke",
-            "receiver-smoke",
-            "regression",
-            "expanded",
-            *(case.tier for case in EMULATOR_CASES),
-        ),
-        default="frontend-receivers",
-    )
-    parser.add_argument(
-        "--authorize-native",
-        action="store_true",
-        help=(
-            "Authorize this target's suite-owned native lobbies/state/input "
-            "and bounded owned cleanup only"
-        ),
-    )
-    parser.add_argument("--build-manifest", type=Path)
-    parser.add_argument("--stock-manifest", type=Path)
-    parser.add_argument("--render-node")
-    parser.add_argument("--video-caps")
-    parser.add_argument("--ssh-target")
-    parser.add_argument("--ssh-identity-file")
-    parser.add_argument("--wolf-container")
-    parser.add_argument("--api-socket")
-    parser.add_argument("--host-root")
-    parser.add_argument("--local-root")
-    parser.add_argument("--profile")
+    for name in (
+        "runtime-root",
+        "build-manifest",
+        "stock-manifest",
+        "output",
+        "reproduce-selection",
+        "review-report",
+        "judgments",
+    ):
+        parser.add_argument("--" + name, type=Path)
+    for name in (
+        "render-node",
+        "video-caps",
+        "ssh-target",
+        "ssh-identity-file",
+        "wolf-container",
+        "api-socket",
+        "host-root",
+        "local-root",
+        "profile",
+        "reviewer",
+        "review-case",
+    ):
+        parser.add_argument("--" + name)
     parser.add_argument("--uid", type=int)
     parser.add_argument("--gid", type=int)
     parser.add_argument("--infrastructure-container", action="append")
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--reproduce-selection", type=Path)
-    parser.add_argument(
-        "--case-selection",
-        action="append",
-        default=[],
-        metavar="CASE=RECORD",
-        help=(
-            "Replay one exact private selection in regression/expanded; repeat per case"
-        ),
-    )
-    parser.add_argument(
-        "--qualification",
-        action="append",
-        default=[],
-        type=Path,
-        help=(
-            "Explicit private selected-run proof for expanded; never scans directories"
-        ),
-    )
-    parser.add_argument(
-        "--case",
-        action="append",
-        default=[],
-        metavar="CASE",
-        help=("Expanded selection; absent qualified proof remains a visible gap"),
-    )
-    parser.add_argument("--review-report", type=Path)
-    parser.add_argument("--reviewer")
-    parser.add_argument("--review-case", choices=VISUAL_CASES)
-    parser.add_argument(
-        "--judgments",
-        type=Path,
-        help="Private JSON Xenia fresh/cold response or xemu selected-guest judgments",
-    )
-    parser.add_argument(
-        "--accept-capture",
-        action="append",
-        default=[],
-        choices=MRBOOM_CAPTURES,
-        help="Explicit human title/Quick Menu/title judgment for each capture",
-    )
-    parser.add_argument("--negative-control", choices=EMULATOR_CONTROLS, default="none")
+    parser.add_argument("--case-selection", action="append", default=[])
+    parser.add_argument("--accept-capture", action="append", default=[])
     for name, value in Budgets().as_dict().items():
         parser.add_argument("--" + name + "-seconds", type=float, default=value)
-    args = parser.parse_args(argv)
-    if args.operation == "review":
-        return _review_cli(args, parser)
-    try:
-        plan_selection = _plan_selection(args)
-    except NativeError as error:
-        parser.error(str(error))
-    try:
-        budgets = Budgets(
-            **{
-                name: number(getattr(args, name + "_seconds"))
-                for name in Budgets().as_dict()
+    return parser
+
+
+def _recovery_cli(args: _IntegrationOptions, parser: argparse.ArgumentParser) -> int:
+    """Reconcile one explicit saved origin with fresh target and root authorization."""
+    if len(args.from_run) != 1 or args.selectors:
+        parser.error(
+            "collect/cleanup require exactly one --from-run and accept no selectors"
+        )
+    from batocera_gow.host.integration_recovery import reconcile_run  # noqa: PLC0415 - explicit recovery borrows the coordinator, never test execution.
+
+    overrides = {
+        "BATOCERA_GOW_" + name: str(value)
+        for name, value in (
+            ("SSH_TARGET", args.ssh_target),
+            ("SSH_IDENTITY_FILE", args.ssh_identity_file),
+            ("HOST_ROOT", args.host_root),
+        )
+        if value is not None
+    }
+    settings = HostSettings.resolve(env_file=args.env_file, overrides=overrides)
+    ssh = settings.ssh() if args.target == "ssh" else None
+    root = settings.get("BATOCERA_GOW_HOST_ROOT", "/etc/wolf") or ""
+    report = reconcile_run(
+        args.from_run[0],
+        operation=args.operation,
+        transport=_cli_transport(ssh),
+        parent_transport=SSHTransport(
+            ssh,
+            files("batocera_gow.host")
+            .joinpath("parent_input_remote.py")
+            .read_text(encoding="utf-8"),
+        )
+        if ssh is not None
+        else None,
+        target=ssh.target if ssh is not None else "local",
+        authorized_target=args.native_authorized_target,
+        host_root=root,
+        authorized_root=args.native_authorized_root,
+        enabled=args.authorize_native,
+        output_root=args.output,
+        recovery_timeout_seconds=args.recovery_timeout_seconds,
+    )
+    sys.stdout.write(
+        json.dumps(
+            {
+                "operation": report["operation"],
+                "status": report["status"],
+                "acceptance_complete": False,
+                "test_execution_resumed": False,
             }
         )
-    except NativeError as error:
-        sys.stderr.write(str("Native budget invalid: " + str(error)) + "\n")
-        return 2
-    if (
-        (args.case_selection and args.tier not in ("regression", "expanded"))
-        or ((args.qualification or args.case) and args.tier != "expanded")
-        or len(args.case) != len(set(args.case))
-    ):
-        parser.error("Per-case inputs/qualification require their matching matrix tier")
-    if args.operation == "plan":
-        sys.stdout.write(
-            str(
-                json.dumps(
-                    {
-                        "tier": args.tier,
-                        "frontend_scope": args.frontend_scope,
-                        "mrboom_display": args.mrboom_display
-                        or (
-                            "x11"
-                            if plan_selection.display_backend == "xwayland-openbox"
-                            else "wayland"
-                        ),
-                        "frontend_keyboard": (
-                            "not-run"
-                            if args.frontend_scope == "display"
-                            else "required"
-                        ),
-                        **plan_selection.record(),
-                        "requested_cases": (
-                            [
-                                *(
-                                    ("parent-input",)
-                                    if plan_selection.display_backend == "stock-labwc"
-                                    else ()
-                                ),
-                                "frontend",
-                                "receivers",
-                                *(
-                                    case.identifier
-                                    for case in emulator_cases(plan_selection)
-                                ),
-                            ]
-                            if args.tier == "regression"
-                            else ["frontend", "receivers"]
-                            if args.tier == "expanded"
-                            else [selected_case.identifier]
-                            if (selected_case := emulator_tier(args.tier)) is not None
-                            else ["frontend"]
-                            if args.tier == "frontend-smoke"
-                            else ["receivers"]
-                            if args.tier == "receiver-smoke"
-                            else ["frontend", "receivers"]
-                        ),
-                        "receiver_checks": (
-                            RECEIVER_CASES
-                            if args.tier
-                            in (
-                                "frontend-receivers",
-                                "receiver-smoke",
-                                "regression",
-                                "expanded",
-                            )
-                            else ()
-                        ),
-                        "budgets_seconds": budgets.as_dict(),
-                        "expanded_requested": args.case,
-                        "qualification_record_count": len(args.qualification),
-                        "qualification_validation": (
-                            "Run validates explicit records before any SSH; "
-                            "plan does not establish qualification"
-                        ),
-                        "coverage": advertised_coverage(
-                            (),
-                            (),
-                            project_root=args.project_root,
-                            selection=plan_selection,
-                        ),
-                        "native_effects": False,
-                        "limits": LIMITS,
-                    },
-                    indent=2,
+        + "\n"
+    )
+    return 0 if report["status"] == "completed" else 1
+
+
+def _retention_summary(paths: Sequence[Path]) -> list[dict[str, object]]:
+    """Show only disposition in the order of the explicit saved origins."""
+    now = time.time()
+    policy = RetentionPolicy()
+    result: list[dict[str, object]] = []
+    for path in paths:
+        try:
+            state = preview_retention(path.parent, policy=policy, now=now)
+        except (NativeError, OSError, ValueError, TypeError):
+            result.append({"eligibility": "unavailable", "retirement": None})
+        else:
+            retirement = state["retirement"]
+            result.append(
+                {
+                    "eligibility": state["eligibility"],
+                    "retirement": record(retirement)["status"]
+                    if retirement is not None
+                    else None,
+                }
+            )
+    return result
+
+
+def _report_cli(args: _IntegrationOptions, parser: argparse.ArgumentParser) -> int:
+    """Compose explicit complete saved origins without granting native effects."""
+    if not args.from_run or args.selectors:
+        parser.error(
+            "report requires explicit --from-run origins and --require selectors"
+        )
+    from batocera_gow.host.integration_report import (  # noqa: PLC0415 - read-only admission imports the shared coordinator.
+        compose_saved_runs,
+        export_public_summary,
+        public_summary,
+        saved_report_path,
+    )
+
+    paths = [saved_report_path(path) for path in args.from_run]
+    report: dict[str, object]
+    if any(path.name == "progress.json" for path in paths):
+        summary: dict[str, object] = {
+            "status": "incomplete",
+            "acceptance_complete": False,
+            "foreground_context": "nonterminal",
+        }
+        report = summary
+    else:
+        selected = args.require or tuple(
+            dict.fromkeys(
+                text(record(row).get("case_id"))
+                for path in paths
+                for row in sequence(
+                    record(json.loads(read_private_artifact(path))).get("cases")
                 )
+            )
+        )
+        try:
+            report = compose_saved_runs(paths, require=selected)
+        except (DiagnosticEvidenceExpiredError, RetirementIncompleteError):
+            report = {"status": "incomplete", "acceptance_complete": False}
+        summary = public_summary(report)
+    if args.export_summary is not None:
+        export_public_summary(args.export_summary, report)
+    else:
+        summary["diagnostic_retention"] = _retention_summary(paths)
+    sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return (
+        0
+        if summary.get("status") == "passed"
+        and summary.get("acceptance_complete") is True
+        else 1
+    )
+
+
+class NoApplicableCasesError(NativeError):
+    """Every resolved case is inapplicable to the selected image."""
+
+
+def _require_cli_applicability(
+    *,
+    selection: ImageSelection,
+    definitions: tuple[CaseDefinition, ...],
+) -> None:
+    """Refuse recipes inapplicable to the explicit or actually selected image."""
+    if not any(case.applicable(selection) for case in definitions):
+        message = "No applicable integration cases for the selected image"
+        raise NoApplicableCasesError(message)
+
+
+def _dispatch_cli(args: _IntegrationOptions, parser: argparse.ArgumentParser) -> int:
+    """Dispatch authorized operations before attempting case selection."""
+    if args.operation in ("collect", "cleanup"):
+        return _recovery_cli(args, parser)
+    if args.operation == "report":
+        return _report_cli(args, parser)
+    if args.operation == "prepare-image":
+        _require_prepare_image_args(args, parser)
+        return _prepare_image_cli(args)
+    selection = profile_selection(args.image_profile or "batocera-v43.1-generic")
+    definitions = resolve_selectors(args.selectors or ("all",))
+    if args.operation == "list":
+        from batocera_gow.host.integration_report import saved_report_path  # noqa: PLC0415 - saved admission shares the coordinator.
+
+        saved = (
+            {
+                "diagnostic_retention": _retention_summary(
+                    [saved_report_path(path) for path in args.from_run]
+                )
+            }
+            if args.from_run
+            else {}
+        )
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "manifest_version": MANIFEST_VERSION,
+                    **selection.record(),
+                    "cases": [case.record(selection) for case in definitions],
+                    "native_effects": False,
+                    **saved,
+                },
+                indent=2,
+                sort_keys=True,
             )
             + "\n"
         )
         return 0
+    if not args.selectors:
+        parser.error("run requires SELECTOR...")
+    if args.image_profile is not None:
+        _require_cli_applicability(selection=selection, definitions=definitions)
+    budgets = Budgets(
+        **{
+            name: number(getattr(args, name + "_seconds"))
+            for name in Budgets().as_dict()
+        }
+    )
+    return _run_cli(args, budgets)
+
+
+def _require_prepare_image_args(
+    args: _IntegrationOptions, parser: argparse.ArgumentParser
+) -> None:
+    """Require deliberate image selection and permission flags before settings."""
+    if args.selectors or args.mode != "packaged" or args.image_profile is not None:
+        parser.error("prepare-image selects an image only through --build-manifest")
+    if args.target != "ssh":
+        parser.error("prepare-image requires an SSH target")
+    if args.build_manifest is None:
+        parser.error("prepare-image requires an explicit --build-manifest")
+    if not (
+        args.authorize_native
+        and args.native_authorized_target
+        and args.native_authorized_root
+    ):
+        parser.error(
+            "prepare-image requires --authorize-native, "
+            "--native-authorized-target and --native-authorized-root"
+        )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """List or execute canonical selectors; obsolete launch tiers are gone."""
+    parser = _argument_parser()
+    # argparse supplies the protocol fields only after a successful parse.
+    args = cast(
+        "_IntegrationOptions",
+        cast("object", parser.parse_args(args=argv, namespace=IntegrationArguments())),
+    )
+    if args.retire_obsolete_images and args.operation != "prepare-image":
+        parser.error(
+            "--retire-obsolete-images belongs to prepare-image (upload-image.sh)"
+        )
+    if args.operation != "report" and (
+        args.require is not None or args.export_summary is not None
+    ):
+        parser.error("--require and --export-summary belong to report")
+    if args.recovery_timeout_seconds is not None:
+        if args.operation != "cleanup" or args.target != "ssh":
+            parser.error(
+                "--recovery-timeout-seconds is only for SSH cleanup --from-run"
+            )
+        if not 0 < args.recovery_timeout_seconds <= MAX_RECOVERY_TIMEOUT_SECONDS:
+            parser.error(
+                "--recovery-timeout-seconds requires positive finite seconds "
+                f"up to {MAX_RECOVERY_TIMEOUT_SECONDS}"
+            )
+    if args.operation == "review":
+        return _review_cli(args, parser)
     try:
-        return _run_cli(args, budgets)
+        return _dispatch_cli(args, parser)
+    except NoApplicableCasesError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 2
     except (NativeError, MediaError, OSError, ValueError) as error:
         message = (
-            str(error)
-            if isinstance(error, (NativeError, MediaError))
-            else "Native configuration or build input is invalid or unavailable"
+            "Unknown integration selector"
+            if isinstance(error, ValueError)
+            and str(error).startswith("Unknown integration selector:")
+            else "Native invocation failed ("
+            + type(error).__name__
+            + "); check operation inputs"
         )
-        sys.stderr.write(str("Native prerequisite failed: " + message) + "\n")
+        sys.stderr.write(message + "\n")
         return 2
 
 

@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, NoReturn
 
+from .project_debug import debug_value
 from .resources import RUNTIME_ROOT
 
 
@@ -73,6 +74,28 @@ def _driver_manifest(path: Path) -> tuple[dict[str, object], dict[str, object]]:
     return document, icd
 
 
+def _external_platforms(payload: Path, runtime: Path) -> list[str]:
+    """Write private EGL platform selectors for the injected vendor libraries."""
+    external = []
+    for source in sorted(
+        (payload / "share/egl/egl_external_platform.d").glob("*.json")
+    ):
+        data, icd = _driver_manifest(source)
+        library_path = icd["library_path"]
+        if not isinstance(library_path, str):
+            message = "invalid NVIDIA EGL platform library path"
+            _reject_manifest(message)
+        library = payload / "lib" / Path(library_path).name
+        if not library.is_file():
+            message = "missing injected NVIDIA EGL platform library: " + str(library)
+            raise RuntimeError(message)
+        icd["library_path"] = str(library)
+        destination = runtime / source.name
+        destination.write_text(json.dumps(data), encoding="utf-8")
+        external.append(str(destination))
+    return external
+
+
 def nvidia_environments(
     *,
     env: Mapping[str, str],
@@ -114,26 +137,11 @@ def nvidia_environments(
         "GBM_BACKEND": "nvidia-drm",
         "GBM_BACKENDS_PATH": str(payload / "lib/gbm"),
     }
-    external = []
-    for source in sorted(
-        (payload / "share/egl/egl_external_platform.d").glob("*.json")
-    ):
-        data, icd = _driver_manifest(source)
-        library_path = icd["library_path"]
-        if not isinstance(library_path, str):
-            message = "invalid NVIDIA EGL platform library path"
-            _reject_manifest(message)
-        library = payload / "lib" / Path(library_path).name
-        if not library.is_file():
-            message = "missing injected NVIDIA EGL platform library: " + str(library)
-            raise RuntimeError(message)
-        icd["library_path"] = str(library)
-        destination = runtime / source.name
-        destination.write_text(json.dumps(data), encoding="utf-8")
-        external.append(str(destination))
+    external = _external_platforms(payload, runtime)
     if external:
         common["__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES"] = ":".join(external)
     app = dict(env, **common)
+    app["GOW_DEBUG"] = debug_value(env)
     app["LD_LIBRARY_PATH"] = ":".join(
         driver_dirs + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
     )
@@ -159,6 +167,7 @@ def nvidia_environments(
         ":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else ""
     )
     bridge = dict(env, **common)
+    bridge["GOW_DEBUG"] = app["GOW_DEBUG"]
     bridge["LD_LIBRARY_PATH"] = ":".join(
         driver_dirs
         + (

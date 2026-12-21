@@ -11,13 +11,14 @@ import subprocess
 from types import FrameType
 
 from batocera_gow.runtime.input_transport import OwnedProcess
+from batocera_gow.runtime.integration_cases import RECEIVER_CASES
 from batocera_gow.runtime.native_diagnostics import Desktop, DiagnosticError
 from batocera_gow.runtime.native_frontend import confined_process
 from batocera_gow.runtime.resolution_adapter import ProducerMode
 from batocera_gow.runtime.resources import RUNTIME_ROOT
 from batocera_gow.runtime.selection import ImageSelection
 
-from .transport_probe import RECEIVER_CASES, Probe, ProbeError, require
+from .transport_probe import Probe, ProbeError, require
 
 
 def run_legacy_consumers(probe: Probe, selection: ImageSelection) -> None:

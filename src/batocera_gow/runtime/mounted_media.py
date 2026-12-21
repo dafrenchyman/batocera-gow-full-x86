@@ -30,6 +30,18 @@ XISO_VOLUME_OFFSET = 32 * XISO_SECTOR_SIZE
 class MediaError(ValueError):
     """Configuration, access or discovery failed, not missing media."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        mismatch_fields: tuple[str, ...] = (),
+    ) -> None:
+        """Keep fixed refusal codes separate from private mismatched field names."""
+        self.code = code
+        self.mismatch_fields = mismatch_fields
+        super().__init__(message)
+
 
 def inspect_xiso(path: Path) -> dict[str, object]:
     """Inspect raw XISO volume metadata without reading the filesystem tree.
@@ -768,6 +780,113 @@ def write_selection(path: Path, selection: MediaSelection) -> None:
         raise MediaError(msg) from error
 
 
+def _read_selection_record(path: Path) -> dict[str, object]:
+    """Read the private record only after checking its parent and file."""
+    directory_fd = _open_directory(path.parent)
+    try:
+        parent = os.fstat(directory_fd)
+        if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+            msg = "Selection record parent is not owner-only"
+            raise MediaError(
+                msg,
+                code="replay-record-unsafe",
+                mismatch_fields=tuple(
+                    field
+                    for field, invalid in (
+                        ("record.parent.owner", parent.st_uid != os.getuid()),
+                        ("record.parent.mode", bool(parent.st_mode & 0o077)),
+                    )
+                    if invalid
+                ),
+            )
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+    finally:
+        os.close(directory_fd)
+    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or metadata.st_mode & 0o077
+            or metadata.st_nlink != 1
+        ):
+            msg = "Selection record is not owner-only"
+            raise MediaError(
+                msg,
+                code="replay-record-unsafe",
+                mismatch_fields=tuple(
+                    field
+                    for field, invalid in (
+                        ("record.type", not stat.S_ISREG(metadata.st_mode)),
+                        ("record.owner", metadata.st_uid != os.getuid()),
+                        ("record.mode", bool(metadata.st_mode & 0o077)),
+                        ("record.links", metadata.st_nlink != 1),
+                    )
+                    if invalid
+                ),
+            )
+        if metadata.st_size > 1024 * 1024:
+            msg = "Selection record is too large"
+            raise MediaError(msg)
+        return object_record(json.load(stream))
+
+
+def _member_mismatch_fields(
+    index: int, previous: object, current: list[object]
+) -> list[str]:
+    """Describe changes in one serialized member without exposing its values."""
+    member_fields = ("relative_path", "identity", "size")
+    identity_fields = ("device", "inode", "mtime_ns", "ctime_ns")
+    if not isinstance(previous, list) or len(previous) != len(member_fields):
+        return [f"members[{index}].record"]
+    fields: list[str] = []
+    if previous[0] != current[0]:
+        fields.append(f"members[{index}].relative_path")
+    previous_identity = previous[1]
+    current_identity = current[1]
+    if (
+        isinstance(previous_identity, list)
+        and isinstance(current_identity, list)
+        and len(previous_identity) == len(current_identity) == len(identity_fields)
+    ):
+        fields.extend(
+            f"members[{index}].{name}"
+            for name, old, actual in zip(
+                identity_fields, previous_identity, current_identity, strict=True
+            )
+            if old != actual
+        )
+    elif previous_identity != current_identity:
+        fields.append(f"members[{index}].identity")
+    if previous[2] != current[2]:
+        fields.append(f"members[{index}].size")
+    return fields
+
+
+def _selection_mismatch_fields(
+    record: Mapping[str, object], members: list[list[object]], identity: str
+) -> tuple[str, ...]:
+    """Compare the saved schema and exact member identities in record order."""
+    expected = record.get("members")
+    fields: list[str] = []
+    if isinstance(expected, list) and len(expected) == len(members):
+        for index, (old, current) in enumerate(zip(expected, members, strict=True)):
+            fields.extend(
+                _member_mismatch_fields(index=index, previous=old, current=current)
+            )
+    elif expected != members:
+        fields.append("members")
+    if record.get("schema") != 1:
+        fields.append("schema")
+    if re.fullmatch(r"[0-9a-f]{32}", identity) is None:
+        fields.append("identity")
+    return tuple(fields)
+
+
 def read_selection(
     path: Path,
     roms_view: Path,
@@ -777,21 +896,7 @@ def read_selection(
 ) -> MediaSelection:
     """Reproduce the recorded entry only, failing on changed identity or members."""
     try:
-        with os.fdopen(
-            _open_member(path.parent, path.name), "r", encoding="utf-8"
-        ) as stream:
-            metadata = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.getuid()
-                or metadata.st_mode & 0o077
-            ):
-                msg = "Selection record is not owner-only"
-                raise MediaError(msg)
-            if metadata.st_size > 1024 * 1024:
-                msg = "Selection record is too large"
-                raise MediaError(msg)
-            record = object_record(json.load(stream))
+        record = _read_selection_record(path)
         catalog = (
             load_catalog(selection=image_selection)
             if catalog_path is None
@@ -817,7 +922,7 @@ def read_selection(
         selection = select_media(
             Eligibility(system, roms_view, (candidate,), 0), lambda _count: 0
         )
-        members = [
+        members: list[list[object]] = [
             [member.relative_path, list(member.identity), member.size]
             for member in selection.members
         ]
@@ -828,7 +933,13 @@ def read_selection(
             or members != record.get("members")
         ):
             msg = "Recorded media identity changed"
-            raise MediaError(msg)
+            raise MediaError(
+                msg,
+                code="replay-selection-changed",
+                mismatch_fields=_selection_mismatch_fields(
+                    record=record, members=members, identity=identity
+                ),
+            )
     except (
         OSError,
         CatalogError,

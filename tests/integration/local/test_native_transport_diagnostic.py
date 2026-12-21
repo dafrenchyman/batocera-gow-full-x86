@@ -63,7 +63,7 @@ def result_for(mode: str, *, fixture: str = FIXTURE) -> dict[str, object]:
     return {str(key): item for key, item in value.items()}
 
 
-@pytest.mark.parametrize("profile", ["43", "43-inherited"])
+@pytest.mark.parametrize("profile", ["43", "43-inherited", "receiver"])
 def test_receiver_starts_before_seed_and_rechecks_each_real_grant(profile: str) -> None:
     """Cross startup and real legacy peers, including inherited ceiling/groups."""
     result = result_for(
@@ -117,6 +117,23 @@ def test_diagnostic_startup_still_refuses_invalid_configuration_before_app(
     assert result["socket_absent"] is True
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "legacy-frontend-dispatch",
+        "legacy-unknown-receiver",
+        "legacy-old-manifest",
+        "legacy-raw-command",
+    ],
+)
+def test_legacy_dispatcher_opens_control_only_for_registered_receiver_routes(
+    mode: str,
+) -> None:
+    """Non-receiver commands and obsolete commands never expose the endpoint."""
+    result = result_for(mode)
+    assert result == {"listener_absent": True, "socket_absent": True}
+
+
 def test_bound_installed_receiver_owns_real_pad_across_credentialed_requests() -> None:
     """The actual admitted PID, not an asserted UID, creates/edges/closes the pad."""
     result = result_for("valid")
@@ -161,6 +178,7 @@ def test_receiver_refusal_precedes_kernel_allocation_and_preserves_same_final(
     [
         ("legacy-missing-sources", "exact owned pad/source/final"),
         ("legacy-wrong-command", "owned installed receiver"),
+        ("legacy-extra-argv", "owned installed receiver"),
         ("legacy-early-complete", "Unknown legacy diagnostic request"),
         ("legacy-arbitrary-target", "Unknown legacy diagnostic request"),
     ],
@@ -347,6 +365,39 @@ def lifecycle_result(mode: str) -> dict[str, object]:
         mode,
         fixture="tests.integration.local.native_executable_fixtures.transport_lifecycle",
     )
+
+
+def test_pointer_service_reads_original_edges_without_injection() -> None:
+    """Use the same credentialed service and independent pipe-backed device readers."""
+    result = lifecycle_result("pointer-observation")
+    assert record(result["arm"])["ok"] is True
+    opened = record(record(result["pre_release"])["pointer_armed"])
+    assert {role: record(item)["status"] for role, item in opened.items()} == {
+        "pad": "armed",
+        "shortcut": "armed",
+        "final": "armed",
+    }
+    identities = {
+        tuple(sequence(record(item)["node_identity"])) for item in opened.values()
+    }
+    assert len(identities) == 3
+    assert record(result["finish"])["armed"] == opened
+    for sample, expected in (
+        (
+            record(result["pre_release"])["pointer_before_release"],
+            {"pad": [[316, 1], [304, 1]], "shortcut": [[139, 1]], "final": [[272, 1]]},
+        ),
+        (
+            record(result["finish"])["after_action"],
+            {"pad": [[304, 0], [316, 0]], "shortcut": [[139, 0]], "final": [[272, 0]]},
+        ),
+    ):
+        for role, keys in expected.items():
+            item = record(record(sample)[role])
+            assert item["coverage"] == "drained"
+            assert item["frames"] == [{"keys": keys, "syn_us": 10}]
+    assert result["edges"] == [[1, 316, 1], [1, 304, 1], [1, 304, 0], [1, 316, 0]]
+    assert_independent_cleanup(result)
 
 
 def retained_receipt(result: dict[str, object]) -> dict[str, object]:
@@ -594,9 +645,19 @@ def test_legacy_root_and_consumers_cross_strict_host_boundary() -> None:
         validate_native_transport(evidence, expected=expected)
 
 
-def test_legacy_helper_receipt_observes_bound_executable_after_real_exec() -> None:
-    """An inherited creator survives exec; publication must use its ready image."""
-    result = lifecycle_result("legacy-helper-exec")
+@pytest.mark.parametrize(
+    ("mode", "helper_accepted"),
+    [
+        ("legacy-helper-exec", True),
+        ("legacy-helper-exec-neutral", False),
+        ("legacy-helper-exec-extra-key", False),
+    ],
+)
+def test_legacy_helper_receipt_observes_bound_executable_after_real_exec(
+    mode: str, *, helper_accepted: bool
+) -> None:
+    """Final SPACE delivery cannot substitute for exactly MENU held by the helper."""
+    result = lifecycle_result(mode)
     receipt = retained_receipt(result)
     transition = record(result["helper_exec"])
     before = record(transition["before"])
@@ -606,9 +667,20 @@ def test_legacy_helper_receipt_observes_bound_executable_after_real_exec() -> No
         key: value for key, value in before.items() if key != "executable_inode"
     } == {key: value for key, value in after.items() if key != "executable_inode"}
     cases = [record(row) for row in sequence(receipt["cases"])]
-    assert all(row["status"] == "passed" for row in cases[:6])
-    api = record(cases[5]["api"])
-    assert api["process"] == record(api["helper_source"])["creator"] == after
+    assert [row["name"] for row in cases[:6]] == list(diagnostic.TRANSPORT_CASES[:6])
+    assert all(row["status"] == "passed" for row in cases[:5])
+    hold_final = cases[5]
+    assert hold_final["events"] == {"shortcut": [], "final": [[1, 57, 1]]}
+    api = record(hold_final["api"])
+    if helper_accepted:
+        assert hold_final["status"] == "passed"
+        assert hold_final["active_keys"] == {"shortcut": [], "final": [57]}
+        assert api["process"] == record(api["helper_source"])["creator"] == after
+    else:
+        assert cases[-1] == hold_final
+        assert receipt["status"] == hold_final["status"] == "failed"
+        assert hold_final["error"] == "Legacy send helper source/held state differs"
+        assert "helper_source" not in api
     assert_independent_cleanup(result)
     assert record(result["cleanup"])["errors"] == []
 

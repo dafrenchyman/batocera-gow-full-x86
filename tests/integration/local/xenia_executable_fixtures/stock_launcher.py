@@ -16,6 +16,7 @@ def main() -> int:
                 "preload": os.environ.get("LD_PRELOAD"),
                 "libraries": os.environ.get("LD_LIBRARY_PATH"),
                 "dll_policy": os.environ.get("WINEDLLOVERRIDES"),
+                "debug": os.environ.get("GOW_DEBUG"),
             }
         ),
         encoding="utf-8",

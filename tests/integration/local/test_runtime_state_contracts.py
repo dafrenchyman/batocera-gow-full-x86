@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -18,8 +19,9 @@ from typing import Never
 
 import pytest
 
-from batocera_gow.runtime import runtime
+from batocera_gow.runtime import runtime, system_probe, system_state
 from batocera_gow.runtime.selection import ImageSelection
+from batocera_gow.runtime.system_support import ProbeEvidence, SystemSetup, records
 
 STOCK_ACTION_NAME = "_Daemon__handle_actions"
 
@@ -287,6 +289,108 @@ def population(
     return boundary
 
 
+def test_system_initializer_binds_active_home_only_after_valid_selected_state(
+    files: ApplianceFiles, population: PopulationBoundary
+) -> None:
+    """Later app checks use the selected initializer input, never host HOME."""
+    directory = files.root / "evidence"
+    directory.mkdir(mode=0o700)
+    evidence = ProbeEvidence(directory)
+    setup = SystemSetup(ImageSelection("43.1", "generic", "xwayland-openbox"), evidence)
+    setup.uid, setup.gid = os.getuid(), os.getgid()
+    try:
+        assert setup.active_home is None
+        state = system_state.initialize(setup, files.home)
+        assert setup.active_home == files.home / "userdata/system"
+        assert setup.active_home is not None
+        assert setup.active_home.is_dir()
+        assert population.populations == 1
+        selected = setup.active_home
+        state.marker.write_bytes(b'{"release":"foreign","puid":1,"pgid":1}')
+        with pytest.raises(RuntimeError, match="state release/identity mismatch"):
+            system_state.initialize(setup, files.home)
+        assert setup.active_home == selected
+        assert population.populations == 1
+        files("/userdata").unlink()
+        files("/usr/share/duckstation/resources/gamecontrollerdb.txt").unlink()
+        files.home = files.root / "preexisting"
+        initialized = system_state.initialize(setup, files.home)
+        assert setup.active_home == files.root / "preexisting/userdata/system"
+        assert setup.active_home == initialized.final / "system"
+        assert setup.active_home != selected
+        assert population.populations == 2
+    finally:
+        setup.supervisor.close()
+        evidence.close()
+
+
+def test_fresh_lifecycle_observations_survive_actual_reinitialization(
+    files: ApplianceFiles,
+    population: PopulationBoundary,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retained fresh record stays admissible after marked-state maintenance."""
+    directory = files.root / "evidence"
+    directory.mkdir(mode=0o700)
+    evidence = ProbeEvidence(directory)
+    setup = SystemSetup(ImageSelection("43.1", "generic", "xwayland-openbox"), evidence)
+    setup.uid, setup.gid = os.getuid(), os.getgid()
+    for name in ("roms", "bios"):
+        (files.home / "userdata" / name).rmdir()
+    initialize = system_state.initialize
+    monkeypatch.setattr(
+        system_state, "initialize", lambda setup: initialize(setup, files.home)
+    )
+    monkeypatch.setattr(system_state, "Path", files)
+    monkeypatch.setattr(system_state, "RUNTIME_ROOT", files.root)
+    monkeypatch.setattr(
+        system_state,
+        "IDENTITIES",
+        (files("/etc/machine-id"), files("/var/lib/dbus/machine-id")),
+    )
+    monkeypatch.setattr(
+        system_state,
+        "DATABASE",
+        files("/usr/share/duckstation/resources/gamecontrollerdb.txt"),
+    )
+    with tarfile.open(files.root / "stock-share.tar", "w") as archive:
+        for name in ("roms", "bios"):
+            archive.add(population.archive / name, arcname=name)
+    observations: dict[str, dict[str, object]] = {}
+
+    def step(name: str, action: Callable[[], dict[str, object]]) -> None:
+        observations[name] = action()
+        system_probe.validate_state_observation(
+            "system/userdata-lifecycle", name, observations[name]
+        )
+        if name == "repeat-user-preservation":
+            raise StopIteration
+
+    try:
+        with pytest.raises(StopIteration):
+            system_state.lifecycle(setup, step)
+        fresh = observations["fresh-stock-population"]
+        assert fresh["phases"] == [
+            {"operation": "populate", "marker_exists": False},
+            {"operation": "catalog-install-entered", "marker_exists": False},
+            {"operation": "catalog-install-completed", "marker_exists": False},
+        ]
+        assert population.populations == 1
+        assert observations["repeat-user-preservation"]["populations"] == 1
+        system_probe.validate_state_observation(
+            "system/userdata-lifecycle", "fresh-stock-population", fresh
+        )
+        with pytest.raises(ValueError, match="Fresh stock population"):
+            system_probe.validate_state_observation(
+                "system/userdata-lifecycle",
+                "fresh-stock-population",
+                {**fresh, "phases": [{"marker_exists": True}]},
+            )
+    finally:
+        setup.supervisor.close()
+        evidence.close()
+
+
 def test_new_state_is_published_last_and_reentry_preserves_user_changes(
     files: ApplianceFiles, population: PopulationBoundary
 ) -> None:
@@ -349,7 +453,23 @@ def test_new_state_is_published_last_and_reentry_preserves_user_changes(
     (state.final / "system/batocera.conf").write_text(
         "system.language=fr_FR\n", encoding="utf-8"
     )
+    saved = state.final / "saves/default.cfg"
+    saved.write_bytes(b"operator save bytes\x00\xff\n")
+    protected = (
+        state.marker,
+        identity,
+        database,
+        override,
+        xenia_override,
+        saved,
+        state.final / "system/batocera.conf",
+        files("/userdata"),
+        files("/etc/machine-id"),
+        files("/var/lib/dbus/machine-id"),
+    )
+    preserved = records(protected)
     state.run()
+    assert records(protected) == preserved
     assert (population.extractions, population.populations) == (1, 1)
     assert identity.stat().st_ino == identity_inode
     assert state.marker.stat().st_ino == marker_inode
@@ -764,6 +884,7 @@ class StartupBoundary:
             assert child["HOME"] == "/userdata/system"
             assert child["USER"] == child["LOGNAME"] == "session-user"
             assert child["GOW_FIXTURE_LABEL"] == "preserved-fixture-label"
+            assert child["GOW_DEBUG"] == self.environment["GOW_DEBUG"]
             assert child["XDG_RUNTIME_DIR"] == str(self.shared)
             assert "GOW_CHILD_RUNTIME" not in self.environment
             assert "WAYLAND_SOCKET" not in self.environment
@@ -778,11 +899,13 @@ class StartupBoundary:
 @pytest.mark.parametrize(
     "failure", ["metadata", "transient", "wayland", "exec", "replacement"]
 )
+@pytest.mark.parametrize("debug", ["0", "1"])
 def test_entrypoint_failure_reclaims_only_owned_private_transients(
-    failure: str, files: ApplianceFiles, monkeypatch: pytest.MonkeyPatch
+    failure: str, files: ApplianceFiles, monkeypatch: pytest.MonkeyPatch, debug: str
 ) -> None:
     """Revoke startup allocations without touching Wolf or replacement inodes."""
     boundary = StartupBoundary(files, failure, monkeypatch)
+    boundary.environment["GOW_DEBUG"] = debug
     shared = boundary.shared
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.settimeout(1)
@@ -1008,13 +1131,10 @@ def test_machine_identity_destination_conflict_keeps_interrupted_state_unmarked(
         state.run()
     assert destination.lstat().st_ino == identity
     assert foreign.read_text(encoding="utf-8") == "foreign machine identity\n"
-    assert not state.marker.exists()
-    assert state.seed.is_dir()
+    assert not state.seed.exists()
     assert not state.work.exists()
-    assert (state.final / "system/machine-id").read_text(
-        encoding="utf-8"
-    ) == "stable-fixture-identity\n"
-    assert (population.extractions, population.populations) == (1, 1)
+    assert not (state.final / "system").exists()
+    assert (population.extractions, population.populations) == (0, 0)
     if damage == "directory":
         assert (destination / "keep").read_bytes() == b"foreign directory"
 
@@ -1045,15 +1165,16 @@ def test_marker_publication_failure_keeps_installed_state_uncommitted(
             original_fsync(descriptor)
 
         monkeypatch.setattr(os, "fsync", reject_marker_flush)
-    expected_errno = errno.EEXIST if failure == "existing-partial" else errno.ENOSPC
     expected_message = (
-        r"\[Errno 17\] File exists"
+        "interrupted marker publication"
         if failure == "existing-partial"
         else r"\[Errno 28\] owned marker flush failed"
     )
-    with pytest.raises(OSError, match=expected_message) as error:
+    expected_error = RuntimeError if failure == "existing-partial" else OSError
+    with pytest.raises(expected_error, match=expected_message) as error:
         state.run()
-    assert error.value.errno == expected_errno
+    if isinstance(error.value, OSError):
+        assert error.value.errno == errno.ENOSPC
     assert not state.marker.exists()
     assert partial.is_file()
     if failure == "existing-partial":
@@ -1064,16 +1185,23 @@ def test_marker_publication_failure_keeps_installed_state_uncommitted(
             "puid": os.getuid(),
             "pgid": os.getgid(),
         }
-    assert not state.work.exists()
-    assert (
-        state.seed / "roms/new-system/subdir/demo.rom"
-    ).read_bytes() == b"legal fixture\n"
-    assert (state.final / "system/machine-id").read_text(
-        encoding="utf-8"
-    ) == "stable-fixture-identity\n"
-    with pytest.raises(RuntimeError, match="interrupted or unrelated initialization"):
+    if failure == "existing-partial":
+        assert not state.seed.exists()
+        assert not state.work.exists()
+        assert (population.extractions, population.populations) == (0, 0)
+    else:
+        assert not state.work.exists()
+        assert (
+            state.seed / "roms/new-system/subdir/demo.rom"
+        ).read_bytes() == b"legal fixture\n"
+        assert (state.final / "system/machine-id").read_text(
+            encoding="utf-8"
+        ) == "stable-fixture-identity\n"
+    with pytest.raises(RuntimeError, match="interrupted"):
         state.run()
-    assert (population.extractions, population.populations) == (1, 1)
+    assert (population.extractions, population.populations) == (
+        (0, 0) if failure == "existing-partial" else (1, 1)
+    )
 
 
 def test_marked_state_with_unowned_home_is_refused_before_reinitialization(

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Consume a compressed Docker-save archive and verify its stock metadata."""
 
-import gzip
 import hashlib
 import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 
@@ -46,7 +47,11 @@ def verify_archive(raw: bytes) -> None:
             0o751,
             1700000123,
         )
-        assert member_bytes(layer, member.name) == b"stock\x00\xffpayload\n"
+        contents = member_bytes(layer, member.name)
+        if os.environ.get("BUILD_FIXTURE_WIDE_ARCHIVE"):
+            assert contents.startswith(b"stock\x00\xffpayload\n")
+        else:
+            assert contents == b"stock\x00\xffpayload\n"
         link = layer.getmember("fixture-link")
         assert link.issym()
         assert link.linkname == "usr/bin/fixture"
@@ -54,19 +59,65 @@ def verify_archive(raw: bytes) -> None:
 
 def main() -> None:
     """Use per-test source/receipt paths while preserving the real Docker argv."""
+    if sys.argv[1:] == ["ps", "-aq", "--no-trunc"]:
+        return
+    if sys.argv[1:3] == ["image", "inspect"]:
+        saved = json.loads(
+            Path(os.environ["BUILD_FIXTURE_ARCHIVE_RECEIPT"]).read_text(
+                encoding="utf-8"
+            )
+        )
+        sys.stdout.write(json.dumps([saved["identity"]]) + "\n")
+        return
     if sys.argv[1:3] == ["image", "save"]:
-        assert sys.argv[3:] == ["sha256:" + "a" * 64]
+        sys.stderr.write(os.environ.get("BUILD_FIXTURE_SAVE_STDERR", ""))
+        assert sys.argv[3:] == [os.environ["BUILD_FIXTURE_SELECTED_IMAGE_ID"]]
+        time.sleep(float(os.environ.get("BUILD_FIXTURE_SAVE_START_DELAY", "0")))
         with Path(os.environ["BUILD_FIXTURE_ARCHIVE_SOURCE"]).open("rb") as source:
             shutil.copyfileobj(source, sys.stdout.buffer)
+        if delay := os.environ.get("BUILD_FIXTURE_SAVE_EXIT_DELAY"):
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.close(1)
+            os.close(2)
+            time.sleep(float(delay))
         return
     assert sys.argv[1:] == ["image", "load"]
-    encoded = sys.stdin.buffer.read()
-    raw = gzip.decompress(encoded)
+    sys.stderr.write(os.environ.get("BUILD_FIXTURE_LOAD_STDERR", ""))
+    if os.environ.get("BUILD_FIXTURE_ESCAPE_LOAD"):
+        subprocess.run(  # noqa: S603 - test-owned helper path and marker are explicit fixture inputs.
+            [
+                sys.executable,
+                os.environ["BUILD_FIXTURE_ESCAPE_HELPER"],
+                os.environ["BUILD_FIXTURE_ESCAPE_LOAD"],
+            ],
+            check=True,
+        )
+    time.sleep(float(os.environ.get("BUILD_FIXTURE_LOAD_READ_DELAY", "0")))
+    raw = sys.stdin.buffer.read()
+    time.sleep(float(os.environ.get("BUILD_FIXTURE_LOAD_DELAY", "0")))
+    if os.environ.get("BUILD_FIXTURE_LOAD_FAILURE"):
+        sys.stderr.write("original-private-load-failure\n")
+        raise SystemExit(19)
     verify_archive(raw)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        (manifest,) = json.loads(member_bytes(archive, "manifest.json"))
+        data = member_bytes(archive, manifest["Config"])
+        config = json.loads(data)
+    image = {
+        "Id": "sha256:" + hashlib.sha256(data).hexdigest(),
+        "Config": config.get("config", {}),
+        "RootFS": {
+            "Type": config["rootfs"]["type"],
+            "Layers": config["rootfs"]["diff_ids"],
+        },
+        "Architecture": config["architecture"],
+        "Os": config["os"],
+    }
     Path(os.environ["BUILD_FIXTURE_ARCHIVE_RECEIPT"]).write_text(
         json.dumps(
             {
-                "encoded_bytes": len(encoded),
+                "identity": image,
                 "raw_bytes": len(raw),
             }
         ),

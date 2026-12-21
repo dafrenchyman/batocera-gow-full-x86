@@ -4,9 +4,13 @@
 import json
 import mmap
 import os
+import select
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -71,11 +75,123 @@ def sudo(arguments: list[str]) -> int:
     return child.returncode
 
 
+def hold_thread_reference(path: Path) -> int:
+    """Release one real task while keeping its process leader alive."""
+
+    def hold() -> None:
+        with path.open("rb") as source:
+            emit(json.dumps({"tid": threading.get_native_id(), "fd": source.fileno()}))
+            sys.stdin.readline()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    thread.join()
+    emit("thread-exited")
+    sys.stdin.readline()
+    return 0
+
+
+def hold_proc_reference(path: Path, *, cwd: bool = False) -> int:
+    """Keep a real proc directory open after its independently owned task exits."""
+    with subprocess.Popen(  # noqa: S603  # Maintained stdlib-only nested fixture.
+        [sys.executable, "-S", __file__, "hold"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            if child.stdin is None or child.stdout is None:
+                return 9
+            child.stdin.write(json.dumps({"kind": "open", "path": str(path)}) + "\n")
+            child.stdin.flush()
+            if child.stdout.readline() != "ready\n":
+                return 9
+            descriptor = os.open(
+                Path("/proc") / str(child.pid) / "fdinfo", os.O_RDONLY | os.O_DIRECTORY
+            )
+            if cwd:
+                os.fchdir(descriptor)
+            try:
+                emit(json.dumps({"pid": child.pid, "fd": descriptor}))
+                sys.stdin.readline()
+                child.communicate(input="\n", timeout=5)
+                emit("nested-exited")
+                sys.stdin.readline()
+            finally:
+                os.close(descriptor)
+        finally:
+            if child.poll() is None:
+                child.communicate(input="\n", timeout=5)
+    return child.wait(timeout=5)
+
+
+@contextmanager
+def owned_nested_proc_reference(
+    proc: Path, data: Path, *, kind: str
+) -> Iterator[tuple[subprocess.Popen[str], Path, Path, int]]:
+    """Hold a real fdinfo object with a reaped inner task and a live owner."""
+    data.write_bytes(b"nested child input")
+    with subprocess.Popen(  # noqa: S603  # Maintained stdlib-only fixture.
+        [sys.executable, "-S", __file__, "hold"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            assert child.stdin is not None
+            assert child.stdout is not None
+            child.stdin.write(json.dumps({"kind": kind, "path": str(data)}) + "\n")
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 5)[0]
+            ready = json.loads(child.stdout.readline())
+            process = proc / str(child.pid)
+            process.symlink_to(Path("/proc") / str(child.pid), target_is_directory=True)
+            reference = Path("/proc") / str(ready["pid"]) / "fdinfo"
+            descriptor = os.open(
+                process / "fd" / str(ready["fd"]), os.O_RDONLY | os.O_DIRECTORY
+            )
+            try:
+                child.stdin.write("\n")
+                child.stdin.flush()
+                assert select.select([child.stdout], [], [], 5)[0]
+                assert child.stdout.readline() == "nested-exited\n"
+                assert child.poll() is None
+                yield child, process, reference, descriptor
+            finally:
+                os.close(descriptor)
+        finally:
+            child.communicate(input="\n\n", timeout=5)
+    assert child.returncode == 0
+
+
+def hold_proc_file_reference(path: Path) -> int:
+    """Reopen an ordinary source through procfs, retaining only that new handle."""
+    original = os.open(path, os.O_RDONLY)
+    try:
+        descriptor = os.open(Path("/proc/self/fd") / str(original), os.O_RDONLY)
+    finally:
+        os.close(original)
+    try:
+        emit("ready")
+        sys.stdin.readline()
+    finally:
+        os.close(descriptor)
+    return 0
+
+
 def hold_reference() -> int:
     """Hold a path supplied over stdin, leaving it absent from child cmdline."""
     request = json.loads(sys.stdin.readline())
     path = Path(request["path"])
     kind = request["kind"]
+    if kind == "thread":
+        return hold_thread_reference(path)
+    if kind in {"proc", "proc-cwd"}:
+        return hold_proc_reference(path, cwd=kind == "proc-cwd")
+    if kind == "proc-file":
+        return hold_proc_file_reference(path)
     if kind == "cwd":
         os.chdir(path)
         emit("ready")

@@ -14,8 +14,14 @@ from pathlib import Path
 import pytest
 
 from batocera_gow.host import parent_input_remote, qualification_checks
-from batocera_gow.host.native_artifacts import Artifacts
+from batocera_gow.host.integration_evidence import retained_artifact_path
+from batocera_gow.host.native_artifacts import (
+    Artifacts,
+    read_private_artifact,
+    retention_file_pin,
+)
 from batocera_gow.host.native_remote import NativeError, record
+from batocera_gow.host.native_request import Exchange, RequestError, exchange, sample
 from batocera_gow.host.parent_input_remote import (
     RESOURCE_GATE,
     admit_resources,
@@ -24,6 +30,9 @@ from batocera_gow.host.parent_input_remote import (
     driver_docker,
     install_files,
 )
+from batocera_gow.runtime import integration_cases
+from batocera_gow.runtime.integration_cases import manifest_record
+from batocera_gow.runtime.selection import profile_selection
 
 from .mrboom_host_fixtures import mrboom_probe
 from .test_native_integration import config as native_config
@@ -33,12 +42,76 @@ IMAGE = "sha256:" + "a" * 64
 BUILD_ID = "f" * 32
 
 
-def parent_gate_checks(
+@pytest.mark.parametrize("problem", [None, "missing", "conflicting"])
+def test_bound_parent_root_uses_original_runner_and_launch(
+    tmp_path: Path, problem: str | None
+) -> None:
+    """A cleaned parent's original root is usable only through bound evidence."""
+    owner = "1" * 32
+    name = "gow-parent-pytest-" + owner
+    pin = {
+        "schema": 1,
+        "root": "/tmp/gp-original",  # noqa: S108 - original capability fixture.
+        "device": 2050,
+        "inode": 867,
+        "uid": 0,
+        "token": "2" * 64,
+        "owner": owner,
+        "image": IMAGE,
+        "build_id": BUILD_ID,
+        "required_cases": 1,
+        "creator_pid": 231,
+        "creator_start": "200",
+        "boot_id": "a0000000-0000-0000-0000-000000000000",
+    }
+    driver = {"name": name, "image": IMAGE, "build_id": BUILD_ID, "absent": True}
+    runner = {
+        "runner": {**driver, "root_pin": pin},
+        "cleanup_complete": True,
+        "retained_remote_root": None,
+    }
+    original = runner
+    if problem == "missing":
+        original = {**runner, "runner": driver}
+    if problem == "conflicting":
+        original = {**runner, "runner": {**driver, "root_pin": {**pin, "inode": 999}}}
+    with Artifacts(tmp_path / "history", uuid.uuid4().hex) as artifacts:
+        for filename, data in {
+            "parent-input-launch.json": {
+                "owner": owner,
+                "runner_name": name,
+                "image": IMAGE,
+                "build_id": BUILD_ID,
+                "remote_root_prefix": "/tmp/gp-",  # noqa: S108 - producer prefix fixture.
+            },
+            "remote-runner.json": runner,
+            "parent-input-report.json": {
+                "image": IMAGE,
+                "build_id": BUILD_ID,
+                "cleanup_complete": True,
+                "cases": [{"name": "parent-fixture", "status": "passed"}],
+                "raw_evidence": {"remote-runner.json": original},
+            },
+        }.items():
+            artifacts.put(filename, json.dumps(data).encode())
+        binding = artifacts.published_binding("parent-input-report.json")
+        if problem is not None:
+            with pytest.raises(NativeError, match="Original parent root"):
+                qualification_checks.bound_parent_root(artifacts.path, binding)
+        else:
+            found = qualification_checks.bound_parent_root(artifacts.path, binding)
+            assert found == pin
+
+
+# Exact image/build and manifest inputs are independent fixture authorities.
+def parent_gate_checks(  # noqa: PLR0913
     directory: Path,
     *,
     image: str = IMAGE,
     build_id: str = BUILD_ID,
     fault: str = "none",
+    required_cases: tuple[str, ...] | None = None,
+    manifest: dict[str, object] | None = None,
 ) -> qualification_checks.ParentInputChecks:
     """Execute maintained pytest fixtures around independent modeled image input."""
     root = directory / "checkout"
@@ -53,6 +126,14 @@ def parent_gate_checks(
     probe, receipt = mrboom_probe()
     (executable / "stock-input.json").write_text(
         json.dumps({"probe": probe, "receipt": receipt}),
+        encoding="utf-8",
+    )
+    (executable / "integration-manifest.json").write_text(
+        json.dumps(
+            manifest
+            if manifest is not None
+            else manifest_record(profile_selection("batocera-v44-v3"))
+        ),
         encoding="utf-8",
     )
     inspection = directory / "image-inspect.json"
@@ -85,6 +166,9 @@ def parent_gate_checks(
         build_id=build_id,
         processes=qualification_checks.SystemProcesses(),
         environment=environment,
+        required_cases=integration_cases.PARENT_INPUT_CASES
+        if required_cases is None
+        else required_cases,
     )
 
 
@@ -197,22 +281,67 @@ def test_retained_parent_gate_reloads_raw_evidence_instead_of_success_flags(
 class ParentProcessTransport:
     """Run a finite external transport fixture instead of echoing gate requests."""
 
-    def __init__(self, root: Path, fault: str) -> None:
-        """Retain only the independently selected process fault and private cwd."""
+    def __init__(
+        self,
+        root: Path,
+        fault: str,
+        *,
+        manifest: dict[str, object] | None = None,
+    ) -> None:
+        """Retain independently selected process inputs, not fabricated report rows."""
         self.root = root
         self.fault = fault
+        self.manifest = manifest
+        self.last_exchange: Exchange | None = None
 
     def request(self, value: dict[str, object], timeout: float) -> dict[str, object]:
         """Return actual pytest XML/candidates produced beyond the transport seam."""
-        result = qualification_checks.SystemProcesses().run(
-            [sys.executable, str(FIXTURES / "parent_transport.py"), self.fault],
-            cwd=self.root,
-            environment=os.environ,
-            timeout=timeout,
-            data=json.dumps(value),
+        self.last_exchange = None
+        request = dict(value)
+        if self.manifest is not None:
+            request["fixture_manifest"] = self.manifest
+        try:
+            observed = exchange(
+                command=[
+                    sys.executable,
+                    str(FIXTURES / "parent_transport.py"),
+                    self.fault,
+                ],
+                payload=json.dumps(request).encode(),
+                cwd=self.root,
+                environment=os.environ,
+                timeout=timeout,
+            )
+        except RequestError as error:
+            self.last_exchange = error.exchange
+            raise
+        try:
+            envelope = record(json.loads(observed.stdout))
+        except (NativeError, ValueError) as error:
+            self.last_exchange = Exchange(
+                stdout=sample(observed.stdout),
+                stderr=observed.stderr,
+                facts={**observed.facts, "control_lost": True},
+            )
+            message = "Malformed parent fixture control response"
+            raise RequestError(message, self.last_exchange) from error
+        self.last_exchange = Exchange(
+            stdout=sample(observed.stdout),
+            stderr=observed.stderr,
+            facts={
+                **observed.facts,
+                "payload_received": True,
+                "stdout_truncated": len(observed.stdout) > 65536,
+            },
         )
-        assert result.returncode == 0
-        return record(json.loads(result.stdout))
+        if observed.facts.get("returncode") != 0 or envelope.get("ok") is not True:
+            message = "Parent fixture operation failed"
+            raise RequestError(
+                message,
+                self.last_exchange,
+                record(envelope.get("private_failure", {})),
+            )
+        return record(envelope.get("result"))
 
 
 @pytest.mark.parametrize(
@@ -353,46 +482,38 @@ def test_parent_driver_fixture_subtree_remains_readable_under_private_umask(
         "empty",
         "report-symlink",
         "ancestor-symlink",
-        "session-outcome",
+        "changed-bytes",
         "duplicate-case",
         "boolean-exit",
         "missing-exit",
         "malformed-xml",
     ],
 )
-def test_session_parent_binding_refuses_invalid_reference_or_changed_proof(
+def test_parent_report_refuses_unsafe_private_reference_or_changed_proof(
     tmp_path: Path,
     damage: str,
 ) -> None:
-    """Session review binds original private bytes without rewriting rejected proof."""
+    """Reopen pinned original bytes and actual child operands without rewriting them."""
     result, report = completed_parent_gate(tmp_path)
-    session_path = tmp_path / "session.json"
-    relative = report.relative_to(tmp_path).as_posix()
-    session: dict[str, object] = {
-        "reports": {"parent-input": result},
-        "report_evidence": {"parent-input": {"path": relative}},
-    }
-    session_path.write_text(json.dumps(session), encoding="utf-8")
+    root = tmp_path
+    reference = report.relative_to(root).as_posix()
+    pin = retention_file_pin(root, reference, exact_change=True)
     assert (
-        qualification_checks.validate_parent_input_binding(
-            session_path=session_path,
-            session=session,
-            image=IMAGE,
-            build_id=BUILD_ID,
+        qualification_checks.retained_parent_input(
+            report, image=IMAGE, build_id=BUILD_ID
         )
         == result
     )
     if damage in ("absolute", "traversal", "empty"):
         reference = {
             "absolute": str(report),
-            "traversal": "../" + relative,
+            "traversal": "../" + reference,
             "empty": "",
         }[damage]
-        session["report_evidence"] = {"parent-input": {"path": reference}}
     elif damage in ("report-symlink", "ancestor-symlink"):
         scope = tmp_path / "session-scope"
         scope.mkdir()
-        session_path = scope / "session.json"
+        root = scope
         link = scope / "borrowed"
         link.symlink_to(
             report if damage == "report-symlink" else report.parent,
@@ -403,9 +524,6 @@ def test_session_parent_binding_refuses_invalid_reference_or_changed_proof(
             if damage == "report-symlink"
             else "borrowed/parent-input-report.json"
         )
-        session["report_evidence"] = {"parent-input": {"path": reference}}
-    elif damage == "session-outcome":
-        session["reports"] = {"parent-input": dict(result, cleanup_complete=False)}
     elif damage == "malformed-xml":
         (report.parent / "parent-input.xml").write_bytes(b"<testsuites>")
     elif damage == "duplicate-case":
@@ -418,25 +536,32 @@ def test_session_parent_binding_refuses_invalid_reference_or_changed_proof(
         assert reduced["status"] == "failed"
         assert reduced["normal_candidate"] is False
     else:
-        retained = json.loads(report.read_bytes())
-        if damage == "boolean-exit":
-            retained["exit_code"] = False
+        metadata = report.stat()
+        if damage == "changed-bytes":
+            raw = report.read_bytes()
+            report.write_bytes(raw.replace(b'"passed"', b'"failed"', 1))
+            os.utime(report, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
         else:
-            del retained["exit_code"]
-        report.write_text(json.dumps(retained), encoding="utf-8")
-    session_path.write_text(json.dumps(session), encoding="utf-8")
+            retained = json.loads(report.read_bytes())
+            if damage == "boolean-exit":
+                retained["exit_code"] = False
+            else:
+                del retained["exit_code"]
+            report.write_text(json.dumps(retained), encoding="utf-8")
+            pin = retention_file_pin(root, reference, exact_change=True)
     original = {
         path: path.read_bytes()
         for path in tmp_path.rglob("*")
         if path.is_file() and not path.is_symlink()
     }
+
+    def admit_original() -> None:
+        path = retained_artifact_path(root, reference)
+        read_private_artifact(path, pin=pin)
+        qualification_checks.retained_parent_input(path, image=IMAGE, build_id=BUILD_ID)
+
     with pytest.raises(NativeError):
-        qualification_checks.validate_parent_input_binding(
-            session_path=session_path,
-            session=session,
-            image=IMAGE,
-            build_id=BUILD_ID,
-        )
+        admit_original()
     assert all(path.read_bytes() == data for path, data in original.items())
     assert {
         path for path in tmp_path.rglob("*") if path.is_file() and not path.is_symlink()
@@ -504,7 +629,7 @@ def test_remote_parent_transfer_rejects_overwrite_or_missing_process_outcome(
     try:
         result = checks.run(artifacts)
         assert result["status"] == "failed"
-        assert result["failure"] == "NativeError"
+        assert record(result["failure"])["class"] == "NativeError"
         launch = json.loads((artifacts.path / "parent-input-launch.json").read_bytes())
         assert launch["image"] == IMAGE
         assert launch["build_id"] == BUILD_ID
@@ -532,7 +657,7 @@ def test_remote_parent_gate_requires_target_and_bounded_retained_files(
     try:
         result = checks.run(artifacts)
         assert result["status"] == "failed"
-        assert result["failure"] == "NativeError"
+        assert record(result["failure"])["class"] == "NativeError"
         assert not (artifacts.path / "remote-runner.json").exists()
         assert not (artifacts.path / "parent-input.xml").exists()
         assert (artifacts.path / "parent-input-launch.json").exists() is (
@@ -610,6 +735,8 @@ def test_parent_resources_gate_real_child_before_any_fixture_work(
         text=True,
     ) as child:
         assert child.stdin is not None
+        grant = tmp_path / "resource-admitted"
+        gate = grant if role == "consumer" else child.stdin
         arguments = (
             [
                 sys.executable,
@@ -622,18 +749,22 @@ def test_parent_resources_gate_real_child_before_any_fixture_work(
         )
         if damage == "none":
             proof = admit_resources(
-                *arguments, gate=child.stdin, deadline=time.monotonic() + 5
+                *arguments, gate=gate, deadline=time.monotonic() + 5
             )
             assert proof["gate_released"] is True
             assert proof["container"] == "c" * 64
+            if role == "consumer":
+                child.stdin.write(grant.read_text(encoding="utf-8"))
+                child.stdin.flush()
         else:
             with pytest.raises(RuntimeError, match="resource"):
                 admit_resources(
                     *arguments,
-                    gate=child.stdin,
+                    gate=gate,
                     deadline=time.monotonic() + 5,
                 )
             assert not work.exists()
+            assert not grant.exists()
         child.communicate(timeout=5)
         assert (child.returncode == 0) is (damage == "none")
     assert work.exists() is (damage == "none")
@@ -697,3 +828,98 @@ def test_parent_resource_gate_refuses_unannounced_child(marker: str) -> None:
         with pytest.raises(RuntimeError, match="readiness differs"):
             await_resource_gate(child.stdout, deadline=time.monotonic() + 2)
         assert child.wait(timeout=2) == 0
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("fault", ["none", "fail"])
+def test_selected_parent_leaf_produces_installed_manifest_and_real_driver_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    remote: bool,
+    fault: str,
+) -> None:
+    """Finite selection reaches a real pytest body without inventing installed proof."""
+    leaf = "test_parent_and_stock_gamepad_menu_exit_without_reflection[wayland]"
+    identifier = "parent-input/" + leaf
+    selection = profile_selection("batocera-v44-v3")
+    definition = integration_cases.get_case(identifier)
+    monkeypatch.setattr(integration_cases, "CASES", (definition,))
+    manifest = manifest_record(selection)
+    checks = parent_gate_checks(
+        directory=tmp_path,
+        required_cases=(leaf,),
+        fault=fault,
+        manifest=manifest,
+    )
+    if remote:
+        checks.remote = ParentProcessTransport(
+            root=tmp_path, fault=fault, manifest=manifest
+        )
+        checks.native = native_config((identifier,))
+    artifacts = Artifacts(tmp_path / "selected-parent", uuid.uuid4().hex)
+    try:
+        result = checks.run(artifacts)
+        assert result["status"] == ("passed" if fault == "none" else "failed")
+        assert result["exit_code"] == (0 if fault == "none" else 1)
+        assert result["cleanup_complete"] is True
+        rows = result["cases"]
+        assert isinstance(rows, list)
+        assert [record(row)["name"] for row in rows] == [leaf]
+        assert [record(row)["status"] for row in rows] == [
+            "passed" if fault == "none" else "failed",
+        ]
+        candidate = next((artifacts.path / "cases").rglob("candidate.json"))
+        assert record(json.loads(candidate.read_bytes()))["nodeid"] == (
+            "tests/integration/runtime/test_parent_input.py::" + leaf
+        )
+        installed = record(
+            json.loads(
+                (
+                    candidate.parent / "stock-evidence/integration-manifest.json"
+                ).read_bytes(),
+            )
+        )
+        assert installed["selection"] == {
+            "release": "44",
+            "cpu_variant": "v3",
+            "display_backend": "stock-labwc",
+        }
+        declared = installed["cases"]
+        assert isinstance(declared, list)
+        assert [record(row)["id"] for row in declared] == [identifier]
+        integration_cases.admit_manifest_case(
+            value=installed,
+            definition=definition,
+            selection=selection,
+        )
+        inner = record(
+            json.loads(
+                (artifacts.path / "parent-driver-settlement.json").read_bytes(),
+            )
+        )
+        assert inner["exit_observed"] is True
+        assert inner["returncode"] == (0 if fault == "none" else 1)
+        assert inner["stdout_eof"] is True
+        assert inner["stderr_eof"] is True
+        assert inner["settled"] is True
+        if remote:
+            assert inner["source_role"] == "owned-parent-driver"
+            assert inner["payload_received"] is True
+            assert inner["selected_cases"] == [leaf]
+            outer = record(
+                json.loads(
+                    (artifacts.path / "parent-transport-settlement.json").read_bytes(),
+                )
+            )
+            assert outer["payload_received"] is True
+            assert outer["returncode"] == 0
+            assert outer["settled"] is True
+            assert (
+                artifacts.path / "pytest.stderr"
+            ).read_bytes() == b"parent-case-private\x00\xff\n"
+            assert (
+                artifacts.path / "parent-transport.stderr"
+            ).read_bytes() == b"parent-transport-private\x00\xff\n"
+    finally:
+        artifacts.close()

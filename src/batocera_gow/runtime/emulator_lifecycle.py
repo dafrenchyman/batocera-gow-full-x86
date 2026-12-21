@@ -4,6 +4,9 @@ import math
 import os
 import re
 import select
+import stat
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Protocol
@@ -583,9 +586,10 @@ class OutputPipe(Protocol):
 class PrivateOutput:
     """Drain an owned child's pipe while retaining at most 8 MiB in memory.
 
-    Excess bytes are discarded, not written to disk. Oversize, read failure
-    and cancellation make bytes unavailable. Complete reads also require EOF;
-    nonblocking snapshots can expose a bounded, incomplete stream.
+    Excess middle bytes are discarded while a bounded tail stays available.
+    Oversize, read failure and cancellation invalidate classification.
+    The original bounded window remains available until close. Complete reads
+    require EOF; snapshots distinguish incomplete streams explicitly.
     The caller owns process deadlines and must close this sink during cleanup.
     Raw bytes must stay private. Explicitly admitted owner-only retention belongs
     in separate diagnostic files, never public observation summaries.
@@ -599,19 +603,52 @@ class PrivateOutput:
         """
         self._stream: OutputPipe = stream
         self._buffer: bytearray = bytearray()
+        self._tail: bytearray = bytearray()
+        self._observed_bytes: int = 0
+        self.started_monotonic: float = time.monotonic()
         self._overflow: bool = False
         self._eof: bool = False
         self._failed: bool = False
+        self._failure: dict[str, object] | None = None
         self._lock: LockType = Lock()
         self._stop: Event = Event()
         self._thread: Thread = Thread(target=self._drain, daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._stream.close()
+            raise
+
+    @classmethod
+    def open_pipe(cls) -> tuple["PrivateOutput", int]:
+        """Start the sole reader before handing the writer to an owned child.
+
+        The caller closes its writer immediately after spawn, including when
+        spawn fails. No parent copy may keep the child's EOF open.
+        """
+        reader, writer = os.pipe()
+        stream = os.fdopen(reader, "rb", buffering=0)
+        try:
+            return cls(stream), writer
+        except BaseException:
+            stream.close()
+            os.close(writer)
+            raise
+
+    def pipe_reader_identity(self) -> tuple[int, int]:
+        """Identify the owned reader without duplicating it or consuming bytes."""
+        descriptor = self._stream.fileno()
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISFIFO(metadata.st_mode):
+            message = "Private output reader is not a pipe"
+            raise ValueError(message)
+        return descriptor, metadata.st_ino
 
     @property
     def retained_bytes(self) -> int:
         """Return retained size without copying or disclosing private bytes."""
         with self._lock:
-            return len(self._buffer)
+            return len(self._buffer) + len(self._tail)
 
     def observation(self) -> dict[str, object]:
         """Expose bounded consumer state, never raw bytes or termination proof."""
@@ -621,7 +658,9 @@ class PrivateOutput:
     def _observation(self) -> dict[str, object]:
         """Capture consumer metadata while the caller holds the buffer lock."""
         return {
-            "retained_bytes": len(self._buffer),
+            "retained_bytes": len(self._buffer) + len(self._tail),
+            "observed_bytes": self._observed_bytes,
+            "reader_started_monotonic": self.started_monotonic,
             "overflow": self._overflow,
             "eof": self._eof,
             "read_failed": self._failed,
@@ -660,6 +699,28 @@ class PrivateOutput:
             )
             return output, state
 
+    def snapshot_original(self) -> tuple[bytes, dict[str, object]]:
+        """Retain original private bytes even when classification is unavailable."""
+        with self._lock:
+            half = _SNAPSHOT_BYTE_LIMIT // 2
+            payload = (
+                bytes(self._buffer[:half]) + bytes(self._tail)
+                if self._overflow
+                else bytes(self._buffer)
+                if len(self._buffer) <= _SNAPSHOT_BYTE_LIMIT
+                else bytes(self._buffer[:half]) + bytes(self._buffer[-half:])
+            )
+            state = self._observation()
+            state.update(
+                snapshot_bytes=len(payload),
+                truncated=self._overflow or len(self._buffer) > len(payload),
+                sample_scope="head-tail" if self._overflow else "observed-stream",
+                omitted_bytes=self._observed_bytes - len(payload),
+                original_total_unknown=self._overflow or not self._eof,
+                original_failure=self._failure,
+            )
+            return payload, state
+
     def _drain(self) -> None:
         """Drain readable chunks, recording failure without exposing output."""
         try:
@@ -673,14 +734,29 @@ class PrivateOutput:
                         self._eof = True
                     return
                 with self._lock:
-                    remaining = _PRIVATE_BYTE_LIMIT - len(self._buffer)
-                    if len(chunk) > remaining:
+                    self._observed_bytes += len(chunk)
+                    remaining = (
+                        0 if self._overflow else _PRIVATE_BYTE_LIMIT - len(self._buffer)
+                    )
+                    if len(chunk) > remaining and not self._overflow:
+                        half = _SNAPSHOT_BYTE_LIMIT // 2
+                        self._tail.extend(self._buffer[-half:])
+                        del self._buffer[-half:]
                         self._overflow = True
-                    if remaining:
+                    if self._overflow:
+                        self._tail.extend(chunk)
+                        del self._tail[: -(_SNAPSHOT_BYTE_LIMIT // 2)]
+                    if remaining and not self._overflow:
                         self._buffer.extend(chunk[:remaining])
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             with self._lock:
                 self._failed = True
+                self._failure = {
+                    "operation": "read-owned-child-output",
+                    "class": type(error).__name__,
+                    "message": str(error)[:8192],
+                    "errno": error.errno if isinstance(error, OSError) else None,
+                }
 
     def read_complete(self, *, timeout: float) -> bytes | None:
         """Return complete bounded bytes only after EOF within finite seconds.
@@ -726,10 +802,19 @@ class PrivateOutput:
         finally:
             with self._lock:
                 self._buffer.clear()
+                self._tail.clear()
 
 
 class TransitionError(RuntimeError):
     """A stock launch, native chord or pinned-process exit observation failed."""
+
+
+class BlankCheckpointError(TransitionError):
+    """The owned display capture succeeded but did not contain rendered output."""
+
+    def __init__(self) -> None:
+        """Report the rejected frame without including private capture details."""
+        super().__init__("Emulator output became blank at exit barrier")
 
 
 @dataclass(frozen=True)
@@ -837,6 +922,7 @@ class EmulatorLifecycle:
         budgets: ExitBudgets,
         *,
         preparation_started: float | None = None,
+        before_output: Callable[[float], None] | None = None,
     ) -> None:
         """Borrow runtime operations and a clock for the supplied exit budgets.
 
@@ -845,6 +931,7 @@ class EmulatorLifecycle:
             clock: Monotonic time and waiting operations.
             budgets: Positive finite transition limits, in seconds.
             preparation_started: Phase-entry monotonic time, before launch work.
+            before_output: Required observations within this same startup deadline.
         """
         self.runtime: Runtime
         self.clock: Clock
@@ -852,6 +939,8 @@ class EmulatorLifecycle:
         self.runtime, self.clock, self.budgets = runtime, clock, budgets
         self.startup_timing: dict[str, float] | None = None
         self.preparation_started: float | None = preparation_started
+        self.before_output = before_output
+        self.exit_deadline: float | None = None
 
     def _startup_deadline(self) -> float:
         """Anchor optional preparation at phase entry, otherwise use normal startup."""
@@ -914,25 +1003,38 @@ class EmulatorLifecycle:
         self._check_startup_deadline(deadline)
         return deadline
 
-    def _wait_for_output(self) -> ProcessIdentity:
-        """Pin one emulator and require continuously live output before capture."""
+    @staticmethod
+    def _pin_startup_observation(
+        row: Observation, pinned: ProcessIdentity | None
+    ) -> ProcessIdentity | None:
+        """Retain the first emulator identity and refuse launcher or actor loss."""
+        if row.forced_teardown or row.launcher_code is not None:
+            message = "Launcher exited before native chord"
+            raise TransitionError(message)
+        if row.emulator is not None:
+            if pinned is None:
+                pinned = row.emulator
+            if row.emulator != pinned or not row.alive:
+                message = "Pinned emulator changed or died before chord"
+                raise TransitionError(message)
+        return pinned
+
+    def _ready_output(self) -> Iterator[tuple[ProcessIdentity, float]]:
+        """Yield continuously live output for the same pinned emulator."""
         runtime, clock, budgets = self.runtime, self.clock, self.budgets
         deadline = self._startup_deadline()
+        if self.before_output is not None:
+            self.before_output(deadline)
+            if clock.now() >= deadline:
+                message = "Emulator transition deadline expired"
+                raise TransitionError(message)
         pinned: ProcessIdentity | None = None
         ready_since: float | None = None
         while True:
             runtime.permission()
             self._check_startup_deadline(deadline)
             row = runtime.observe()
-            if row.forced_teardown or row.launcher_code is not None:
-                message = "Launcher exited before native chord"
-                raise TransitionError(message)
-            if row.emulator is not None:
-                if pinned is None:
-                    pinned = row.emulator
-                if row.emulator != pinned or not row.alive:
-                    message = "Pinned emulator changed or died before chord"
-                    raise TransitionError(message)
+            pinned = self._pin_startup_observation(row, pinned)
             deadline = self._observe_startup_deadline(row, deadline)
             output = (
                 pinned is not None
@@ -948,7 +1050,8 @@ class EmulatorLifecycle:
                 if clock.now() - ready_since >= budgets.before_chord:
                     if self.startup_timing is not None:
                         self.startup_timing["output_ready"] = clock.now()
-                    return pinned
+                    yield pinned, deadline
+                    ready_since = None
             else:
                 ready_since = None
             self.pause(deadline)
@@ -997,6 +1100,7 @@ class EmulatorLifecycle:
                 message = "Stock launcher failed after chord"
                 raise TransitionError(message)
             if not row.alive and row.launcher_code == 0:
+                self.exit_deadline = deadline
                 break
             if row.launcher_code == 0 and row.alive:
                 message = "Launcher completed while pinned emulator remained live"
@@ -1012,8 +1116,18 @@ class EmulatorLifecycle:
         Raises:
             TransitionError: If readiness, input or exit proof fails.
         """
-        pinned = self._wait_for_output()
-        before, display = self._capture_live_output(pinned)
+        ready = self._ready_output()
+        while True:
+            pinned, deadline = next(ready)
+            self.runtime.permission()
+            try:
+                before, display = self._capture_live_output(pinned)
+            except BlankCheckpointError:
+                continue
+            if self.clock.now() >= deadline:
+                message = "Emulator transition deadline expired"
+                raise TransitionError(message)
+            break
         self.runtime.permission()
         if self.runtime.guide_start() is not True:
             message = "Native Guide+Start press/release incomplete"
@@ -1128,10 +1242,20 @@ class MrBoomLifecycle(EmulatorLifecycle):
     """
 
     def __init__(
-        self, *, runtime: MrBoomRuntime, clock: Clock, selection: ImageSelection
+        self,
+        *,
+        runtime: MrBoomRuntime,
+        clock: Clock,
+        selection: ImageSelection,
+        before_output: Callable[[float], None] | None = None,
     ) -> None:
         """Reuse normal readiness but retain the original ten-second exit bound."""
-        super().__init__(runtime=runtime, clock=clock, budgets=ExitBudgets(exit=10))
+        super().__init__(
+            runtime=runtime,
+            clock=clock,
+            budgets=ExitBudgets(exit=10),
+            before_output=before_output,
+        )
         self.interaction_runtime: MrBoomRuntime = runtime
         self.stock = StockContract(selection)
 
@@ -1173,7 +1297,7 @@ class MrBoomLifecycle(EmulatorLifecycle):
 
     def run(self) -> dict[str, object]:
         """Retain separate captures and fail closed on any later observer error."""
-        pinned = self._wait_for_output()
+        pinned, _ = next(self._ready_output())
         title, display = self._capture_live_output(pinned, name="mrboom-title")
         self.runtime.permission()
         if self.interaction_runtime.menu() is not True:

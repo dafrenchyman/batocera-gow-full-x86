@@ -39,6 +39,7 @@ from batocera_gow.runtime.diagnostics import native_transport_probe as native
 from batocera_gow.runtime.diagnostics import transport_probe as transport
 from batocera_gow.runtime.diagnostics import transport_probe_entrypoint
 from batocera_gow.runtime.input_transport import process_stat
+from batocera_gow.runtime.integration_cases import RECEIVER_CASES
 from batocera_gow.runtime.native_diagnostics import DiagnosticError
 from batocera_gow.runtime.resolution_adapter import ProducerMode
 from batocera_gow.runtime.selection import ImageSelection, profile_selection
@@ -56,7 +57,9 @@ from .test_native_integration import (
 
 if TYPE_CHECKING:
     from _ctypes import CFuncPtr
-    from ctypes import _Pointer
+
+    # Native callback pointers have no public generic ctypes annotation.
+    from ctypes import _Pointer  # pyright: ignore[reportPrivateUsage]
 
 FIXTURE = (
     Path(__file__).with_name("native_executable_fixtures") / "transport_consumer.py"
@@ -1517,14 +1520,16 @@ def test_context_command_failure_retains_both_errors_and_fresh_cancellation(
                     operation = partial(probe.context, "trial", {"exit": "KEY_F12"})
                     if cancellation is None:
                         probe.case(
-                            transport.RECEIVER_CASES[0], {}, lambda _row: operation()
+                            name=RECEIVER_CASES[0],
+                            expected={},
+                            function=lambda _row: operation(),
                         )
                     else:
                         with pytest.raises(cancellation):
                             probe.case(
-                                transport.RECEIVER_CASES[0],
-                                {},
-                                lambda _row: operation(),
+                                name=RECEIVER_CASES[0],
+                                expected={},
+                                function=lambda _row: operation(),
                             )
                 finally:
                     server.result(timeout=3)
@@ -1617,7 +1622,7 @@ def test_failed_stock_command_publishes_bounded_separate_streams(
     probe.context_observation = pinned
     probe.receiver = Display()
     probe.output = tmp_path / "report.json"
-    probe.selected_case = transport.RECEIVER_CASES[0]
+    probe.selected_case = RECEIVER_CASES[0]
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
             listener.bind(str(endpoint))
@@ -1631,7 +1636,7 @@ def test_failed_stock_command_publishes_bounded_separate_streams(
                 )
                 try:
                     probe.case(
-                        name=transport.RECEIVER_CASES[0],
+                        name=RECEIVER_CASES[0],
                         expected={},
                         function=lambda _row: probe.context(
                             "trial", {"exit": "KEY_F12"}

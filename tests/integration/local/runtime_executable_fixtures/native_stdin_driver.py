@@ -95,7 +95,7 @@ def main() -> int:
                     partial(ResolutionAdapter, backend=root / "wlr-randr"),
                 ),
             ):
-                status = runtime._native_client(  # noqa: SLF001 - agreed maintained startup seam.
+                status = runtime.run_native_client(
                     command=command,
                     env=os.environ,
                     selection=profile_selection("batocera-v44-v3"),

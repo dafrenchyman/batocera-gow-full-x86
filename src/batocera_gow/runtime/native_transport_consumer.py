@@ -29,7 +29,8 @@ from .stock_contract import StockContract
 from .stock_shortcut_service import packet, send_packet
 
 if TYPE_CHECKING:
-    from ctypes import _CDataType
+    # Match the inherited ctypes structure fields; no public alias exists.
+    from ctypes import _CDataType  # pyright: ignore[reportPrivateUsage]
 
 SPACE_SCANCODE = 44
 MAX_EVENTS = 256

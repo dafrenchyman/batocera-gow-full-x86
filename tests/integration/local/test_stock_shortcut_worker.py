@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from batocera_gow.runtime import stock_hotkeys
 from batocera_gow.runtime import stock_shortcut_worker as child
 from tests.integration.local import shortcut_stock_fixture as model
 
@@ -87,10 +88,9 @@ def test_fresh_stock_constructor_runs_once_and_neutralizes_before_destroy(
     mux = stock.constructed
     assert mux is not None
     with pytest.raises(model.Terminated):
-        mux._run()  # noqa: SLF001 - exercise the actual retained stock loop seam.
+        mux.run_turn()
     owner.close()
-    assert mux._delayed == []  # noqa: SLF001 - observe cancelled stock delayed work.
-    assert mux._mousePosition == {"x": 0, "y": 0}  # noqa: SLF001 - observe neutral stock mouse state.
+    assert mux.is_neutral()
     assert log == [
         "create",
         "stock-run",
@@ -323,8 +323,7 @@ def test_failed_neutralization_still_closes_all_resources(
     reader = target.device
     assert reader is not None
     descriptors = [target.fd, reader.fd]
-    descriptors.extend(source._device.fd for source in mux.devices)  # noqa: SLF001 - observe owned stock source descriptors.
-    descriptors.append(mux._controller._socket.fileno())  # noqa: SLF001 - observe owned stock socket cleanup.
+    descriptors.extend(mux.retained_descriptors())
     error = BrokenPipeError(errno.EPIPE, "modeled target disappeared")
 
     def disconnected_write(etype: int, code: int, value: int, /) -> None:
@@ -373,7 +372,7 @@ def test_clear_removes_only_unchanged_owned_generation_files(
     replaced = tmp_path / "event3.json"
     for path in (stable, changed, replaced):
         path.write_text('{"actions":[]}', encoding="utf-8")
-    records: list[object] = list(child._configuration())  # noqa: SLF001 - real owned snapshot supplies clear receipts.
+    records: list[object] = list(child.snapshot_prepared())
     changed.write_text('{"actions":["new"]}', encoding="utf-8")
     replaced.rename(tmp_path / "saved")
     replaced.write_text('{"actions":[]}', encoding="utf-8")
@@ -421,7 +420,7 @@ def test_snapshot_refuses_symlink_instead_of_reading_foreign_data(
     (directory / "event1.json").symlink_to(foreign)
     monkeypatch.setattr(child, "CONFIGURATION", directory)
     with pytest.raises(OSError, match=rf"\[Errno {errno.ELOOP}\]"):
-        child._configuration()  # noqa: SLF001 - exercise nofollow snapshot authority.
+        child.snapshot_prepared()
 
 
 def test_grant_copies_revoked_and_all_retained_descriptors_close_on_exec(
@@ -445,22 +444,25 @@ def test_grant_copies_revoked_and_all_retained_descriptors_close_on_exec(
     }
 
 
-def test_wire_refuses_oversized_and_non_object_commands() -> None:
-    """Ambiguous or truncated private control records cannot select an operation."""
-    parent, connection = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    try:
-        parent.send(b"[]")
-        with pytest.raises(ValueError, match="Invalid shortcut"):
-            child._receive(connection)  # noqa: SLF001 - test bounded child protocol parsing.
-        parent.send(b'{"extra":"' + b"x" * 65536 + b'"}')
-        with pytest.raises((ValueError, json.JSONDecodeError)):
-            child._receive(connection)  # noqa: SLF001 - test bounded child protocol parsing.
-        parent.close()
-        with pytest.raises(EOFError):
-            child._receive(connection)  # noqa: SLF001 - test genuine parent EOF.
-    finally:
-        parent.close()
-        connection.close()
+def test_wire_refuses_oversized_and_non_object_commands(
+    generation: tuple[
+        child.StockLifecycle, model.Evdev, model.Stock, socket.socket, list[str]
+    ],
+) -> None:
+    """Ambiguous or truncated packets cannot authorize retirement."""
+    owner, _, _, parent, _ = generation
+    owner.construct()
+    target = owner.target
+    assert target is not None
+    parent.send(b"[]")
+    with pytest.raises(ValueError, match="Invalid shortcut"):
+        child.drain_target(channel=owner.channel, target=target, token=1)
+    parent.send(b'{"extra":"' + b"x" * 65536 + b'"}')
+    with pytest.raises((ValueError, json.JSONDecodeError)):
+        child.drain_target(channel=owner.channel, target=target, token=1)
+    parent.shutdown(socket.SHUT_WR)
+    with pytest.raises(EOFError):
+        child.drain_target(channel=owner.channel, target=target, token=1)
 
 
 @pytest.mark.parametrize("stop", ["term", "eof"])
@@ -651,16 +653,18 @@ def test_credential_attestation_rejects_every_retained_authority(
             assert arguments == (3, 0, 0, 0, 0)
             return int(fault == "dumpable")
 
-    monkeypatch.setattr(child, "Path", StatusPath)
-    monkeypatch.setattr(child, "LIBC", Prctl())
+    monkeypatch.setattr(stock_hotkeys, "Path", StatusPath)
+    monkeypatch.setattr(stock_hotkeys, "LIBC", Prctl())
     monkeypatch.setattr(os, "getresuid", lambda: (1000, 1000, 1000))
     monkeypatch.setattr(os, "getresgid", lambda: (1000, 1000, 1000))
     monkeypatch.setattr(os, "getgroups", lambda: [0] if fault == "groups" else [1000])
     if fault == "none":
-        receipt = child._credentials(uid=1000, gid=1000, groups=[1000])  # noqa: SLF001 - test every actual confinement assertion.
+        receipt = stock_hotkeys.attest_service_confinement(
+            uid=1000, gid=1000, groups=[1000]
+        )
         assert receipt["capabilities"] == 0
         assert receipt["bounding"] == 0
         assert receipt["dumpable"] == 0
     else:
         with pytest.raises(RuntimeError):
-            child._credentials(uid=1000, gid=1000, groups=[1000])  # noqa: SLF001 - test every actual confinement assertion.
+            stock_hotkeys.attest_service_confinement(uid=1000, gid=1000, groups=[1000])

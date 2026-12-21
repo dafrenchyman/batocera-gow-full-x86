@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path, PosixPath
 from typing import Self, override
 
@@ -96,12 +97,12 @@ class ObservedOperations(Operations):
 
 
 def modeled_init_files(
-    root: Path, child: subprocess.Popen[bytes]
+    *, root: Path, child: subprocess.Popen[bytes], command: Sequence[str]
 ) -> tuple[Path, Path, Path, dict[str, Path]]:
     """Keep real process operands while modeling only container PID1 numbering."""
-    command = root / "init-command"
-    command.write_bytes(
-        b"\0".join(os.fsencode(value) for value in [*ENTRYPOINT, *COMMAND]) + b"\0"
+    command_file = root / "init-command"
+    command_file.write_bytes(
+        b"\0".join(os.fsencode(value) for value in [*ENTRYPOINT, *command]) + b"\0"
     )
     actual_stat = Path(f"/proc/{child.pid}/stat").read_text()
     head, fields = actual_stat.rsplit(") ", 1)
@@ -114,14 +115,14 @@ def modeled_init_files(
     selection = package / "image-selection.json"
     selection.write_text(json.dumps(LEGACY_SELECTION.record()))
     mapping = {
-        f"/proc/{child.pid}/cmdline": command,
-        "/proc/1/cmdline": command,
+        f"/proc/{child.pid}/cmdline": command_file,
+        "/proc/1/cmdline": command_file,
         "/proc/1/stat": stat_file,
         "/proc/1/status": Path(f"/proc/{child.pid}/status"),
         "/proc/1/ns/pid": Path(f"/proc/{child.pid}/ns/pid"),
         "/proc/1/exe": Path(f"/proc/{child.pid}/exe"),
     }
-    return command, package, selection, mapping
+    return command_file, package, selection, mapping
 
 
 def change_host_command(
@@ -159,7 +160,9 @@ def exercise(root: Path, uid: int, gid: int, fault: str) -> dict[str, object]:
         stderr=subprocess.DEVNULL,
     )
     try:
-        command, package, selection, mapping = modeled_init_files(root, child)
+        command, package, selection, mapping = modeled_init_files(
+            root=root, child=child, command=COMMAND
+        )
 
         class ObservedPath(PosixPath):
             @override

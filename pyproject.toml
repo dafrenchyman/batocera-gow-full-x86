@@ -52,10 +52,6 @@ addopts = [
   "--strict-config",
   "--strict-markers",
   "--import-mode=importlib",
-  "--cov",
-  "--cov-branch",
-  "--cov-report=json:coverage.json",
-  "--cov-report=term:skip-covered",
 ]
 markers = [
   "builder: requires disposable builder and Docker image fixtures",
@@ -88,11 +84,11 @@ convention = "google"
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src", "tests", "build-assets", "scripts", "conftest.py"]
+files = ["src", "tests", "build-assets", "scripts"]
 python_executable = ".venv/bin/python"
 
 [tool.basedpyright]
-include = ["src", "tests", "build-assets", "scripts", "conftest.py"]
+include = ["src", "tests", "build-assets", "scripts"]
 extraPaths = ["src"]
 pythonVersion = "3.12"
 pythonPlatform = "Linux"
@@ -100,6 +96,7 @@ venvPath = "."
 venv = ".venv"
 typeCheckingMode = "recommended"
 failOnWarnings = false
+reportPrivateUsage = "error"
 reportUnusedCallResult = false
 
 [tool.coverage.run]
@@ -110,9 +107,6 @@ relative_files = true
 
 [tool.coverage.report]
 show_missing = true
-# Keep every executable application line, including unexecuted protocols and
-# defensive branches; Coverage.py defaults must not silently shrink the gate.
+# Optional reports include all executable application lines.
 exclude_lines = []
 
-[tool.batocera-gow.coverage]
-minimum = 80

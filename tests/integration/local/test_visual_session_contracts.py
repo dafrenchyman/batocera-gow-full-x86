@@ -21,7 +21,7 @@ from batocera_gow.runtime.duckstation_visual import (
 if TYPE_CHECKING:
     # ctypes exposes no public generic type for native callback pointers.
     from _ctypes import CFuncPtr as _CFuncPtr
-    from ctypes import _Pointer
+    from ctypes import _Pointer  # pyright: ignore[reportPrivateUsage]
 
 
 class TerminationFunction:
