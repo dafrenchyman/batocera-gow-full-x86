@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from batocera_gow.host.native_remote import NativeError
-from batocera_gow.host.qualification_process import OwnedCommand
+from batocera_gow.common.records import NativeError
+from batocera_gow.host.qualification.process import OwnedCommand
 
 SAMPLE_BYTES = 65536
 MAX_REQUEST_BYTES = 24 * 1024**2

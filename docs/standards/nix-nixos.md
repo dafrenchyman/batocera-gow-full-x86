@@ -4,7 +4,7 @@ Apply this profile to Nix expressions, runtime closure inputs and optional devel
 
 ## Runtime inputs and ownership
 
-[bridge.nix](../../build-assets/bridge.nix) imports a revision-pinned Nixpkgs tarball for `x86_64-linux` and selects Xwayland, xauth, util-linux and Mesa. [Host build orchestration](../../src/batocera_gow/host/build.py) evaluates and builds those outputs and inventories their requisites for the packaged runtime closure. Preserve those runtime inputs and their provenance independently of any development environment.
+[bridge.nix](../../build-assets/bridge.nix) imports a revision-pinned Nixpkgs tarball for `x86_64-linux` and selects Xwayland, xauth, util-linux and Mesa. [Host build orchestration](../../src/batocera_gow/host/build/operation.py) evaluates and builds those outputs and inventories their requisites for the packaged runtime closure. Preserve those runtime inputs and their provenance independently of any development environment.
 
 Review input updates deliberately. The current expression pins a revision in its URL; it is not a root flake lock or a claim of content-hash verification. Preserve package override contracts and explicit target systems when changing expressions. Do not replace the runtime selection with whatever packages happen to be on the developer's host.
 

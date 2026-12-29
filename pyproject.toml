@@ -14,12 +14,12 @@ Repository = "https://github.com/dafrenchyman/batocera-gow-full-x86"
 Issues = "https://github.com/dafrenchyman/batocera-gow-full-x86/issues"
 
 [project.scripts]
-batocera-gow-build = "batocera_gow.host.build:main"
-batocera-gow-publish = "batocera_gow.host.publish:main"
-batocera-gow-remote = "batocera_gow.host.remote:main"
-batocera-gow-native = "batocera_gow.host.native_integration:main"
+batocera-gow-build = "batocera_gow.host.build.cli:main"
+batocera-gow-publish = "batocera_gow.host.publication.cli:main"
+batocera-gow-remote = "batocera_gow.host.deployment.cli:main"
+batocera-gow-native = "batocera_gow.host.native.cli:main"
 batocera-gow-media = "batocera_gow.host.media:main"
-batocera-gow-qualify = "batocera_gow.host.qualify:main"
+batocera-gow-qualify = "batocera_gow.host.qualification.cli:main"
 
 [dependency-groups]
 host = ["tomlkit==0.13.3", "python-dotenv==1.2.1"]
@@ -48,6 +48,8 @@ packages = ["src/batocera_gow"]
 [tool.pytest.ini_options]
 minversion = "8.4"
 testpaths = ["tests/unit", "tests/integration/local"]
+# Keep pytest9.1.1 defaults except build, which is a maintained local test owner.
+norecursedirs = ["*.egg", ".*", "_darcs", "CVS", "dist", "node_modules", "venv", "{arch}"]
 addopts = [
   "--strict-config",
   "--strict-markers",

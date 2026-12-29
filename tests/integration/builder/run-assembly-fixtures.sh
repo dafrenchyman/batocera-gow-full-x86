@@ -7,4 +7,4 @@ export TMPDIR="$ROOT/output/tmp"
 export PYTHONDONTWRITEBYTECODE=1
 export UV_PYTHON_DOWNLOADS=never
 mkdir -p "$TMPDIR" "$ROOT/cache"
-exec uv run --project "$ROOT" python "$ROOT/tests/integration/builder/assembly_fixtures.py" --project-root "$ROOT" "$@"
+exec uv run --project "$ROOT" --directory "$ROOT" python -m tests.integration.builder.assembly.cli --project-root "$ROOT" "$@"

@@ -10,18 +10,20 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from batocera_gow.runtime.diagnostics.renderer_provider import (
-    ProviderCollector,
-    SourceView,
-    collect_bracket,
-    provider_prerequisites,
-)
-from batocera_gow.runtime.diagnostics.renderer_provider_contract import (
+from batocera_gow.runtime.diagnostics.emulators.renderer.contract import (
     ProviderError,
     integer,
     provider_failure,
     record,
     rows,
+)
+from batocera_gow.runtime.diagnostics.emulators.renderer.devices import (
+    provider_prerequisites,
+)
+from batocera_gow.runtime.diagnostics.emulators.renderer.namespace import SourceView
+from batocera_gow.runtime.diagnostics.emulators.renderer.observation import (
+    ProviderCollector,
+    collect_bracket,
 )
 
 _PRIVATE_MODE = 0o600

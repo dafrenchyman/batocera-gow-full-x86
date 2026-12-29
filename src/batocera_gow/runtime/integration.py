@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from batocera_gow.runtime.development import validate_execution_mode
+from batocera_gow.runtime.diagnostics.parent_input.startup import wait_for_resources
+from batocera_gow.runtime.diagnostics.system.probe import run_case
 from batocera_gow.runtime.integration_cases import (
     MANIFEST_VERSION,
     CaseDefinition,
@@ -16,11 +18,9 @@ from batocera_gow.runtime.integration_cases import (
     get_case,
     manifest_record,
 )
-from batocera_gow.runtime.integration_parent import wait_for_resources
 from batocera_gow.runtime.project_debug import debug_value
 from batocera_gow.runtime.resources import RUNTIME_ROOT, publish_json
 from batocera_gow.runtime.selection import ImageSelection
-from batocera_gow.runtime.system_probe import run_case
 
 
 class Arguments(argparse.Namespace):

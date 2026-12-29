@@ -2,8 +2,8 @@
 
 import pytest
 
-from batocera_gow.host.native_preparation import NativeSession
-from batocera_gow.host.native_remote import record, sequence
+from batocera_gow.common.records import record, sequence
+from batocera_gow.host.native.session import NativeSession
 from batocera_gow.runtime.integration_cases import CASES, get_case
 
 pytestmark = pytest.mark.wolf

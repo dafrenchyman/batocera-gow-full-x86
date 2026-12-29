@@ -9,6 +9,14 @@ repos:
       - id: ruff-format
         types_or: [python, pyi]
         language_version: python3.12
+  - repo: local
+    hooks:
+      - id: python-code-lines
+        name: Python code-line limit
+        entry: uv run --frozen --no-sync python -B scripts/check_python_code_lines.py
+        language: system
+        types: [python]
+        files: '^(src|tests)/.*\.py$'
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: 2834ec6639549dd6796205c8f011dedcd587288b # pragma: allowlist secret -- v2.4.0
     hooks:

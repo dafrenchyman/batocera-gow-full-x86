@@ -1,0 +1,1 @@
+"""Production stock hotkey integration."""

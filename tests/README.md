@@ -43,6 +43,9 @@ These checkpoints do not substitute for the final report.
 After control loss, explicitly reconcile saved state with fresh authorization
 and the absolute path to the run directory:
 
+For a retained development snapshot, read the
+[recovery limitation](#retained-development-recovery) before cleanup.
+
 ```sh
 uv run batocera-gow-native collect --from-run "$RUN_DIRECTORY" \
   --env-file "$SETTINGS" --authorize-native \
@@ -92,6 +95,19 @@ those private references. The primary cause and publication failure remain
 distinct. Neither an independent cleanup report nor emergency evidence can
 promote the original test into a pass.
 
+### Retained development recovery
+
+After a failed `image_development_retire`, retain the original snapshot,
+reservation and local workspace. Plain cleanup's
+[`image_remove_state` dispatch](../src/batocera_gow/host/native/recovery/resources.py)
+does not run the snapshot-specific process/thread/proc/sys non-use guard used by
+[`image_development_retire`](../src/batocera_gow/host/remote_payload/native/development.py).
+A larger recovery timeout does not repair that ordering. There is no built-in
+guarded-retire-then-recovery CLI. Require separately reviewed, freshly authorized
+guarded retirement bound to the original snapshot/upload pins, with positive
+published removal/non-use proof, before generic cleanup. Historical recovery
+results do not establish this ordering for a retained failed retirement.
+
 ### Saved packaged results and content review
 
 Name every original run or report explicitly. Composition uses the same case
@@ -116,6 +132,26 @@ Original failures and origins remain private and unchanged. Lifecycle stages
 cannot be combined across attempts. Saved Pulse admission also requires the
 owned container's inspected route and the original cleanup observation.
 An annotation, count-only health or a sink name cannot supply missing proof.
+
+Local saved-report cases live under `tests/integration/local/native/reports/`;
+private replay cases live under `native/replay/`. Qualification build, process,
+saved-proof and review-resumption families and their shared fixture owners live
+under `tests/integration/local/qualification/`. These are local modeled proofs,
+not permission for native execution or image qualification. A bounded reader
+selection is:
+
+```sh
+uv run --frozen --no-sync pytest -q \
+  tests/integration/local/native/reports/test_composition.py \
+  tests/integration/local/native/reports/test_cli_privacy.py \
+  tests/integration/local/native/replay/test_saved_inputs.py
+```
+
+Host parent-suite admission, resource gates, process settlement and saved
+recovery models live under `tests/integration/local/qualification/parent/`.
+Their executable fixtures are local models, not a live Wolf or Docker grant.
+Device-free native protocol cases remain under `native/system/`. The separate
+packaged suite stays under `tests/integration/runtime/parent_input/`.
 
 For cases using Wolf audio, live runs, saved reports and visual review
 use the same preservation check. It verifies the selected server, stable
@@ -230,6 +266,20 @@ A new visual review always needs the original actual captures. Automatic
 diagnostic retention never grants image pruning, service changes or production
 userdata/media cleanup.
 
+Host retention policy/preview, original-use locks, shared quota and guarded
+retirement cases live in `tests/integration/local/native/retention/` with their
+owned filesystem helpers and process executable. The same directory retains
+the separate checked-target non-use observer families. A focused host-only
+selection is:
+
+```sh
+uv run --frozen --no-sync pytest -q \
+  tests/integration/local/native/retention/test_policy_preview.py \
+  tests/integration/local/native/retention/test_retirement.py \
+  tests/integration/local/native/retention/test_quota.py \
+  tests/integration/local/native/retention/test_authorized_observation.py
+```
+
 See [ticket 17](../docs/completed/specs/optional-image-debug/tickets/17-diagnostic-retention.md)
 for acceptance evidence. A valid receipt or a read-only preview does not grant
 authority to sweep historical output.
@@ -279,10 +329,9 @@ Run the focused local fixtures after the source is coherent:
 ```sh
 proof=$(mktemp -d /tmp/gow-cleanup-tests.XXXXXX)
 .venv/bin/python -B -m pytest -p no:cacheprovider --basetemp "$proof/pytest" \
-  tests/integration/local/test_manual_cleanup.py \
-  tests/integration/local/test_cleanup_images.py \
-  tests/integration/local/test_output_cleanup.py \
-  tests/integration/local/test_cleanup_staging.py
+  tests/integration/local/cleanup \
+  tests/integration/local/output \
+  tests/integration/local/native/recovery/test_staging.py
 scripts/cleanup.sh --help
 ```
 
@@ -340,7 +389,7 @@ and paths must agree. It does not build, pull, deliver an absent image or infer
 that changed C source updated a binary. Missing or changed required compiled
 support refuses and identifies the incompatible component.
 
-`host/runtime_inputs.py` is the shared packaging/development source manifest.
+`host/build/inputs.py` is the shared packaging/development source manifest.
 It includes the complete runtime Python package and scenarios, runtime assets,
 direct input fixtures, license and selected native source/legal files. Host
 modules, private environment files, caches, bytecode, archives and media are
@@ -443,7 +492,7 @@ peers but no `LegacySession` supervision. It must retain six successful live
 phases, actual final creator death/ENODEV and independently closed resources,
 then refuse absent parent-stop proof. It cannot claim eight passed root rows
 or successful terminal qualification. Separate real-parent/Unix-socket controls
-in `test_native_transport_probe.py` retain SIGTERM before reply, reply EOF,
+in `native/transport/test_terminal_signal.py` retain SIGTERM before reply, reply EOF,
 after reply and after actual release, with ordinary/typed-XIO versus forced or
 unexplained exits. These are local signal/consumer controls, not installed
 session qualification. Final rebuilt-image eight-obligation acceptance is recorded
@@ -459,7 +508,9 @@ or fabricating an init.
 
 Current normal v44-v3 server acceptance is recorded in [current application state](../docs/current/app.md#v44-v3-server-qualification) and [ticket09](../docs/completed/specs/batocera-v44-upgrade/tickets/09-v44-qualification.md#progress): all 11 matrix cases and independent MrBoom/Xenia/native-xemu reviews pass, with full frontend/MrBoom at1080p60 and fresh720p120. This does not qualify rebuilt43.1 or physical Moonlight behavior. Older image IDs and source-overlay observations below retain their historical scope; they are not current recovery instructions.
 
-Publication regressions in [`test_delivery.py`](integration/local/test_delivery.py) model persistent manifest/config/tag state and execute the installed publisher CLI against owned subprocess endpoints. They cover maintenance/current/default-variant transitions, stale metadata, immutable collisions/reuse, ordered partial failures and temporary credential lifetime. These endpoints never contact GHCR or use hosted credentials. [`test_remote_operation_contracts.py`](integration/local/test_remote_operation_contracts.py) exercises the real `Remote.prepare` request and immutable preparation after global `latest` advances; [`test_remote_boundaries.py`](integration/local/test_remote_boundaries.py) executes the shipped isolated payload validator without an installed host package. Exact retained selectors must not borrow another release's canonical receipt. These are local contract checks, not live publication/deployment qualification.
+Publication regressions in [`publication/`](integration/local/publication/) model persistent manifest/config/tag state and execute the installed publisher CLI against owned subprocess endpoints. They cover maintenance/current/default-variant transitions, stale metadata, immutable collisions/reuse, ordered partial failures and temporary credential lifetime. Stock-base and resumable GHCR cases stay in the same local tier. These endpoints never contact GHCR or use hosted credentials.
+
+Ordinary deployment cases and their modeled worlds live under [`deployment/`](integration/local/deployment/). [`test_preparation_identity.py`](integration/local/deployment/test_preparation_identity.py) exercises the real `Remote.prepare` request and immutable preparation after global `latest` advances. [`test_publication_selection.py`](integration/local/deployment/test_publication_selection.py) requires exact retained selectors to use their matching receipt. [`test_payload.py`](integration/local/deployment/test_payload.py) executes the shipped isolated payload without an installed host package. Registration, activity, atomic activation, managed-service identity and beta-copy transactions have separate case owners and shared fixture modules in that directory. All retain the local tier, with disposable files and finite local children in place of SSH, Docker, curl and systemctl. These are local contract checks, not live publication/deployment qualification.
 
 The [LabWC ticket04](../docs/completed/specs/batocera-v44-upgrade/tickets/04-labwc-session.md) host regressions use real child processes, `/proc` credentials/pidfds, root-owned disposable control trees and real configuration files around external GPU/device/stock-client boundaries. The frontend-name fixture clears capabilities beneath a sudo monitor inaccessible to the observer; discovery must find the owned candidate without accepting wrong ownership. A failure after synthetic display capture must remain failed. Timing restart cases require explicit scoped policy, unchanged owned global policy and the exact stock copy; unmatched copied edits refuse without writes. These fixtures do not establish native ES, graphics, selection, input or emulator acceptance. The earlier failed fixture and below-floor measurement remain historical failures, not a pending gate for the final accepted images.
 
@@ -539,15 +590,46 @@ Native candidate/return lifecycle regressions use the public observer, real capa
 
 The native X11 diagnostic distinguishes logical `display_protocol="x11"` from actual `observed_gl_context="gl_sdl"`. Its stock consumer receives child-local `SDL_VIDEODRIVER=x11`; Wayland and ordinary application environments stay unchanged. Writer/host negatives retain exact NVIDIA/context, window/PID/start/focus and listener identity requirements, including completed earlier evidence after a later consumer fails. Real authenticated Xvfb cases exercise window loss, wrong PID, focus change, stale process and Unix listener credentials through the maintained `Desktop` helper. The native-listener fixture substitutes only the owned Xvfb executable for the expected stock LabWC executable; it does not supply stock LabWC/NVIDIA proof. The single opt-in keyboard cycle now precedes both NoCore overlays under the same original deadline. Actual returned ES, input transition, stock application rendering and mode acceptance remain separate native gates.
 
-The opt-in raw-keyboard tests add real Unix credential/control clients, process/pidfd death, descriptor inheritance, root-owned request/lock/filesystem negatives, configuration precedence/refusal and observer refusal before source admission. Maintained `native_keyboard_fixture.py` and `native_executable_fixtures/keyboard_seed.py` own cleanup. Host protocol cases model external source/udev receipts to test validation and failure retention; they do not manufacture kernel proof. [LabWC ticket04](../docs/completed/specs/batocera-v44-upgrade/tickets/04-labwc-session.md) records the affected local passes and earlier failures. These local controls do not exercise a real UInput source, native ES transition or Guide/controller acceptance.
+The opt-in raw-keyboard tests add real Unix credential/control clients, process/pidfd death, descriptor inheritance, root-owned request/lock/filesystem negatives, configuration precedence/refusal and observer refusal before source admission. Maintained `unit/runtime/diagnostics/input/keyboard/executable_fixtures/client.py` and `native/observations/executable_fixtures/keyboard_seed.py` own cleanup. Host protocol cases model external source/udev receipts to test validation and failure retention; they do not manufacture kernel proof. [LabWC ticket04](../docs/completed/specs/batocera-v44-upgrade/tickets/04-labwc-session.md) records the affected local passes and earlier failures. These local controls do not exercise a real UInput source, native ES transition or Guide/controller acceptance.
 
-The local `test_native_state.py` diagnostic-owner cases drive the actual `KeyboardDiagnostic` control/tick/close lifecycle. A separate fixed production holder writes its real KEY_MENU bytes to a harmless pipe after actual root capability confinement. Only those bytes cause the modeled kernel/stock relay's source and final FIFO observations. Tests cover one ordered cycle, held cancellation/lease/focus/request changes, frontend/client/holder death, partial allocation and ownership-safe removal/refusal, with real root files, Unix credentials/listeners, pidfds, descriptors and reap. Kernel identity/ioctls, udev delivery, stock mapping/focus and native-init/independent input admission remain explicit models. This is not kernel, consumer, UI or native acceptance. When reporting is explicitly enabled, the privileged-coverage adapter selects the fixture's confined output UID and returns private shards to that optional measurement.
+Shared runtime operation cases live in `integration/local/runtime/input/` and
+`runtime/display/`. Lease and creator-lock fixtures retain real files and
+descriptors while modeling only unavailable root metadata. Private bus cases
+own foreground Unix-only daemons and synthetic peers, never a host bus or stock
+input service. Native session dependency fixtures and real frontend/observer
+settlement cases live in `runtime/session/`. The direct Xlib executable and its
+scenario helpers live under `runtime/frontend/`. Keyboard, shortcut and transport
+CLI fixtures use their feature-owned executable directories beneath
+`runtime/input/` and `runtime/diagnostics/input/`. A bounded device-free
+selection is:
+
+```sh
+uv run --frozen --no-sync pytest -q \
+  tests/integration/local/runtime/input/ \
+  tests/integration/local/runtime/display/ \
+  tests/integration/local/runtime/session/test_frontend.py \
+  tests/integration/local/runtime/input/lifecycle/test_stock_details.py
+```
+
+The installed `runtime/input/installed_operations.py` helper checks defining
+wheel origins, ordinary production import isolation and real owned-child and
+refusal behavior from outside the checkout. It does not qualify a stock image,
+real input device, private stock service or actual compositor.
+
+Target collection and process/Pulse/terminal observation contracts live in
+[`native/observations/`](integration/local/native/observations/). Original-resource
+binding, snapshot and upload-epoch non-use/refusal contracts live in
+[`native/retention/`](integration/local/native/retention/). Their feature fixtures
+replace only the same external query boundaries. Missing or incomplete
+observations still protect resources; collection never authorizes removal.
+
+The local `runtime/diagnostics/input/keyboard/test_lifecycle.py` diagnostic-owner cases drive the actual `KeyboardDiagnostic` control/tick/close lifecycle. A separate fixed production holder writes its real KEY_MENU bytes to a harmless pipe after actual root capability confinement. Only those bytes cause the modeled kernel/stock relay's source and final FIFO observations. Tests cover one ordered cycle, held cancellation/lease/focus/request changes, frontend/client/holder death, partial allocation and ownership-safe removal/refusal, with real root files, Unix credentials/listeners, pidfds, descriptors and reap. Kernel identity/ioctls, udev delivery, stock mapping/focus and native-init/independent input admission remain explicit models. This is not kernel, consumer, UI or native acceptance. When reporting is explicitly enabled, the privileged-coverage adapter selects the fixture's confined output UID and returns private shards to that optional measurement.
 
 Local stock-shortcut service/worker tests exercise generation growth/restart, exact owned clear, partial construction, held/delayed/mouse neutrality, grant-copy revocation, CLOEXEC exec, Unix peer credentials and exact-role diagnostics. Numeric-root fixtures own ordinary `/run` files, real processes/pidfds/SEQPACKET sockets and permanently confined app peers. Nonroot fixtures model unavailable root ownership while retaining actual files/flocks/cleanup; device metadata and ioctls remain modeled. Configured-output cases distinguish Source-derived requests from unused capabilities, current contexts, pending admission and fatal protocol/loss refusal. [Stock-input ticket05](../docs/completed/specs/batocera-v44-upgrade/tickets/05-stock-input-mrboom.md) records local controls and failed predecessors. Actual char1:3 tests prove filesystem/confinement/peer denial/unlink/use/exec, not UInput or native menu/game/receiver/MrBoom acceptance.
 
 ### Actual parent keyboard and pointer regression
 
-`tests/integration/runtime/test_parent_input.py` starts input in the real cached
+`tests/integration/runtime/parent_input/` starts input in the real cached
 Wolf GStreamer compositor, before the former parent-seat filter. Actual stock
 LabWC delivers it to a native Wayland shm receiver or stock SDL/Xwayland.
 The native receiver is not a protocol-advertisement or echo test. Both consumers
@@ -568,7 +650,7 @@ image **without source or helper overlays**:
 timeout 180s env -u GOW_PARENT_INPUT_SOURCE -u GOW_PARENT_INPUT_SHIM \
   GOW_AUTHORIZE_PARENT_INPUT=1 GOW_PARENT_INPUT_IMAGE=sha256:<normal-candidate> \
   uv run python -m pytest --no-cov -q -rs \
-  tests/integration/runtime/test_parent_input.py \
+  tests/integration/runtime/parent_input/ \
   --basetemp=/tmp/g09-parent-candidate
 ```
 
@@ -667,7 +749,7 @@ For explicit source-mounted public-API/loader and offline compiler controls:
 
 ```sh
 GOW_AUTHORIZE_PARENT_INPUT=1 uv run python -m pytest --no-cov -q \
-  tests/integration/runtime/test_parent_pointer_library.py
+  tests/integration/runtime/parent_pointer/test_library.py
 ```
 
 These controls use the cached compiler image, not the normal candidate. They
@@ -736,6 +818,19 @@ init exit even without an application report. Report-present and malformed
 non-None-binding refusals stay strict; native early-collection policy is unchanged.
 Malformed root bytes remain retained and both public host reducers reject them,
 without making an incidental backend inspection flag the malformed-data contract.
+Root collection refusals assert the private error's operation, exception class
+and errno. The exact preseed response includes an empty `collection_failures`
+list; later invalid-binding responses must still refuse root proof. The legacy
+seed fixture models the canonical `integration.py run transport/lifecycle
+--manifest-version 1` argv and independently rejects changed host and reader
+commands, changed configuration and the wrong image selection.
+
+Local input cases and feature-owned executable fixtures live beneath
+`tests/integration/local/runtime/input/`; isolated input cases remain in
+`tests/unit/runtime/input/`. Acquisition, legacy broker/worker, stock lifecycle
+and shortcut protocol/generation groups retain their original prerequisites.
+Numeric credential, root-directory and private mount fixtures still require
+their explicit privileged authority; selecting a directory does not grant it.
 
 The modeled-stock helper keeps normal site startup and application subprocess
 tracing. It checkpoints the active Coverage collector before closing its real
@@ -744,7 +839,7 @@ cleanup can send TERM during exit-time lazy database initialization. Collection
 stays active through interpreter exit; the contribution audit still requires
 every complete branch fragment without filtering or repairing failed shards.
 
-`test_stock_shortcut_service_directory.py` calls production working-directory preparation
+`runtime/input/shortcut/test_directory.py` calls production working-directory preparation
 against a fresh owned filesystem under `/run`, never the global evmapy directory.
 Creation sets the actual application owner and private mode. Reuse preserves
 existing content, inode and permissions. Foreign ownership, writable ancestors
@@ -753,7 +848,7 @@ existing tree or link target. The privileged fixture checks live descriptor
 closure and removes only its own temporary tree. These checks need noninteractive
 sudo through the existing coverage adapter, not stock input devices or a mount.
 
-`test_stock_details.py` runs in the default local suite with the pinned dev-only
+`runtime/input/lifecycle/test_stock_details.py` runs in the default local suite with the pinned dev-only
 `dbus-fast==5.2.0`, `dbus-daemon` and `dbus-send`, as an ordinary user. It owns a
 private temporary Unix bus and a separate synthetic service. The public
 `read_stock_details` reads daemon-derived owner/PID/UID and normalizes actual
@@ -765,18 +860,39 @@ Only stock's two routing constants are modeled. A restored test-process-only
 the usual defaults. This is not unmodified-default host CLI, stock daemon,
 kernel input or native evidence. No ignored research files are test inputs.
 For an ordinary standalone protocol/cleanup smoke, run
-`uv run python tests/integration/local/native_executable_fixtures/stock_details.py smoke valid`.
+`uv run python tests/integration/local/runtime/input/lifecycle/executable_fixtures/stock_details.py smoke valid`.
 The same command accepts `malformed`, `error`, `missing-owner` or `cleanup-error`;
 the last raises a deliberate observer failure while its real children are live.
 
 Historical [remaining-libretro ticket04](../docs/completed/specs/wolf-integration/tickets/04-remaining-libretro-regressions.md) records SNES/Snes9x and Atari2600/Stella observed-exit passes, a genuine Mega Drive no-media skip, and separate same-image NES/frontend/receiver controls. [DuckStation ticket05](../docs/completed/specs/wolf-integration/tickets/05-duckstation-regression.md) records independent OpenGL/Vulkan passes with the supported no-bezel fixture. [Xemu ticket06](../docs/completed/specs/wolf-integration/tickets/06-xemu-regression.md) records selected startup and Guide+Start exit using stock HDD state only in owned disposable userdata. None of these subset passes alone completed the old six-backend baseline or qualified public media templates.
+
+Default pytest selects `tests/unit/` and `tests/integration/local/`, including
+local `build/`. The configured recursion exclusions preserve pytest's defaults
+except the `build` name. Builder, packaged-runtime and Wolf tiers remain explicit
+selections and retain their original prerequisites and authorization.
+
+Within each tier, feature folders own their tests and executable fixtures.
+Local `host/` holds shared settings and owned-root guards; `tooling/` holds the
+code-line checker's command tests. Native transport, operations, coordination,
+reports and validation own their corresponding helpers. Local `processes/`
+contains only the executable installer, inert sleeper and existing privileged
+measurement adapter shared by native and runtime tests. That adapter still
+requires the original separate privilege grant. Runtime input and emulator
+families share only their inert `runtime/processes/sleeper.py` child.
+
+Keep `tests/assets/input/` at its packaging-bound path. The normal runtime-input
+manifest installs its direct regular files by basename. Media catalogs and
+Windows SDL source/build fixtures stay under `tests/assets/` with their shared
+host, builder and packaged consumers. See the
+[test-tree audit](../docs/completed/specs/python-structure/tickets/24-test-tree-collection-audit.md#progress)
+for the complete family disposition and preservation evidence.
 
 ## Tiers and prerequisites
 
 | Tier                            | Current entry point                                                                                       | Prerequisites and effects                                                                                                                                                  | Proof limit                                                                                                         |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | Host logic                      | Media and native pytest commands below                                                                    | Python3.14 and pytest; temporary files, delivered stdlib helper and bounded owned subprocesses only                                                                        | Configuration, lifecycle and ownership logic; never native evidence                                                 |
-| Local CLI smoke                 | `tests/integration/local/media_smoke.py` and `batocera-gow-native list`                                   | Installed host environment; no content mount, target or SSH needed                                                                                                         | Actual local CLI behavior only                                                                                      |
+| Local CLI smoke                 | `tests/integration/local/runtime/emulators/media/cli_smoke.py` and `batocera-gow-native list`             | Installed host environment; no content mount, target or SSH needed                                                                                                         | Actual local CLI behavior only                                                                                      |
 | Image/runtime fixtures          | `tests/integration/builder/` and `tests/integration/runtime/`                                             | Each suite's image, builder, native-device or container prerequisites; separately authorized                                                                               | Actual loader/session/assembly checks, not a six-case native exit gate                                              |
 | Native frontend/receivers       | `batocera-gow-native run --authorize-native frontend/full receivers`                                      | Separately authorized target/state/input/cleanup, exact already-loaded diagnostic image, injected content sources, existing profile and qualified native prerequisites     | Qualified normal ES plus five receiver cases only; no emulator exit coverage                                        |
 | Native NES/FCEUmm smoke         | `batocera-gow-native run --authorize-native nes/fceumm`                                                   | Same inspected lifecycle plus existing read-only NES media and suite-owned pad/profile; exact verified packaged image/source required                                      | Qualified selected NES launch/display and observed Guide+Start exit only                                            |
@@ -806,10 +922,22 @@ From the repository root, after the [root environment setup](../README.md#comman
 uv sync --locked
 uv run python --version
 # Defaults to tests/unit and tests/integration/local only.
-uv run pytest
-uv run python tests/integration/local/media_smoke.py
+scripts/run-tests.sh
+uv run python tests/integration/local/runtime/emulators/media/cli_smoke.py
 uv run batocera-gow-native list all
 ```
+
+The script saves the terminal transcript as `pytest.log` and pytest's result
+report as `junit.xml` in a new private `output/test-runs/<UTC time>-pytest.<suffix>/`
+directory. It prints that path before running pytest, so the log can be opened
+during the run. The suffix keeps simultaneous runs separate. A failed test still
+returns a nonzero exit status; an interrupted run may leave only a partial log.
+Local integration diagnostics without an explicit output override go in
+`diagnostics/integration/<test-module>/<test-name>/` inside the run directory.
+The native runner keeps its run ID one level deeper so multiple invocations
+from one test don't overwrite each other. Live Wolf tests still use one shared
+native session directory for the whole run. Pytest fixture scratch stays in its
+usual temporary location. Direct `uv run pytest` does not use this layout.
 
 No `PYTHONPATH`, adjacent requirements file or wrapper-created environment is needed. Root imports and collection do not load dotenv or validate SSH settings. Explicit native collection is also safe:
 
@@ -833,7 +961,7 @@ restoration only; ALSA evaluates session routing and hooks without opening an
 audio device. Authenticated owned Xvfb tests use private authority and dynamic
 display selection, not the operator's display.
 
-Subprocess programs live in maintained `.py` fixtures beside their owning suites. Local helpers use the adjacent `*_executable_fixtures/`, `emulator_media_helpers/` and `emulator_probe_helpers/` packages; container helpers live in `integration/runtime/executable_fixtures/`. Tests execute the files directly, or copy their unchanged bytes when an external command name or disposable package layout is part of the scenario. Scenario inputs travel through arguments, environment variables or data files, not generated Python source. The helpers retain real process trees, signals, descriptor/mapping lifetimes and interpreter isolation, and remain outside the final image. Ruff, mypy and Basedpyright check these files under the existing `tests` selection. The [Python fixture standard](../docs/standards/python.md#executable-test-fixtures) distinguishes executable programs from string test data.
+Subprocess programs live in maintained `.py` fixtures beside their owning suites. Local helpers use the adjacent `*_executable_fixtures/`, `runtime/diagnostics/emulators/{media_helpers,probe_helpers}/` packages; container helpers live in `integration/runtime/executable_fixtures/`. Tests execute the files directly, or copy their unchanged bytes when an external command name or disposable package layout is part of the scenario. Scenario inputs travel through arguments, environment variables or data files, not generated Python source. The helpers retain real process trees, signals, descriptor/mapping lifetimes and interpreter isolation, and remain outside the final image. Ruff, mypy and Basedpyright check these files under the existing `tests` selection. The [Python fixture standard](../docs/standards/python.md#executable-test-fixtures) distinguishes executable programs from string test data.
 
 Maintained packaging selects `startup.py -- entrypoint.sh` as the normal image
 entrypoint. Its immutable image selection chooses a complete integration, not
@@ -845,7 +973,7 @@ admission. Shared state, process/node ownership and publication utilities do not
 select either integration implicitly. Previously published images retain their
 recorded entrypoints; source tests do not update or qualify those images.
 
-`test_runtime_startup.py` observes real native exec/application/descendant I/O
+`integration/local/runtime/session/test_startup.py` observes real native exec/application/descendant I/O
 without loading legacy input and real legacy Broker child cleanup without native
 compositor facts. Acquisition controls exercise explicit legacy-only keyboard
 publication, final/pad priority, actual creator exit and paired remove before
@@ -853,6 +981,16 @@ node/descriptor teardown. Kernel metadata/classifier boundaries are modeled:
 these tests and stock-interpreter source smokes do not prove Wolf forwarding,
 physical client input or installed/native acceptance. Complete image and
 separate operator gates remain required for both integrations.
+
+Local startup/state/environment/process tests and their executable fixtures live
+under `integration/local/runtime/session/`; display contracts live under
+`integration/local/runtime/display/` and `unit/runtime/display/`. Existing unit
+LabWC privilege and keyboard-control cases retain their tier under
+`unit/runtime/{session,diagnostics}/`. Packaged userdata and session cases remain
+under `integration/runtime/{userdata,session}/` with their original isolation
+guards and separate authorization. The normal runtime launchers keep their
+installed names while selecting the defining `batocera_gow.runtime.session`
+and `batocera_gow.runtime.display` modules.
 
 Legacy withdrawal controls also retain a real acknowledged event-reader transfer,
 creator SIGKILL/pidfd invalidation, publication removal and descriptor cleanup
@@ -914,7 +1052,20 @@ tests/integration/builder/run-assembly-fixtures.sh
 uv run batocera-gow-build --working-tree
 ```
 
-The mount-capable runtime fixture uses a networkless disposable builder. Its mount-only `SYS_ADMIN`/AppArmor exception is never a native application permission. Select the actual pinned archive with `GOW_STOCK_ROOT_TAR` if archive selection is ambiguous. Publication behavior belongs to local-safe pytest and grants no publication permission. Assembly fixtures exercise complete disk extraction, metadata, stock inventory and exact Docker-save/load comparison; no test installs host packages or prunes Docker storage.
+Run the mounted-runtime launcher as an ordinary user in the prepared uv environment. It builds and installs the current wheel offline into private run output, then uses it with the cached `GOW_BUILDER_IMAGE` (default `batocera-gow-full-experiment-builder:trixie`) in networkless disposable containers. `DOCKER='sudo -n docker'` selects the noninteractive Docker route when needed. Select the actual pinned archive with `GOW_STOCK_ROOT_TAR` if lookup is ambiguous. The `SYS_ADMIN`/AppArmor exception stays inside the mount-capable fixtures.
+
+Ordinary controls and unit cases run as the invoking user, on a Linux host Python with `os.pidfd_open`. The two unit cases that clear capability bounds run in a separate builder container, without the mount exception. Supply `GOW_TEST_LIBASOUND` and `GOW_TEST_ALSA_CONFIG` when the host cannot discover compatible ALSA inputs. The launcher retains separate logs and JUnit results in one timestamped `output/test-runs/` directory. This checks the mounted fixtures and host controls, not an actual installed Batocera image or Wolf session.
+
+Publication behavior belongs to local-safe pytest and grants no publication permission. Assembly fixtures exercise complete disk extraction, metadata, stock inventory and exact Docker-save/load comparison; no test installs host packages or prunes Docker storage.
+
+Local builder contracts live under `tests/integration/local/builder/`, with
+snapshot/archive, stock extraction, additive packaging and saved-image cases.
+Host build boundaries live under `tests/integration/local/build/`. The deliberate
+builder tier groups its real disk, admission, preservation and dispatch fixtures
+under `tests/integration/builder/assembly/`. Its wrapper invokes `assembly.cli`.
+The separate `installed/builder.py` helper accepts an explicit noneditable
+installation and selected fixture tree. Its bounded mode runs only the existing
+filesystem-admission and derived-save cases, not the full fixture route.
 
 Normal builds deliberately retire consumed stock/SHARE archives and superseded final TARs when they are proven unused. Do not assume historical archives exist or recreate giant generations as fixture caches. The real assembly fixture creates its own tiny inputs; mounted stock-root fixtures still require an explicitly available owned archive. Exact-image packaged checks and normal preservation evidence use the selected Docker image and compact evidence instead.
 
@@ -946,9 +1097,9 @@ requisites, exports and the exported setpriv executable require the bounded
 These local closure tests alone do not establish stock preservation or native rendering.
 The later [normal44 server result](../docs/current/app.md#v44-v3-server-qualification) records actual image-bound scope.
 
-`tests/integration/runtime/stock_runtime_tests.py` requires an authorized disposable exact image without content/state/source binds and tests packaged loader/library/configgen behavior, not native renderer or exit. `tests/integration/runtime/wolf_session_tests.py` requires an actual Wolf session for shared memory and negotiated display sizing. Never run destructive mount fixtures directly on the host or treat stock/GPU/session prerequisites as host-safe. See the [root build instructions](../README.md#local-image-build). The builder project interpreter is stock-aligned 3.12.8 in `/opt/batocera-gow`; Debian's OS interpreter remains untouched. Actual disposable stock Python 3.12.8 imports of Pillow 11.0.0, evdev and pyudev 0.24.3 passed during cutover provisioning. That import observation is not a new staged-runtime build or native acceptance result.
+`tests/integration/runtime/stock/libraries/stock_runtime_tests.py` and `tests/integration/runtime/stock/input/stock_context_tests.py` requires an authorized disposable exact image without content/state/source binds and tests packaged loader/library/configgen behavior, not native renderer or exit. `tests/integration/runtime/session/wolf_session_tests.py` requires an actual Wolf session for shared memory and negotiated display sizing. Never run destructive mount fixtures directly on the host or treat stock/GPU/session prerequisites as host-safe. See the [root build instructions](../README.md#local-image-build). The builder project interpreter is stock-aligned 3.12.8 in `/opt/batocera-gow`; Debian's OS interpreter remains untouched. Actual disposable stock Python 3.12.8 imports of Pillow 11.0.0, evdev and pyudev 0.24.3 passed during cutover provisioning. That import observation is not a new staged-runtime build or native acceptance result.
 
-When running standalone stock or Wolf suites, copy the selected test module and its adjacent `executable_fixtures/` directory into the authorized disposable container's test directory, then run the module by file path. Do not pipe the module through stdin; its helper paths are relative to `__file__`. The mount-capable runtime runner already mounts the complete tests tree read-only, so its helper files need no additional mount or image build.
+When running standalone stock suites, copy the complete `tests/integration/runtime/stock/` hierarchy, including its shared `conftest.py` and feature-owned executable directories, into the authorized disposable container. Select `stock/libraries/stock_runtime_tests.py` and `stock/input/stock_context_tests.py` explicitly. For the separate Wolf suite, copy `session/wolf_session_tests.py` with `session/executable_fixtures/` and select that module explicitly. Do not pipe modules through stdin; helper paths are relative to `__file__`. The mount-capable runtime runner already mounts the complete tests tree read-only, so its helper files need no additional mount or image build.
 
 The Docker context allowlist and builder read-only mounts expose only declared source, build assets, test assets and manifests. They do not expose checkout `.env`, `.git` or caches. Private settings belong to host invocation snapshots, never builder/runtime staging.
 
@@ -1033,7 +1184,7 @@ Bounds are 16 simultaneous devices, 128 raw buttons, 64 axes and 16 hats per dev
 
 ### Xenia Winebus readiness
 
-[`test_xenia_wrapper.py`](integration/local/test_xenia_wrapper.py) exercises release-selected Wine/launcher paths and the guard's public readiness/launch outcomes with checked Wine-process fixtures. Cases cover fresh initialization, deferred registry persistence, normal-policy checks, damaged associations, incompatible update state, failed setup, concurrent first use and bounded failing children. [`test_xenia_install.py`](integration/local/test_xenia_install.py) verifies44's Wine-only commands, unchanged stock emulator/core/default choices and preservation of overlapping user emulator lists. [`test_system_override.py`](integration/local/test_system_override.py) covers scoped installation and preservation; startup contracts cover automatic44 installation and modified destinations, while the mount-capable suite exercises real root/app ownership and publication races.
+[`test_readiness.py`](integration/local/runtime/emulators/xenia/test_readiness.py) exercises release-selected Wine/launcher paths and the guard's public readiness/launch outcomes with checked Wine-process fixtures. Cases cover fresh initialization, deferred registry persistence, normal-policy checks, damaged associations, incompatible update state, failed setup, concurrent first use and bounded failing children. [`test_install.py`](integration/local/runtime/emulators/xenia/test_install.py) verifies44's Wine-only commands, unchanged stock emulator/core/default choices and preservation of overlapping user emulator lists. [`test_overrides.py`](integration/local/runtime/emulators/test_overrides.py) covers scoped installation and preservation; startup contracts cover automatic44 installation and modified destinations, while the mount-capable suite exercises real root/app ownership and publication races.
 
 The historical43.1 [real-Wine implementation smoke](../docs/research/xenia-controller-discovery.md#device-free-implementation-verification) used a disposable verification image on the fixed stock payload. It exercised actual SHARE/profile population and automatic catalog installation, initialized the absent prefix, checked a cold healthy prefix and refused damaged or stale setup without repair. Normal root loader-cache setup preceded application-UID execution. The installed catalog's command prefix reached actual stock launcher help, and the production dependency/resource checker passed. No controller, display, operator media, operator prefix or remote host was used.
 
@@ -1268,6 +1419,12 @@ Historical recorder-free verification preserved112729 stock paths and21813 isola
 
 Local transport models exercise full aggregation, independent PSX renderer selection reuse, uncertain allocation recovery, contention, evidence failures and cleanup reservations. Actual subprocess consumers prove snapshot-selected Docker survives ambient/file changes. The delivered stdlib archive exercises activation and restart-failure metadata preservation without host parsers. These are local ownership and boundary results, not proof of native image transfer, display/input or remote cleanup.
 
+Local-safe native image delivery, preparation admission, exact resident reuse,
+stream settlement and nested archive cases live in
+`tests/integration/local/native/delivery/`. Its adjacent helpers own the synthetic
+images, real child executables' inputs and private receipt assertions. Selecting
+these fixtures does not invoke a real Docker daemon or authorize target transfer.
+
 [Current tooling](../docs/current/tooling.md#installed-cutover-verification) records later measurement and integration disposition. Earlier results are point-in-time observations, not proof of subsequent edits. Only a successful explicit build's complete saved-image inventory can qualify its candidate for setup. Publication, deployment, registration and restart do not follow from verification. Server pixels/synthetic input do not qualify client video, heard audio or physical forwarding. RPCS3 and unselected mappings remain gaps; selected Wine Canary now has its separate image-bound acceptance.
 
 ### Opt-in pytest preparation and image selection
@@ -1304,6 +1461,11 @@ exact resident-image reuse remains valid and requires no new flag.
 Checked native helper modules travel in a bounded stdin source frame, followed
 by the original control or image-stream framing, rather than a source-sized
 command argument. Child exits, EOF, limits and settlement remain required.
+
+The sender finishes the gzip stream only after `docker image save` exits
+successfully within its deadline and the archive passes validation. If the
+sender fails, cancellation can still close the pipe, but that EOF cannot give
+the receiver a complete gzip stream.
 
 Use the [maintained upload command](../README.md#upload-an-exact-local-image-to-wolf)
 for image-only delivery. Its `--retire-obsolete-images` flag grants optional
@@ -1433,10 +1595,11 @@ the selected stock interpreter. `system` and `all` include these leaves. Their
 image/Docker/owned-state adapter needs no Wolf, GPU, audio, uinput or media.
 This adapter is not normal frontend/game startup.
 
-Installed `runtime/system_probe.py` establishes the real account, explicit app
-groups, production loader cache, executable home/tmp policy and post-setpriv
-credentials, capabilities, NoNewPrivs and umask. It uses the production process
-supervisor to reap an owned orphan control and requires no children remain.
+Installed `runtime/diagnostics/system/setup.py` establishes the real account,
+explicit app groups, production loader cache and executable home/tmp policy.
+`application.py` observes post-setpriv credentials, capabilities, NoNewPrivs and
+umask. The command owner borrows the production supervisor to reap an owned
+orphan control and requires no children remain.
 Stock population and refusals call the real `StateInitializer`; configuration
 faults invoke the installed runtime CLI in a disposable writable container layer.
 The legacy-session backend refusal is44-only, not a skip of the whole leaf.
@@ -1674,7 +1837,7 @@ Current commands require explicit canonical selectors and original private media
 
 Before any SSH, the coordinator verifies the selected image/build, required stock metadata, referenced successful report, bounded owner-only artifact records and authentic PNG structure. It loads only the exact `<case>-emulator-probe.json` named in that case's capture map, requires its sanitized form to equal the persisted case summary, then applies the native validator and derives the selected proof's recorded identities. Missing/corrupt captures, raw/summary disagreement, mismatched identities and legacy standalone captures missing selected consumer environment refuse replay. No directory search, inferred environment, fallback or historical artifact rewrite repairs missing evidence. Before the emulator's lease, read-only owned inspection revalidates the exact mounted media set, suite profile and firmware against that proof. The native probe checks its selection again; mismatches fail without replacement input and post-run identities must still match. Library changes outside the container can race those checks, so keep authorized backing inputs unchanged throughout a run. Read-only exec remains inspection only; emulator/frontend/probe commands run through normal native Wolf startup.
 
-The pre-lease read-only helper runs as the inspected app UID under isolated Python, explicitly restores `/opt/gow-full-x86` for packaged module imports and calls `mounted_media.read_selection` with the installed `/usr/share/emulationstation/es_systems.cfg`. Catalog selection identifies the release/variant without a custom catalog checksum. The reader uses the canonical inspected mount destination `/home/retro/userdata/roms`, retaining no-follow path-component checks even when `/userdata` is a symlink. Replay validates all private member metadata and retains the opaque selection reference; that reference and system must match the retained qualification, so replacing the app-owned record with a different selection cannot authorize input. Suite-template/definition and firmware metadata checks still run before the coordinator may issue its lease. Missing or changed inputs return a nonmatch; no host-layout catalog asset, replacement media, firmware fallback or alternate launch path is used.
+The pre-lease read-only helper runs as the inspected app UID under isolated Python, explicitly restores `/opt/gow-full-x86` for packaged module imports and calls `emulators.media.records.read_selection` with the installed `/usr/share/emulationstation/es_systems.cfg`. Catalog selection identifies the release/variant without a custom catalog checksum. The reader uses the canonical inspected mount destination `/home/retro/userdata/roms`, retaining no-follow path-component checks even when `/userdata` is a symlink. Replay validates all private member metadata and retains the opaque selection reference; that reference and system must match the retained qualification, so replacing the app-owned record with a different selection cannot authorize input. Suite-template/definition and firmware metadata checks still run before the coordinator may issue its lease. Missing or changed inputs return a nonmatch; no host-layout catalog asset, replacement media, firmware fallback or alternate launch path is used.
 
 Qualification files are published before the immutable final report. A publication failure fails the returned gate and removes qualified claims from its advertised coverage. Any partial proof files lack a matching successful report and are rejected by expanded selection; neither a status flag nor a partial publication is reusable proof. Existing artifacts and historical reports are never overwritten to repair a failed run.
 
@@ -1755,10 +1918,10 @@ From the repository root, the new deterministic tests are:
 
 ```sh
 uv run pytest \
-  tests/integration/local/test_media_catalog.py \
-  tests/integration/local/test_mounted_media.py \
-  tests/integration/local/test_media_qualification.py
-uv run python tests/integration/local/media_smoke.py
+  tests/integration/local/runtime/emulators/media/test_catalog.py \
+  tests/integration/local/runtime/emulators/media \
+  tests/integration/local/qualification/media/test_qualification.py
+uv run python tests/integration/local/runtime/emulators/media/cli_smoke.py
 ```
 
 [NES ticket03](../docs/completed/specs/wolf-integration/tickets/03-nes-guide-start-regression.md) records the pre-X11-repair local checks, explicit SDL/ALSA prerequisite skips, real-X11 controls and later fixture corrections. Local media smoke and no-effects planning passed, but synthetic bytes and host controls are not native qualification. Historical inherited-file hook and below-floor coverage exceptions were bounded to that spec and retain their original meaning.
@@ -1780,7 +1943,7 @@ The real-X11 tests skip if non-root execution, Xvfb or loadable host libX11 is u
 
 ```sh
 GOW_TEST_LIBX11="$HOST_LIBX11" \
-  uv run pytest tests/integration/local/test_native_desktop.py
+  uv run pytest tests/integration/local/runtime/frontend/test_desktop.py
 ```
 
 Here `HOST_LIBX11` is an explicitly discovered loadable host library, not the packaged target library. A provided but unloadable override fails rather than skips. Host-X11 success qualifies only the observation boundary; it cannot supply native emulator exit or stock launcher completion.
@@ -1789,7 +1952,7 @@ The scoped X11 repair and callback-typing correction subsequently passed complet
 
 ## Maintained native frontend and receivers
 
-The executable host entry point is `batocera-gow-native`, backed by `batocera_gow.host.native_integration`. It delivers maintained stdlib remote source in an ephemeral isolated Python payload with bytecode writes disabled and no persistent installation. Host logic tests exercise injected transport/clock observations, real filesystem ownership, atomic report publication, isolated delivered helpers and bounded subprocess termination. Synthetic observations and fixture PNGs are not native evidence.
+The executable host entry point is `batocera-gow-native`, backed by `batocera_gow.host.native.cli`. It delivers maintained stdlib remote source in an ephemeral isolated Python payload with bytecode writes disabled and no persistent installation. Host logic tests exercise injected transport/clock observations, real filesystem ownership, atomic report publication, isolated delivered helpers and bounded subprocess termination. Synthetic observations and fixture PNGs are not native evidence.
 
 The maintained v44 frontend branch uses the same coordinator, with explicit `NativeConfig.requested_mode: ProducerMode` for owned mode trials. Keep the selected release/variant, `CaseIdentity.profile` and actual prepared image/build record together; a request does not prove which producer was accepted. Native screenshots must match recorded producer geometry/rate and pass bounded private collection and PNG validation, without custom capture digests.
 
@@ -1847,9 +2010,28 @@ Run the new host tests and target-independent planning smoke from the repository
 
 ```sh
 uv run pytest \
-  tests/integration/local/test_native_state.py \
-  tests/integration/local/test_native_roots.py \
-  tests/integration/local/test_native_integration.py
+  tests/integration/local/native/operations/ \
+  tests/integration/local/native/system/ \
+  tests/integration/local/native/observations/ \
+  tests/integration/local/native/retention/ \
+  tests/integration/local/native/operations/test_shared_roots.py \
+  tests/integration/local/native/coordination/ \
+  tests/integration/local/native/emulators/ \
+  tests/integration/local/native/frontend/ \
+  tests/integration/local/native/input/ \
+  tests/integration/local/native/preparation/ \
+  tests/integration/local/native/replay/ \
+  tests/integration/local/native/reports/ \
+  tests/integration/local/runtime/frontend/ \
+  tests/integration/local/runtime/input/inspection/ \
+  tests/integration/local/native/emulators/ \
+  tests/integration/local/native/frontend/ \
+  tests/integration/local/native/input/ \
+  tests/integration/local/native/preparation/ \
+  tests/integration/local/native/replay/ \
+  tests/integration/local/native/reports/ \
+  tests/integration/local/runtime/frontend/ \
+  tests/integration/local/runtime/input/inspection/
 uv run batocera-gow-native list all
 uv run batocera-gow-native list \
   frontend/full
@@ -1861,11 +2043,11 @@ uv run batocera-gow-native list \
 
 For native operation, deliberately supply `BATOCERA_GOW_SSH_TARGET` as an OpenSSH alias, hostname or IP target. Existing SSH agent/config is the default; optional `BATOCERA_GOW_SSH_IDENTITY_FILE` is only a pathname. The installed CLI accepts an explicitly selected host dotenv file; it never discovers one, uses personal fallback targets, reads key contents or disables batch/host-key protections. Supply the two shared Docker-host content roots below. Authorized external content aliases resolve on the remote Docker host for effective bind/overlap comparison; owned state never permits symlinked roots or parents.
 
-The operator must separately authorize ephemeral native lobbies, disposable shared state, synthetic server input and bounded owned cleanup. CLI `--authorize-native` plus exact target/root acknowledgments permit case effects; its direct coordinator path requires the exact image already loaded. The [opt-in pytest preparation interface](#opt-in-pytest-preparation-and-image-selection) additionally permits bounded upload/load of the verified local image. Neither authorizes builds, registry pull/publication, persistent app registration/configuration, restart, pruning, host installation or production-userdata changes.
+The operator must separately authorize ephemeral native lobbies, disposable shared state, synthetic server input and bounded owned cleanup. CLI `--authorize-native` plus exact target/root acknowledgments are necessary but do not replace the operator's resource grant. Both the normal packaged CLI and the opt-in pytest preparation interface use `NativeSession.prepare`: an exact resident image is reused, while an absent image conditionally enters maintained bounded save/compress/SSH-load after producer and storage admission. That transfer needs explicit authorization for the selected immutable image and both endpoints. Neither interface authorizes builds, explicit registry pulls/publication, persistent app registration/configuration, restart, pruning, host installation or production-userdata changes. Exact-image admission cannot prevent stock Wolf's residual automatic-pull race if another actor removes the image before app creation; disclose and separately accept that trust/network/storage risk before execution.
 
-The current adapter qualifies only installed Wolf revision `ee271038da2b81c9e54c28c9daa7558692d415d6`. Its `HOST_APPS_STATE_FOLDER` is the Wolf-local root; Docker's effective bind supplies the distinct host root. Both default to `/etc/wolf` in the CLI but must pass backing device/inode checks, protection overlap checks and ownership checks. Runtime socket backing, native device rules, existing profile and exact local image are discovered read-only. Every active container other than Wolf is a refusal unless explicitly identified as non-app infrastructure by its complete immutable Docker ID. An exemption never permits a native-looking app or active API session/lobby.
+The current adapter admits only installed Wolf revision `2438f657400a304fd4d3ac485399d568a99d9975`. Its `HOST_APPS_STATE_FOLDER` is the Wolf-local root; Docker's effective bind supplies the distinct host root. Both default to `/etc/wolf` in the CLI but must pass backing device/inode checks, protection overlap checks and ownership checks. Runtime socket backing, native device rules, existing profile and exact image are observed through normal admission, not presumed from configuration. Current discovery observes unrelated family activity without stopping it or treating it as an idle gate. It requires complete running/paused fields and rejects collisions with the exact owned namespace or external connections to the owned lobby. The retained `--infrastructure-container` setting is not a current blanket active-container exemption gate and grants no authority over unrelated resources.
 
-Use the current approved build outputs and source-qualified installed render node/caps. Read-only qualification observed `WOLF_USE_ZERO_COPY=TRUE` and startup logs selecting `h264` encoder `nvcodec` and the zero-copy NVIDIA pipeline on `/dev/dri/renderD128`. Pinned Wolf [configTOML.cpp](https://github.com/games-on-whales/wolf/blob/ee271038da2b81c9e54c28c9daa7558692d415d6/src/moonlight-server/state/configTOML.cpp) selects `video/x-raw(memory:CUDAMemory)` for that pipeline. This qualifies the explicit caps selection, not the new runner's native acceptance:
+Use the current approved build outputs and an explicitly authorized render node/caps selection. Historical read-only qualification observed `WOLF_USE_ZERO_COPY=TRUE` and startup logs selecting `h264` encoder `nvcodec` and the zero-copy NVIDIA pipeline on `/dev/dri/renderD128`. Its historical pinned Wolf [configTOML.cpp](https://github.com/games-on-whales/wolf/blob/ee271038da2b81c9e54c28c9daa7558692d415d6/src/moonlight-server/state/configTOML.cpp) selects `video/x-raw(memory:CUDAMemory)` for that pipeline. The [currently required revision](https://github.com/games-on-whales/wolf/blob/2438f657400a304fd4d3ac485399d568a99d9975/src/moonlight-server/state/configTOML.cpp) has the same NVIDIA zero-copy choice. Those source and historical facts do not observe today's encoder/provider or qualify a new runner. The following explicit operands remain candidates until the authorized target and normal admission support them:
 
 ```sh
 uv run batocera-gow-native run \
@@ -1904,9 +2086,9 @@ The five scenario assertions above stay unchanged. Legacy43.1 keeps its existing
 Xwayland/Openbox receiver route.
 
 The installed `transport_probe.py` filename and process arguments stay unchanged.
-Its package entrypoint, `batocera_gow.runtime.diagnostics.transport_probe_entrypoint`, owns
+Its package entrypoint, `batocera_gow.runtime.diagnostics.input.receiver.entrypoint`, owns
 immutable selection and durable CLI failure reporting. Shared `Probe`/`Receiver`
-implementations and the five scenario bodies live in `runtime.diagnostics.transport_probe`;
+implementations and the five scenario bodies live in `runtime.diagnostics.input.receiver`;
 the native adapter imports that library, not the dispatcher. Legacy library
 imports therefore do not need to load a native backend.
 
@@ -2151,20 +2333,38 @@ Qualification publication changes metadata, not packaged source or its image.
 
 ```sh
 uv run pytest \
-  tests/integration/local/test_emulator_lifecycle.py::test_observed_process_exit_passes_with_logging_error_and_no_frontend
+  tests/integration/local/runtime/diagnostics/emulators/lifecycle/test_process_exit.py::test_observed_process_exit_passes_with_logging_error_and_no_frontend
 uv run pytest \
-  tests/integration/local/test_emulator_lifecycle.py \
-  tests/integration/local/test_emulator_media.py \
-  tests/integration/local/test_duckstation_wrapper.py \
-  tests/integration/local/test_native_desktop.py \
-  tests/integration/local/test_native_integration.py \
-  tests/integration/local/test_media_qualification.py
+  tests/integration/local/runtime/diagnostics/emulators/ \
+  tests/integration/local/runtime/emulators/duckstation \
+  tests/integration/local/runtime/frontend/test_desktop.py \
+  tests/integration/local/native/coordination/ \
+  tests/integration/local/native/emulators/ \
+  tests/integration/local/native/frontend/ \
+  tests/integration/local/native/input/ \
+  tests/integration/local/native/preparation/ \
+  tests/integration/local/native/replay/ \
+  tests/integration/local/native/reports/ \
+  tests/integration/local/runtime/frontend/ \
+  tests/integration/local/runtime/input/inspection/ \
+  tests/integration/local/qualification/media/test_qualification.py
 uv run pytest
 uv run pre-commit run --files \
-  src/batocera_gow/host/native_integration.py \
-  src/batocera_gow/host/native_remote.py \
-  src/batocera_gow/runtime/emulator_lifecycle.py \
-  tests/integration/local/test_emulator_lifecycle.py \
+  src/batocera_gow/host/native/*.py \
+  src/batocera_gow/host/native/*/*.py \
+  src/batocera_gow/host/remote_payload/native/target.py \
+  src/batocera_gow/host/remote_payload/native/context.py \
+  src/batocera_gow/host/remote_payload/native/session.py \
+  src/batocera_gow/host/remote_payload/native/system.py \
+  src/batocera_gow/host/remote_payload/native/system_policy.py \
+  src/batocera_gow/host/remote_payload/native/development.py \
+  src/batocera_gow/host/remote_payload/native/diagnostics.py \
+  src/batocera_gow/host/remote_payload/native/images.py \
+  src/batocera_gow/host/remote_payload/native/cleanup.py \
+  src/batocera_gow/host/remote_payload/native/storage_probe.py \
+  src/batocera_gow/host/remote_payload/native/request.py \
+  src/batocera_gow/runtime/diagnostics/emulators/lifecycle/*.py \
+  tests/integration/local/runtime/diagnostics/emulators/lifecycle/*.py \
   tests/README.md
 pre-commit run --all-files
 
@@ -2272,7 +2472,7 @@ Both final release matrices now have their own acceptance above.
 
 ## DuckStation exit smoke
 
-`duckstation/opengl` selects only `psx-duckstation` with OpenGL; `duckstation/vulkan` selects only `psx-duckstation-vulkan` with Vulkan. These are two variants of the existing DuckStation backend, not another backend. The shared `batocera_gow.runtime.media_catalog` module supplies both host and packaged probe declarations. Selection occurs after effective inspection, under the existing lease, against the stock `/userdata/roms/psx` declaration. Supported formats are `.cue .img .mdf .pbp .toc .cbn .m3u .ccd .chd .iso`; a loose `.psexe` is not a stock launch route. CUE tracks and playlist members retain their private digests and relationships. Reproduction reuses the original selected record and rejects changed/missing/symlinked members rather than choosing another disc.
+`duckstation/opengl` selects only `psx-duckstation` with OpenGL; `duckstation/vulkan` selects only `psx-duckstation-vulkan` with Vulkan. These are two variants of the existing DuckStation backend, not another backend. The shared `batocera_gow.runtime.emulators.media.catalog` module supplies both host and packaged probe declarations. Selection occurs after effective inspection, under the existing lease, against the stock `/userdata/roms/psx` declaration. Supported formats are `.cue .img .mdf .pbp .toc .cbn .m3u .ccd .chd .iso`; a loose `.psexe` is not a stock launch route. CUE tracks and playlist members retain their private member metadata and relationships. Reproduction reuses the original selected record and rejects changed/missing/symlinked members rather than choosing another disc.
 
 The probe retains the selected absolute stock launcher: `/usr/bin/emulatorlauncher` on43.1 or `/usr/bin/batocera-launch` on44, followed by `-system psx -emulator duckstation -core duckstation`. The pinned [43.1 stock generator](https://github.com/batocera-linux/batocera.linux/blob/155c2d8d304cbb53db52e9479dcf683392821d5c/package/batocera/core/batocera-configgen/configgen/configgen/generators/duckstation/duckstationGenerator.py) and inspected44 plugin return bare `duckstation-qt -batch -nogui -- <disc>`, allowing the scoped PATH prefix to select the project wrapper only after stock configgen writes its final settings. Stock enables SDL, disables Evdev/XInput/RawInput, supplies `SDL_GAMECONTROLLERCONFIG` and `SDL_JOYSTICK_HIDAPI=0`, and selects the unchanged `duckstation` LeftAlt+F4 context. The test sends ordinary Guide+Start through the stock mapping, never Alt+F4 directly.
 
@@ -2467,12 +2667,20 @@ The host regressions cover actual stock-format selection, read-only XDVDFS descr
 
 ```sh
 uv run pytest -q \
-  tests/integration/local/test_native_integration.py \
-  tests/integration/local/test_mounted_media.py \
+  tests/integration/local/native/coordination/ \
+  tests/integration/local/native/emulators/ \
+  tests/integration/local/native/frontend/ \
+  tests/integration/local/native/input/ \
+  tests/integration/local/native/preparation/ \
+  tests/integration/local/native/replay/ \
+  tests/integration/local/native/reports/ \
+  tests/integration/local/runtime/frontend/ \
+  tests/integration/local/runtime/input/inspection/ \
+  tests/integration/local/runtime/emulators/media \
   tests/integration/local/test_emulator_media.py
 GOW_TEST_LIBX11="$HOST_LIBX11" \
   uv run pytest -q \
-  tests/integration/local/test_native_desktop.py
+  tests/integration/local/runtime/frontend/test_desktop.py
 ```
 
 After separately authorized packaging and image verification, the coordinator can use the existing SSH/content settings and independently inspected infrastructure arguments:
@@ -2506,7 +2714,7 @@ set +a
 uv run batocera-gow-media mounts
 ```
 
-All installed host commands, including media, load dotenv only when explicitly selected and preserve `os.environ`. `batocera-gow-media` invokes `batocera_gow.host.media`; `runtime.mounted_media` remains the shared library. For example, `uv run batocera-gow-media --env-file .env mounts` resolves one snapshot without SSH. Media `--roms-root` and `--bios-root` override exported environment, then selected-file values, then defaults. Put these host options before the subcommand. Deliberate shell sourcing above remains supported. Never put key contents in `.env`, source, reports or examples. `mounts` prints desired binds only; Wolf TOML does not expand environment variables. The shared `ContentRoots` contract constructs these fixed read-only destinations:
+All installed host commands, including media, load dotenv only when explicitly selected and preserve `os.environ`. `batocera-gow-media` invokes `batocera_gow.host.media`; `runtime.emulators.media` remains the shared library. For example, `uv run batocera-gow-media --env-file .env mounts` resolves one snapshot without SSH. Media `--roms-root` and `--bios-root` override exported environment, then selected-file values, then defaults. Put these host options before the subcommand. Deliberate shell sourcing above remains supported. Never put key contents in `.env`, source, reports or examples. `mounts` prints desired binds only; Wolf TOML does not expand environment variables. The shared `ContentRoots` contract constructs these fixed read-only destinations:
 
 - `/home/retro/userdata/roms:ro`
 - `/home/retro/userdata/bios:ro`
@@ -2540,10 +2748,10 @@ Isolated XML tests use `media_catalog.parse_systems(xml_bytes)`, which returns o
 Run the focused catalog/media checks locally:
 
 ```sh
-uv run pytest tests/integration/local/test_media_catalog.py \
-  tests/integration/local/test_mounted_media.py \
-  tests/integration/local/test_media_qualification.py \
-  tests/integration/local/test_xenia_install.py
+uv run pytest tests/integration/local/runtime/emulators/media/test_catalog.py \
+  tests/integration/local/runtime/emulators/media \
+  tests/integration/local/qualification/media/test_qualification.py \
+  tests/integration/local/runtime/emulators/xenia/test_install.py
 uv run pytest tests/integration/local/test_emulator_media.py \
   -k 'selected_release_catalog or reproduction or media_errors or eligible_bytes'
 ```
@@ -2600,7 +2808,7 @@ The historical [Wolf-integration completion](../docs/completed/specs/wolf-integr
 
 Maintained executable cases cover only their declared backend/variant, not every stock mapping. Complete advertised reports derive the remaining system/mapping declarations from the selected full catalog. The retained historical research separately records redistribution leads, source leads, restricted prerequisites, unresolved entries and non-ROM dispositions; none is distribution clearance or passing coverage. Do not count one fixture as qualification of all of a system's cores.
 
-`media_qualification.evaluate_qualification` separates actual use permission, applicable public distribution clearance and already-validated native observations. Private authorized media needs no public game source or redistribution permission. Distributed fixtures require complete source/binary/component/asset clearance. No public fixture is distributed by these assets.
+`host.qualification.signatures.evaluate_qualification` separates actual use permission, applicable public distribution clearance and already-validated native observations. Private authorized media needs no public game source or redistribution permission. Distributed fixtures require complete source/binary/component/asset clearance. No public fixture is distributed by these assets.
 
 Qualification requires exact case/system/backend/core/variant, catalog, image, source, media, firmware, suite-profile and assertion identities. Already-validated native evidence must show stock launch/output, live pinned identity before native Guide+Start press/release, that same emulator ending, launcher code zero, applicable native-device consumption, stock integrity, retained evidence and successful owned cleanup. Natural-exit log classification and post-exit frontend readiness are not qualification fields. Missing required observations fail; rights or research alone cannot qualify. Changed identities invalidate earlier claims until requalification. The aggregation API consumes validated summaries; it does not acquire or validate processes, PNGs or input causality. The native coordinator owns those observations.
 

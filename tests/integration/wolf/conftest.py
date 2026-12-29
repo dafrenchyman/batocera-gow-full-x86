@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from batocera_gow.host.native_integration import read_reproduction_record
-from batocera_gow.host.native_preparation import NativeSession, open_native_session
-from batocera_gow.host.native_remote import sequence, text
+from batocera_gow.common.records import sequence, text
+from batocera_gow.host.native.preparation.opening import open_native_session
+from batocera_gow.host.native.reports.originals import read_reproduction_record
+from batocera_gow.host.native.session import NativeSession
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.runtime.integration_cases import get_case
 

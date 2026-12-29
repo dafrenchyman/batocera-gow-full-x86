@@ -9,15 +9,12 @@ from pathlib import Path
 
 from batocera_gow.host.settings import HostSettings
 from batocera_gow.host.ssh_config import SettingsError
-from batocera_gow.runtime.media_catalog import CatalogError, load_catalog
-from batocera_gow.runtime.mounted_media import (
-    ContentRoots,
-    MediaError,
-    inspect_media,
-    read_selection,
-    select_media,
-    write_selection,
-)
+from batocera_gow.runtime.emulators.media.catalog import CatalogError, load_catalog
+from batocera_gow.runtime.emulators.media.discovery import inspect_media
+from batocera_gow.runtime.emulators.media.models import MediaError
+from batocera_gow.runtime.emulators.media.records import read_selection, write_selection
+from batocera_gow.runtime.emulators.media.roots import ContentRoots
+from batocera_gow.runtime.emulators.media.selection import select_media
 
 
 def _write_json(value: object) -> None:

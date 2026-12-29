@@ -6,25 +6,162 @@ The [Batocera v44 upgrade completion](../completed/specs/batocera-v44-upgrade/co
 
 ## Current configuration
 
-| Boundary            | Configuration                                                                                                                                                                                              | Evidence limit                                                                                                                              |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Host Python         | Root [pyproject.toml](../../pyproject.toml), [uv.lock](../../uv.lock) and [.python-version](../../.python-version); compatibility `>=3.12,<3.15`, default Python3.14.0; default uv groups `host` and `dev` | Standard host environment uses the supplied Nix Python3.14.0; shared source/type-check targets remain3.12 for existing stock/builder paths  |
-| Host dependencies   | Locked tomlkit 0.13.3 and python-dotenv 1.2.1 in the host group                                                                                                                                            | Neither belongs in the stock runtime or stdlib remote payload                                                                               |
-| Builder             | [builder.Dockerfile](../../build-assets/builder.Dockerfile) provisions Python 3.12.8 and installs the package at `/opt/batocera-gow`; project tests use `/opt/batocera-gow-tests`                          | Debian OS Python remains untouched; assembly/inventory fixtures run without network access                                                  |
-| Runtime Nix closure | [bridge.nix](../../build-assets/bridge.nix) selects revision-pinned x86_64-linux Xwayland, xauth, util-linux and Mesa; [host build](../../src/batocera_gow/host/build.py) inventories requisites           | Separate from optional developer tooling; no root flake exists                                                                              |
-| Batocera Python     | Stock43.1 uses Python3.12.8; stock44 uses Python3.14.5. Both final images pass production imports/resources and owned state/refusal checks under their own interpreter                                     | Host/developer Python is not substituted; later runtime changes need affected image qualification                                           |
-| SSH delivery        | [remote.py](../../src/batocera_gow/host/remote.py) packages checked [remote source](../../src/batocera_gow/host/remote_payload/) per invocation                                                            | Ephemeral stdlib-only context, not a blanket ban on stock runtime libraries                                                                 |
-| Tests               | Root [tests](../../tests/) has unit and local/builder/runtime/Wolf integration groups; root pytest defaults to unit and local integration                                                                  | Explicit selection and prerequisites govern other environments; native execution remains separately authorized                              |
-| Python checks       | Root configuration selects Ruff ALL, strict mypy and Basedpyright 1.40.2 recommended mode over the complete source/test/tool set; coverage reporting is explicitly optional                                | Historical checks below predate the Basedpyright gate; configuration and synchronized dependencies do not establish a passing current check |
+| Boundary            | Configuration                                                                                                                                                                                                 | Evidence limit                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Host Python         | Root [pyproject.toml](../../pyproject.toml), [uv.lock](../../uv.lock) and [.python-version](../../.python-version); compatibility `>=3.12,<3.15`, default Python3.14.0; default uv groups `host` and `dev`    | Standard host environment uses the supplied Nix Python3.14.0; shared source/type-check targets remain3.12 for existing stock/builder paths  |
+| Host dependencies   | Locked tomlkit 0.13.3 and python-dotenv 1.2.1 in the host group                                                                                                                                               | Neither belongs in the stock runtime or stdlib remote payload                                                                               |
+| Builder             | [builder.Dockerfile](../../build-assets/builder.Dockerfile) provisions Python 3.12.8 and installs the package at `/opt/batocera-gow`; project tests use `/opt/batocera-gow-tests`                             | Debian OS Python remains untouched; assembly/inventory fixtures run without network access                                                  |
+| Runtime Nix closure | [bridge.nix](../../build-assets/bridge.nix) selects revision-pinned x86_64-linux Xwayland, xauth, util-linux and Mesa; [host build](../../src/batocera_gow/host/build/dependencies.py) inventories requisites | Separate from optional developer tooling; no root flake exists                                                                              |
+| Batocera Python     | Stock43.1 uses Python3.12.8; stock44 uses Python3.14.5. Both final images pass production imports/resources and owned state/refusal checks under their own interpreter                                        | Host/developer Python is not substituted; later runtime changes need affected image qualification                                           |
+| SSH delivery        | [deployment/transport.py](../../src/batocera_gow/host/deployment/transport.py) packages checked [deployment source](../../src/batocera_gow/host/remote_payload/deployment/) per invocation                    | Ephemeral stdlib-only context, not a blanket ban on stock runtime libraries                                                                 |
+| Native delivery     | [transport](../../src/batocera_gow/host/native/transport/) owns delivered requests, SSH source framing, checked source lookup and the fixed isolated local loader                                             | Transport does not import native coordination; local-native and local-storage retain separate fixed entry modes                             |
+| Tests               | Root [tests](../../tests/) has unit and local/builder/runtime/Wolf integration groups; root pytest defaults to unit and local integration                                                                     | Explicit selection and prerequisites govern other environments; native execution remains separately authorized                              |
+| Python checks       | Root configuration selects Ruff ALL, strict mypy and Basedpyright 1.40.2 recommended mode over the complete source/test/tool set; coverage reporting is explicitly optional                                   | Historical checks below predate the Basedpyright gate; configuration and synchronized dependencies do not establish a passing current check |
 
 The installed entry points are `batocera-gow-build`, `batocera-gow-publish`, `batocera-gow-remote`, `batocera-gow-native`, `batocera-gow-media` and `batocera-gow-qualify`. Run them through the uv environment. Commands that consume project inputs accept `--project-root`, defaulting to the invocation's working directory, rather than inferring a checkout from installed module ancestry. [README](../../README.md#commands) and the [testing guide](../../tests/README.md) own operational commands and their exercised evidence.
+
+Checked native target dispatch lives under
+[`remote_payload/native/`](../../src/batocera_gow/host/remote_payload/native/).
+`state.py` owns pinned allocation/removal, `namespace.py` owns original local
+namespace authority, and `request.py` owns bounded control framing and the two
+fixed local entry modes. `image_receiver.py` owns each image stream, its load
+child and entered/settled receipts. Host native image admission, producer
+metadata and the complete save/compression sender live under
+[`native/delivery/`](../../src/batocera_gow/host/native/delivery/).
+Bounded process, startup, Pulse, terminal and private evidence collection live
+under `observations/`. Read-only retention bindings, history, presence and
+reference inspection live under `retention/`. Neither observer owns removal.
+`context.py` owns the request deadline and authenticated target queries.
+`system.py` owns the complete device-free container lifetime, with checkpoint
+and isolation admission in `system_policy.py`. `development.py` owns upload
+and settled staging retirement; `session.py` owns leases and guarded session
+stop/removal. Diagnostic publication, image observation/allocation, exact-image
+cleanup and fixed local storage probing have separate defining owners.
+`target.py` only admits namespaces/state and selects those operations.
+Host and builder consumers import
+stdlib record, descriptor-relative file and consuming-storage admission directly
+from [`common/`](../../src/batocera_gow/common/), not from target dispatch.
+The authenticated `common/docker_storage.py` context is shared by target and
+host admission without importing target dispatch.
+
+Host [`native/validation/`](../../src/batocera_gow/host/native/validation/)
+defines effect-free input, container, frontend, keyboard, emulator, capture,
+retained transport and Pulse checks. Pulse query discovery, exact owned routes
+and ordered protected-service preservation use separate stdlib owners shared by
+host readers and checked target source. Live coordination and saved readers use
+the same defining owners.
+[`native/reports/`](../../src/batocera_gow/host/native/reports/) reopens bounded
+original proof without constructing a coordinator or transport. `saved.py`
+owns structural admission and explicit read-only composition; `saved_origins.py`
+binds exact original case publications through an explicit current-reader callback.
+`case_reduction.py` and `session_summary.py` retain failure precedence and private-safe
+indexes. Replay, coverage/regression, capture judgments and review publication
+have separate defining owners. Host [`native/retention/`](../../src/batocera_gow/host/native/retention/)
+defines finite policy and effect-free preview, bounded owner discovery,
+consumer/publisher locks, review quota lifetimes, fresh authorized visibility
+and explicit workflow scheduling. Its guarded operation publishes completion
+and intent before pinned removal, then the actual retired or partial outcome.
+Artifact publication/quota and read-only retired admission retain their own
+owners. The shared case record lives in
+[`native/case.py`](../../src/batocera_gow/host/native/case.py).
+
+Native command assembly is defined by [`native/cli.py`](../../src/batocera_gow/host/native/cli.py).
+Frozen configuration is separate from the typed CLI namespace. `coordination.py`
+keeps the original request adoption, serial execution and independent cleanup;
+`session.py` keeps preparation, the reservation and sole finalization. Focused
+`acquisition/`, `preparation/` and `artifacts/` owners preserve the existing
+original-evidence, quota and descriptor boundaries.
+
+Host [`native/recovery/`](../../src/batocera_gow/host/native/recovery/) keeps
+explicit collect/cleanup separate from execution. `operation.py` admits fresh
+authority and locks originals; `reconciliation.py` owns the shared deadline,
+child-first reconciliation, checkpoint and final publication.
+`origins.py` revalidates original authority and foreground locks; `records.py`
+admits pinned settlement without mutation. Native/parent resources, local
+namespaces and development workspaces retain their separate guarded operations.
+`staging.py` previews and retires only originally settled, unused staging.
+
+Runtime [`input/`](../../src/batocera_gow/runtime/input/) owns root request and
+lease admission, creator inspection locks, process receipts, device observations,
+private stock-bus reads and persisted context observation. Complete legacy
+broker, source/pidfd, shortcut generation, constructor grant, completion socket
+and confined worker lifetimes have defining owners in that package.
+`shortcut/client.py` is the fixed stock CLI target; `worker/stock.py` and
+`worker/legacy.py` retain the installed worker roles. The independent
+[`display/`](../../src/batocera_gow/runtime/display/) owners keep authenticated
+X11 connections, resolution application, immutable producer modes and timing
+defaults independent of diagnostic collection. Production
+[`session/`](../../src/batocera_gow/runtime/session/) owns CLI/startup selection,
+identity, marker-last userdata initialization, root handoff and legacy/LabWC
+supervision. Environment, rules and privilege preparation borrow the session's
+resource lifetime. Its native frontend keeps the stock command and optional
+observer under one supervisor. Normal production imports do not initialize
+probes; admitted diagnostic branches assemble their observers. Fixed installed
+launcher paths are unchanged. The internal stock-details child uses
+`-m batocera_gow.runtime.input.bus details`, with the same closed role and bounds.
+
+Explicit diagnostic frontend capture and observation live under
+`runtime/diagnostics/frontend/`. Its `input/inspection`, `input/keyboard`,
+`input/receiver` and `input/transport` groups own their respective bounded
+snapshots, source/control, consumer/scenario and destruction lifetimes.
+`diagnostics/parent_input/` owns the installed parent consumer/session adapter.
+The fixed launchers target those defining owners without old-module shims.
+Parent driver selection uses `host/qualification/parent/cases.py`; retained readers also
+admit the exact original saved node IDs without using them as live selectors.
+
+Host `qualification/` separates exact build admission, case signatures, bounded
+local/packaged checks and native device-free orchestration from CLI assembly.
+`workflow.py` keeps phase barriers and final qualification publication;
+`process.py` owns descendant settlement. The stdlib `parent/` driver keeps
+resource admission, original root pins, supervised execution and saved recovery
+distinct. Native frames and ordinary deployment ZIPs both carry its defining
+owners without importing host configuration dependencies.
+
+Production emulator definitions live under `runtime/emulators/`. DuckStation
+keeps post-configgen renderer/visual selection separate from its installed
+command. Xenia keeps the prefix/readiness lock and update admission separate
+from the sole bounded command-process owner. The mounted-media library keeps
+private selection records separate from discovery and host settings parsing.
+Fixed launcher filenames and stock configuration assets remain unchanged.
+
+Emulator diagnostics live under `runtime/diagnostics/emulators/`. The probe owns
+launch and cleanup; borrowed feature collaborators define backend checks, pad
+and stock chords, display/capture and private publication. Lifecycle transitions
+and source-log adoption have separate owners. Checked renderer readers and the
+Xenia bootstrap use the same defining evidence modules as installed consumers.
+The fixed `emulator_probe.py` launcher enters `diagnostics.emulators.entrypoint`.
+
+Device-free diagnostics live under `runtime/diagnostics/system/`. Setup borrows
+production identity, state, loader and process owners; commands retain original
+child exits, bounded output, natural waits and cleanup separately from retained
+admission. Timing, Winebus and Windows SDL have independent scenario owners.
+Local process/model tests live under
+`tests/integration/local/runtime/diagnostics/system/`; they do not qualify a
+stock interpreter, actual Wine or Windows devices.
+
+Builder stock geometry, complete extraction and metadata-preserving layers live
+under `builder/stock/`; `builder/additions/` owns compiled support and project-only
+packaging. Snapshot capture, safe archive admission, additive parent protection
+and saved-image verification have defining owners under `builder/inventory/`.
+The command targets are `batocera_gow.builder.stock.commands` and
+`batocera_gow.builder.inventory.cli`. Host dispatch explicitly selects the
+builder interpreter and module, so a cached builder's former ENTRYPOINT cannot
+select a removed source module. This does not rebuild or qualify that image.
+
+Publication command assembly lives in `host/publication/cli.py`.
+`operation.py` owns application immutable-first and alias sequencing; `stock/`
+owns stock-base publication and scoped resume authority. `ghcr/` keeps exact
+inputs, layer spooling, transfer and durable attempt checkpoints separate.
+Ordinary deployment borrows `publication/commands.py` and `records.py`, not the
+publication coordinator. Local tests under `tests/integration/local/publication/`
+use only owned process models or explicitly selected loopback protocols.
 
 Manual cleanup uses `scripts/cleanup.sh`, or the prepared interpreter with
 `-B -m batocera_gow.host.cleanup`. The [maintained CLI](../../src/batocera_gow/host/cleanup.py)
 does not synchronize uv: default preview creates no environment, bytecode,
 output directory, lock or receipt. The [operator procedure](../../README.md#guarded-manual-cleanup)
 describes category selection and fresh target/root authority. Its
-[filesystem/protocol fixtures](../../tests/integration/local/test_manual_cleanup.py)
+[filesystem/protocol fixtures](../../tests/integration/local/cleanup/test_manual.py)
 do not establish permission for live output/image retirement.
 
 The same build-output and diagnostic owners run at admitted upload and local
@@ -32,7 +169,7 @@ integration preflight, with the selected inputs protected. The
 [upload procedure](../../README.md#upload-an-exact-local-image-to-wolf) describes
 the explicit Wolf image-retirement option, consuming-storage readmission and
 interrupted scratch recovery. The
-[delivery fixtures](../../tests/integration/local/test_native_delivery.py)
+[delivery fixtures](../../tests/integration/local/native/delivery/)
 exercise the command and capacity protocol with disposable inputs. They are
 not measured Docker reclaim or live Wolf qualification.
 
@@ -40,14 +177,14 @@ On NixOS, explicitly select the supplied Nix Python3.14 through `UV_PYTHON` and 
 
 Host `--env-file` selects a file explicitly. [HostSettings](../../src/batocera_gow/host/settings.py) snapshots CLI overrides, exported environment, selected file and safe defaults in that order without discovery, interpolation or `os.environ` mutation. Local-only commands do not need SSH configuration. Build, native CLI and native pytest inject Docker from the same resolved invocation snapshot, including explicitly selected file values. Remote commands require `BATOCERA_GOW_SSH_TARGET`; `BATOCERA_GOW_SSH_IDENTITY_FILE` is an optional path override, otherwise OpenSSH config/agent authentication applies. Configuration never grants remote authorization. ROM/BIOS source settings retain the existing read-only destinations and expose no private media in public evidence.
 
-New [build records](../../src/batocera_gow/host/build.py) use schema2, a unique build ID and the actual Docker image ID. Git revision and working-tree mode are descriptive metadata, not project-file fingerprints. Native preparation and publication select that image without comparing today's checkout to it. Official compressed checks and complete stock TAR byte/metadata comparison belong to stock-base creation. Ordinary builds reuse exact base proof, admit every added layer and inspect the actual loaded configuration and ordered layers. Bounded build declarations and `LICENSE` ship for compatibility and legal use, not as a host environment. [Ticket 08](../completed/specs/optional-image-debug/tickets/08-additive-image-layers.md) records project-only layer reuse, separate Windows support and the limits of both-release packaged smoke.
+New [build records](../../src/batocera_gow/host/build/operation.py) use schema2, a unique build ID and the actual Docker image ID. Git revision and working-tree mode are descriptive metadata, not project-file fingerprints. Native preparation and publication select that image without comparing today's checkout to it. Official compressed checks and complete stock TAR byte/metadata comparison belong to stock-base creation. Ordinary builds reuse exact base proof, admit every added layer and inspect the actual loaded configuration and ordered layers. Bounded build declarations and `LICENSE` ship for compatibility and legal use, not as a host environment. [Ticket 08](../completed/specs/optional-image-debug/tickets/08-additive-image-layers.md) records project-only layer reuse, separate Windows support and the limits of both-release packaged smoke.
 
-Normal builds serialize selection with an output lock and use fresh `output/gow-full-x86/attempt-*` staging. [Output retention](../../src/batocera_gow/host/output_retention.py) fsyncs the verified archive and compact evidence before atomic canonical promotion, then retires only proven-owned unused payloads. Its [read-only reference scanner](../../src/batocera_gow/host/output_references.py) inspects processes/threads, mappings, mount namespaces, loop backing files and all running/stopped container binds; permission-limited local inspection may use a bounded read-only sudo helper. Incomplete visibility or deletion failure defers retention, not image verification.
+Normal builds serialize selection with an output lock and use fresh `output/gow-full-x86/attempt-*` staging. [Output promotion](../../src/batocera_gow/host/output/promotion.py) fsyncs verified archives and compact evidence before atomic canonical promotion. [Output retention](../../src/batocera_gow/host/output/retention.py) retains one locked intent, mutation, reconciliation and availability lifetime. The [read-only reference scanner](../../src/batocera_gow/host/output/references.py) inspects processes/threads, mappings, mount namespaces, loop backing files and all running/stopped container binds. Permission-limited local inspection may use its bounded isolated read-only helper. Incomplete visibility or deletion failure defers retention, not image verification.
 
 Successful promotion also commits compact per-selection working roles. An
 interrupted role update protects both the original selection and candidate;
 staged dependency pointers are not current-use proof. The
-[output cleanup fixtures](../../tests/integration/local/test_output_cleanup.py)
+[output cleanup fixtures](../../tests/integration/local/output/)
 cover first cross-profile promotion, durable interruption and legacy-role
 uncertainty without executing a build or deleting user output.
 
@@ -61,7 +198,7 @@ Build profiles are explicit through `--profile batocera-v43.1-generic` or `--pro
 
 The standard `.venv` uses Python3.14.0. Six installed entrypoints and local media/planning smokes have recorded proof. The final shared-source gate passed4814 tests with two recorded skips,81.00% independent application-line coverage and whole-project Ruff/check-format, strict mypy and Basedpyright. The [upgrade completion](../completed/specs/batocera-v44-upgrade/completion.md#verification) distinguishes host checks from separately qualified stock/native/operator outcomes. The earlier3515-test [host cutover](../completed/specs/batocera-v44-upgrade/research/development-verification-simplification.md) remains historical evidence, not a current native blocker. Docker's stock/builder interpreters and3.12 static source targets are unchanged.
 
-Native pytest uses `--authorize-native`, `--native-authorized-target` and `--native-authorized-root` for explicit permission matching. Optional `--native-env-file` and `--native-project-root` select settings and inputs. Only the authorized execution fixture resolves the shared settings snapshot; collection stays inert. `tests/integration/wolf/conftest.py` delegates preparation to `batocera_gow.host.native_preparation.open_native_session`. Its aggregate `session-report.json` preserves selected-case versus full-gate distinctions; passing a subset is not full migration acceptance.
+Native pytest uses `--authorize-native`, `--native-authorized-target` and `--native-authorized-root` for explicit permission matching. Optional `--native-env-file` and `--native-project-root` select settings and inputs. Only the authorized execution fixture resolves the shared settings snapshot; collection stays inert. `tests/integration/wolf/conftest.py` delegates preparation to `batocera_gow.host.native.preparation.opening.open_native_session`. Its aggregate `session-report.json` preserves selected-case versus full-gate distinctions; passing a subset is not full migration acceptance.
 
 A current `session-report.json` indexes compact case outcomes in manifest
 order. Its `report_evidence` entries identify the original private case
@@ -88,6 +225,9 @@ retry or success promotion. Interrupted SSH cleanup accepts an opt-in
 `--recovery-timeout-seconds` of at most 120 seconds for the original run,
 including helper reply and settlement. It skips unrelated history sweeps;
 unknown visibility still protects resources. Omission preserves saved limits.
+For a retained development snapshot after failed retirement, follow the
+[retained-development recovery warning](../../tests/README.md#retained-development-recovery)
+before generic cleanup; the larger timeout does not supply the missing guard.
 Live development retirement and saved recovery compare the full opening and
 closing Docker inventories. They ignore only permutations of complete
 top-level `Mounts` records. A changed record or duplicate count, a difference
@@ -263,7 +403,7 @@ The [pre-commit configuration](../../.pre-commit-config.yaml) selects Ruff fixes
 
 The standalone Windows SDL diagnostic has scoped [clangd configuration](../../.clangd), separate from Python's Basedpyright configuration. Its [editor setup helper](../../scripts/setup-windows-sdl-probe-editor.sh) exports the existing diagnostic builder's CMake command and matching SDL/generated/MinGW headers to ignored `output/windows-sdl-probe-editor/`. No Linux SDL include-path workaround or diagnostic suppression is used. The setup and generated files do not alter canonical Batocera build inputs; [the testing guide](../../tests/README.md#windows-sdl-controller-diagnostic) owns invocation, refresh and cleanup.
 
-The runtime package separates production integration from the four explicit probes in [`runtime/diagnostics/`](../../src/batocera_gow/runtime/diagnostics/). Installed probe launcher names remain stable. `stock_shortcut_service.py` and `stock_shortcut_worker.py` replace the former `native_semantic*` names. Normal startup checks configuration, required devices, state ownership and lifecycle prerequisites; it no longer executes hook admission self-tests or raw-input denial exercises. Explicit unit/integration diagnostics retain behavioral checks. [Cutover findings and observed verification](../completed/specs/batocera-v44-upgrade/research/development-verification-simplification.md) distinguish source/local smoke from packaged/native acceptance.
+The runtime package separates production integration from the four explicit probes in [`runtime/diagnostics/`](../../src/batocera_gow/runtime/diagnostics/). Installed probe launcher names remain stable. The fixed `stock_shortcut_service.py` and `stock_shortcut_worker.py` launchers target production `input.shortcut.client` and `input.worker.stock`. Normal startup checks configuration, required devices, state ownership and lifecycle prerequisites; it no longer executes hook admission self-tests or raw-input denial exercises. Explicit unit/integration diagnostics retain behavioral checks. [Cutover findings and observed verification](../completed/specs/batocera-v44-upgrade/research/development-verification-simplification.md) distinguish source/local smoke from packaged/native acceptance.
 
 ## Installed cutover verification
 
@@ -373,6 +513,41 @@ the existing MD5 and upstream43.1 source revision entries remain. No detector,
 verification policy or file exclusion is weakened.
 
 Isolated nonsecret fixtures exercised the actual1.5.0 hook entry point. A marker absent from the repository baseline blocked with exit1; the same reviewed illustrative marker passed its isolated baseline with exit0; a different new marker still blocked with exit1. The configured Yelp pre-commit hook also blocked the new marker when explicitly selected. No real credentials or candidate-bearing output were saved. The coordinator subsequently observed stable all-files and supplemental acceptance; the [hook ticket](../completed/specs/repository-modernization/tickets/03-hooks-and-secret-prevention.md) preserves the historical review scope.
+
+## Python code-line inventory
+
+The standalone checker accepts explicit Python filenames without activating a
+hook or importing the application:
+
+```sh
+uv run --frozen --no-sync python -B scripts/check_python_code_lines.py src/batocera_gow/__init__.py
+find src tests -type f -name '*.py' -exec .venv/bin/python -B scripts/check_python_code_lines.py {} +
+```
+
+The filesystem inventory includes untracked additions. Each file over 500 code
+lines is reported with its path and count. Over-limit, unreadable and unparsable
+inputs produce a failing exit status. Blank lines, comment-only lines and actual
+module, class, function and async-function docstrings do not count. Other syntax
+on a docstring line still counts, as do nonblank lines of ordinary multiline
+literals, including comment-looking string data.
+
+The blocking `python-code-lines` local hook runs after Ruff formatting and
+receives only selected Python filenames under `src/` and `tests/`. It uses the
+same checker and 500-code-line cap, without exemptions or a recursive scan:
+
+```sh
+uv run --frozen --no-sync pre-commit run python-code-lines --files src/batocera_gow/__init__.py
+uv run --frozen --no-sync pre-commit run python-code-lines --all-files
+```
+
+The all-files hook selects tracked paths only. Run the direct filesystem
+inventory above for complete coverage, including newly added paths. Hook
+configuration alone is not compliance evidence. The enforced cap is separate
+from the [Python standard's responsibility review](../standards/python.md#modules-and-packages),
+which still applies to files below the cap. Running these commands does not
+install commit hooks.
+
+The [Python structure completion](../completed/specs/python-structure/completion.md) records the final inventory, the configured hook's pass and fail checks, and the installed checks for the reorganized package and tests.
 
 ## Historical application verification
 

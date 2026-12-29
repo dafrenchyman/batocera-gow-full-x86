@@ -99,7 +99,27 @@ Keep namespaces at the CLI boundary and pass typed values into application APIs.
 - Before extending a module, check whether the new behavior belongs to its existing responsibility. Extract an independently meaningful responsibility rather than continuing to append unrelated behavior.
 - Aim for modules under 500 lines. At 500 lines, review whether the module has responsibilities that can be split. Above 1,000 lines, record in the review which responsibilities must stay together and why.
 - An oversized module can take a targeted fix without a full split, but it must not absorb another independent responsibility. Split by ownership, dependency direction or behavior that can be tested independently. Keep related lifecycle and cleanup code together rather than spreading it across numbered files or mixins to meet a line count.
-- Apply these thresholds in review, not as a pre-commit check.
+- These physical-line thresholds guide responsibility review, independently of the enforced code-line cap. A file under the cap can still mix unrelated responsibilities.
+
+Every maintained `.py` file in `src/` and `tests/` must have at most 500 code
+lines. The blocking `python-code-lines` local hook runs after Ruff formatting
+and checks only selected Python filenames in those trees, without exemptions.
+Blank lines, comment-only lines and actual module, class, function and
+async-function docstrings do not count. Inline syntax and nonblank ordinary
+multiline literal data count. Over-limit diagnostics name the path and count;
+unreadable or unparsable inputs also fail.
+
+Run the same stdlib-only checker directly or through the configured hook:
+
+```sh
+uv run --frozen --no-sync python -B scripts/check_python_code_lines.py src/batocera_gow/__init__.py
+uv run --frozen --no-sync pre-commit run python-code-lines --files src/batocera_gow/__init__.py
+```
+
+Use the [complete filesystem inventory](../current/tooling.md#python-code-line-inventory)
+to include new paths that tracked-only hook selection cannot discover. Do not
+compress formatting, remove useful documentation or split coupled lifetimes
+arbitrarily to meet the cap. The review thresholds do not grant cap exemptions.
 
 ## Google-style docstrings
 

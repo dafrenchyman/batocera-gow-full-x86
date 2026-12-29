@@ -1,0 +1,1 @@
+"""Explicit diagnostic input observations."""

@@ -1,0 +1,1 @@
+"""Resolution evidence subprocess fixture."""

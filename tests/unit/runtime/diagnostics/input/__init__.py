@@ -1,0 +1,1 @@
+"""Isolated input diagnostic contracts."""

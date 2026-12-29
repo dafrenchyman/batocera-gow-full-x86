@@ -37,4 +37,4 @@ RUN UV_PROJECT_ENVIRONMENT=/opt/batocera-gow uv sync --locked --no-default-group
     && chmod -R a+rX /opt/project-interpreters /opt/batocera-gow /opt/batocera-gow-tests \
     && rm -rf /root/.cache/uv
 WORKDIR /work
-ENTRYPOINT ["/opt/batocera-gow/bin/python", "-m", "batocera_gow.builder.assemble"]
+ENTRYPOINT ["/opt/batocera-gow/bin/python", "-m", "batocera_gow.builder.stock.commands"]

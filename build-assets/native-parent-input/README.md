@@ -52,7 +52,7 @@ describes the narrow LGPL-2.1-or-later grant for this library and its build scri
 Existing project code remains LGPL-3.0-only. Required upstream public headers are
 kept complete and unmodified with their original notices and MIT license.
 
-The [real parent-input regression](../../tests/integration/runtime/test_parent_input.py)
+The [real parent-input regression](../../tests/integration/runtime/parent_input/)
 exercises the Wolf producer, stock LabWC and native/stock-Xwayland consumers.
 [Research](../../docs/completed/specs/batocera-v44-upgrade/research/client-keyboard-pointer.md)
 records the failure and workaround. Experimental overlay success is not normal

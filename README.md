@@ -215,7 +215,7 @@ and [cleanup verification limits](docs/completed/specs/optional-image-debug/tick
 
 The Bash helpers locate the checkout from their own paths and change to its root. Build and publication invoke installed Python commands with `uv run --locked`; cleanup deliberately uses the prepared interpreter without synchronization. All supply an explicit `--project-root` and forward arguments, including `--help`. They work from another directory when invoked by their absolute paths and do not parse environment files or duplicate owner logic. On NixOS, retain the environment settings above for setup, build and publication.
 
-For publication, install GitHub CLI and sign in with `gh auth login` using an account allowed to push the GHCR package and a token with `write:packages` permission. `scripts/publish-ghcr.sh` selects GitHub authentication explicitly. Use `scripts/publish-ghcr.sh --no-github-auth` to use existing Docker credentials instead. `--dry-run` does not authenticate or mutate the registry, so it needs no credentials. For the committed upload, run `scripts/publish-ghcr.sh` without `--dry-run`.
+For publication, install GitHub CLI and sign in with `gh auth login` using an account allowed to push the GHCR package and a token with `write:packages` permission. `scripts/publish-ghcr.sh` selects GitHub authentication explicitly. To use existing Docker credentials for an application upload, pass `--no-chunked --no-github-auth`. `--dry-run` does not authenticate or mutate the registry.
 
 GitHub authentication uses a private temporary Docker configuration and leaves saved Docker credentials unchanged. Normal completion and exception cleanup remove the temporary credentials. The Python CLI requires explicit `--github-auth`; the Bash publication helper supplies it. Publication validates the selected build/image and release policy, not a hash of today's worktree.
 
@@ -252,6 +252,30 @@ Do not broaden sudo policy to make publication work. A push timeout records
 whether the client and its descendants stopped. It establishes neither daemon
 settlement nor registry rollback and must not trigger an automatic retry.
 
+Finished application images are uploaded to GHCR in chunks by default.
+Pass `--no-chunked` to use the normal Docker push instead.
+
+```sh
+scripts/publish-ghcr.sh --build-manifest \
+  output/gow-full-x86/selections/batocera-v44-v3.json
+```
+
+Add `--working-tree` for a worktree build or `--dry-run` to check local inputs
+and list the planned tags. This route requires GitHub CLI authentication and
+the composed build's retained config and layer archives. It stages gzip layers
+on disk, so allow space for a compressed copy of the image. It does not
+rebuild the image or change its config ID or layer order; the compressed blob
+digests can differ from a Docker push.
+
+The chunked route allows up to two hours for staging and transfer. It sends
+at most 4 MiB per range, checks acknowledgments and reuses blobs already
+committed under the same digest. After exact immutable readback it updates
+eligible aliases using the manifest alone. Each attempt prints a private
+checkpoint directory under `output/test-runs/`. After a failure, inspect the
+receipt and registry before starting another attempt. A new invocation can
+reuse committed blobs, but does not reopen an unfinished upload session.
+Stock-base publication and Wolf uploads use their existing commands.
+
 Building never uploads, deploys or deletes Docker images. It does retire unused generated output archives after durable replacement, and consumed or failed-attempt intermediates. Publication uploads the verified image and updates registry tags; it does not qualify the image, prepare a target, register an app or restart Wolf. Run qualification and deployment separately with their explicit authorization.
 
 Host configuration comes from command-line options, exported environment, an explicitly selected `--env-file`, then defaults, in that order. There is no automatic dotenv discovery. Use [example.env](example.env) as a template and keep private settings in the ignored `.env`.
@@ -261,6 +285,10 @@ To inspect configured media mounts without SSH:
 ```sh
 uv run batocera-gow-media --env-file .env mounts
 ```
+
+The host command resolves settings once, then calls the stock-safe library in
+`runtime/emulators/media/`. Production DuckStation and Xenia adapters live beside
+it; their fixed installed launchers and persistent configuration paths do not move.
 
 ### Qualify an explicitly built image
 
@@ -358,7 +386,7 @@ Registration does not establish normal startup or client acceptance. See the
 
 ## Local checks
 
-Default `uv run pytest` selects unit and local integration tests without coverage instrumentation. Builder, packaged-runtime and live-Wolf tests require separate prerequisites and explicit selection. See the [testing guide](tests/README.md) for commands and explicitly requested optional coverage reports.
+Run `scripts/run-tests.sh` for unit and local integration tests without coverage instrumentation. Each invocation prints its private, UTC-timestamped directory under `output/test-runs/`, with `pytest.log`, `junit.xml`, and any native diagnostics under `diagnostics/integration/`. Pass pytest selectors for a narrower run. Builder, packaged-runtime and live-Wolf tests still require separate prerequisites and explicit selection. See the [testing guide](tests/README.md#host-builder-and-packaged-runtime).
 
 Run the configured formatting, lint, type and secret checks separately:
 
@@ -436,6 +464,16 @@ Startup and game launches run through the packaged adapter and unchanged stock c
 
 The stable image-local shell and `.py` command paths shown below are deliberate thin launchers into `batocera_gow.runtime`, not retained experiment-tree source or a second runtime implementation. They resolve the staged package beneath `/opt/gow-full-x86` without a host venv, development tools or global stock import-path changes.
 
+Production startup, userdata and session supervision live in
+`runtime/session/`; `runtime/display/` owns resolution and timing. The fixed
+`startup.py` and `runtime.py` launchers target `session.startup` and
+`session.cli`. Diagnostic resolution collection is separate under
+`runtime/diagnostics/system/resolution/`.
+Production input is grouped under `runtime/input/`: `legacy.py` owns the legacy
+broker, `shortcut/` owns authenticated service/generation lifetimes, and
+`worker/` owns confined stock construction and legacy XTEST delivery. Fixed
+image-local launcher filenames stay unchanged.
+
 On stock LabWC, `runtime.py native-client` gives the application and its
 descendants `/dev/null` stdin, so reads return EOF. LabWC's primary-client
 launch closes stdin; do not use this noninteractive entry point to pipe input
@@ -454,7 +492,7 @@ flowchart TB
   end
 
   subgraph adapter["Packaged startup adapter"]
-    broker["Image ENTRYPOINT: startup.py<br/>legacy selection → legacy_input.Broker<br/>outer root supervisor; launcher grants SYS_PTRACE"]
+    broker["Image ENTRYPOINT: startup.py<br/>legacy selection → input.legacy.Broker<br/>outer root supervisor; launcher grants SYS_PTRACE"]
     broker --> entry["entrypoint.sh → runtime.py entrypoint<br/>root account and loader setup"]
     entry --> state["init-state.sh → StateInitializer<br/>validate binds; seed SHARE once;<br/>run stock S12populateshare; link /userdata"]
     state --> drop["Private runtime and session metadata<br/>connect Wayland socket; setpriv to PUID/PGID"]
@@ -493,17 +531,17 @@ flowchart TB
   shortcut --> hotkeys["Stock hotkeygen<br/>mapping + active ES or emulator context"]
   hotkeys --> final["Final uinput device<br/>batocera hotkeys"]
   hotkeys -->|"context chooses command"| command["Stock command action"]
-  broker["legacy_input.Broker<br/>legacy root supervisor"]
+  broker["input.legacy.Broker<br/>legacy root supervisor"]
   discover["UI_GET_SYSNAME + sysfs event identity<br/>create missing app-local event node;<br/>track producer lifetime"]
   broker -.->|"discover descendant uinput FDs"| discover
   shortcut -.->|"make visible; no X11 relay"| discover
   final -.->|"discover final producer"| discover
   discover -.->|"verified pidfd SIGHUP reload"| hotkeys
-  discover -.-> metadata["Final device only: udev_input.py<br/>stock classification + app-local udev metadata"]
+  discover -.-> metadata["Final device only: input/udev.py<br/>stock classification + app-local udev metadata"]
   metadata -.-> native["Native emulator input consumers"]
   discover -.->|"final event FD only, SCM_RIGHTS"| worker["input_worker.py drops to app UID/GID<br/>authenticate with session Xauthority"]
   final -.->|"final events only"| worker
-  worker -.-> xtest["x11_input.py<br/>XTEST keys and relative pointer;<br/>release owned holds on source loss"]
+  worker -.-> xtest["input/xtest.py<br/>XTEST keys and relative pointer;<br/>release owned holds on source loss"]
   xtest -.-> display["Session Xwayland :0<br/>ES and emulator X11 consumers"]
   final -->|"kernel events where visible"| native
   pad -->|"ordinary controller input"| game["Emulator"]

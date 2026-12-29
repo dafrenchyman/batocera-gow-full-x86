@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, runtime_checkable
 
 from batocera_gow.host.native_request import MAX_REQUEST_BYTES, SAMPLE_BYTES, sample
-from batocera_gow.host.qualification_process import OwnedCommand
-from batocera_gow.runtime.diagnostics.renderer_provider_contract import (
+from batocera_gow.host.qualification.process import OwnedCommand
+from batocera_gow.runtime.diagnostics.emulators.renderer.contract import (
     ProviderError,
     provider_failure,
     record,
